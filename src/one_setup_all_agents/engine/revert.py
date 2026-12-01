@@ -11,11 +11,8 @@ Behavior:
   still to be reverted is compared with the state the journal recorded. If any path differs
   (the tool or the user changed it since), NOTHING is changed, the paths are reported, and
   `RevertError` is raised.
-- A `RunCli` entry is reversed by running its `inverse_argv`. Its external state cannot be
-  checked, so it is skipped by the preflight. An entry whose command reported failure (a non-zero
-  exit code) is not inverted: the command is assumed to have had no effect. An entry whose
-  outcome is unknown (planned when a crash hit, or a runner exception) has its inverse tried,
-  and a failing inverse is tolerated and recorded, because the command may never have run.
+- A verified `RunCli` entry is reversed by running its inverse. A planned or failed CLI
+  entry requires manual inspection because the tool may have changed its configuration.
 - Each entry is marked `reverted` in the journal as soon as it is put back, so an interrupted
   revert resumes where it stopped.
 - The operation's ownership delta is reversed in the ledger (set arithmetic, safe to repeat).
@@ -30,7 +27,7 @@ from pathlib import Path
 from .._core.mask import mask_args, mask_text
 from ..model import Env
 from . import backup, fsops, journal
-from .errors import BackupError, RevertError
+from .errors import BackupError, RevertError, recovery_command
 from .lock import engine_lock
 from .runcli import Runner, default_runner
 
@@ -44,7 +41,6 @@ class RevertReport:
     op_id: str
     reverted: list[int] = field(default_factory=list)
     skipped: list[int] = field(default_factory=list)  # nothing to put back
-    uncertain: list[int] = field(default_factory=list)  # inverse tried, outcome not certain
     skipped_cli: list[dict] = field(default_factory=list)
 
 
@@ -79,49 +75,62 @@ def drifted_paths(entries: list[dict]) -> list[Path]:
     return drifted
 
 
-def _run_inverse(
-    entry: dict, runner: Runner, report: RevertReport, op_id: str, *, force: bool = False
-) -> None:
-    result = entry.get("result") or {}
-    status = entry["status"]
-    code = result.get("exit_code")
-    if status == journal.ENTRY_FAILED and code not in (None, 0):
-        report.skipped.append(entry["seq"])  # the command said it failed: no effect to undo
-        return
-    uncertain = status == journal.ENTRY_PLANNED or (status == journal.ENTRY_FAILED and code is None)
+def _unverified_cli(entry: dict) -> bool:
+    return entry["type"] == "run_cli" and entry["status"] != journal.ENTRY_DONE
+
+
+def _ambiguous_cli(entry: dict) -> str | None:
+    if entry.get("inverse_started"):
+        return "inverse"
+    if _unverified_cli(entry):
+        return "forward"
+    return None
+
+
+def _inspection_required(
+    entry: dict, report: RevertReport, recovery_id: str, detail: str = "",
+) -> RevertError:
+    desc = mask_text(entry.get("description") or "unknown CLI step")
+    phase = _ambiguous_cli(entry)
+    return RevertError(
+        f"operation {report.op_id}: the outcome of the {phase} command for CLI entry "
+        f"{entry['seq']} ({desc}) is unknown{detail}. Ensure the child process has stopped, "
+        "inspect the affected CLI step and restore its state from immediately before the "
+        f"original forward step, then run `{recovery_command(recovery_id, force=True)}` "
+        "to acknowledge manual recovery",
+        op_id=report.op_id,
+        partial=bool(report.reverted),
+        manual_recovery=True,
+        inspection_required=True,
+    )
+
+
+def _run_inverse(entry: dict, runner: Runner, report: RevertReport, *, force: bool) -> None:
+    seq = entry["seq"]
     shown = mask_args(entry["inverse_argv"][:3])
     try:
         exit_code = runner(list(entry["inverse_argv"]))
     except Exception as exc:
-        if not uncertain:
-            if force:
-                exit_code = -1
-            else:
-                raise RevertError(
-                    f"entry {entry['seq']}: the inverse command {shown} could not run "
-                    f"({type(exc).__name__})",
-                    op_id=op_id,
-                    partial=bool(report.reverted),
-                ) from exc
-        else:
-            exit_code = None
+        if not force:
+            raise RevertError(
+                f"entry {seq}: the inverse command {shown} could not run ({type(exc).__name__})",
+                op_id=report.op_id,
+                partial=bool(report.reverted),
+            ) from exc
+        exit_code = -1
     if exit_code == 0:
-        report.reverted.append(entry["seq"])
+        report.reverted.append(seq)
         return
-    if not uncertain:
-        if force:
-            desc = entry.get("description") or f"entry #{entry['seq']}"
-            entry["revert_skipped"] = True
-            entry["revert_note"] = f"skipped failing inverse command: {desc}"
-            report.skipped_cli.append(entry)
-            return
-        raise RevertError(
-            f"entry {entry['seq']}: the inverse command {shown} exited with code {exit_code}",
-            op_id=op_id,
-            partial=bool(report.reverted),
-        )
-    entry["revert_note"] = "the inverse did not succeed; the original command may never have run"
-    report.uncertain.append(entry["seq"])
+    if force:
+        desc = entry.get("description") or f"entry #{seq}"
+        entry["revert_skipped"] = True
+        entry["revert_note"] = f"skipped failing inverse command: {desc}"
+        return
+    raise RevertError(
+        f"entry {seq}: the inverse command {shown} exited with code {exit_code}",
+        op_id=report.op_id,
+        partial=bool(report.reverted),
+    )
 
 
 def _revert_path_entry(env: Env, op_id: str, entry: dict, report: RevertReport) -> None:
@@ -139,7 +148,12 @@ def _revert_path_entry(env: Env, op_id: str, entry: dict, report: RevertReport) 
 
 
 def revert_entries(
-    env: Env, op: journal.Operation, runner: Runner, *, force: bool = False
+    env: Env,
+    op: journal.Operation,
+    runner: Runner,
+    *,
+    force: bool = False,
+    recovery_id: str | None = None,
 ) -> RevertReport:
     """Revert every entry of `op` not yet reverted. The caller holds the engine lock.
 
@@ -148,7 +162,14 @@ def revert_entries(
     """
     report = RevertReport(op.id)
     pending = [e for e in op.entries if not e.get("reverted")]
-    if not force:
+    ambiguous_entry = next((entry for entry in reversed(pending) if _ambiguous_cli(entry)), None)
+    if ambiguous_entry is not None and not force:
+        op.data["pending_revert"] = True
+        op.save()
+        raise _inspection_required(ambiguous_entry, report, recovery_id or op.id)
+    # Acknowledging an ambiguous step must not override safety checks on earlier entries.
+    manual_recovery = any(_ambiguous_cli(e) for e in op.entries)
+    if not force or manual_recovery:
         drifted = drifted_paths(pending)
         if drifted:
             names = ", ".join(str(p) for p in drifted)
@@ -157,13 +178,32 @@ def revert_entries(
                 f"nothing was reverted: {names}",
                 op_id=op.id,
                 drifted=drifted,
+                manual_recovery=manual_recovery,
+                inspection_required=ambiguous_entry is not None,
+                recovery_id=recovery_id,
             )
     op.data["pending_revert"] = True
     op.save()
     for entry in sorted(pending, key=lambda e: e["seq"], reverse=True):
         try:
             if entry["type"] == "run_cli":
-                _run_inverse(entry, runner, report, op.id, force=force)
+                phase = _ambiguous_cli(entry)
+                if phase:
+                    entry["revert_acknowledged"] = phase
+                    action = "inverse not retried" if phase == "inverse" else "no inverse executed"
+                    entry["revert_note"] = f"manual recovery acknowledged; {action}"
+                else:
+                    if manual_recovery:
+                        entry["inverse_started"] = True
+                        op.save()
+                    try:
+                        _run_inverse(entry, runner, report, force=force and not manual_recovery)
+                    except RevertError as exc:
+                        if manual_recovery:
+                            raise _inspection_required(
+                                entry, report, recovery_id or op.id, f" ({exc})",
+                            ) from exc
+                        raise
             else:
                 _revert_path_entry(env, op.id, entry, report)
         except RevertError:
@@ -179,9 +219,11 @@ def revert_entries(
                 partial=bool(report.reverted),
             ) from exc
         entry["reverted"] = True
+        entry.pop("inverse_started", None)
         op.save()
     journal.revert_owned(env.state_dir, op.data.get("owned_delta"))
     op.data["pending_revert"] = False
+    report.skipped_cli = [e for e in op.entries if e.get("revert_skipped")]
     if report.skipped_cli:
         skipped_names = [e.get("description") or f"entry #{e['seq']}" for e in report.skipped_cli]
         op.data["skipped_entries"] = skipped_names
@@ -211,14 +253,19 @@ def revert_operation(
 
 
 def revert_locked(
-    env: Env, op: journal.Operation, runner: Runner, *, force: bool = False
+    env: Env,
+    op: journal.Operation,
+    runner: Runner,
+    *,
+    force: bool = False,
+    recovery_id: str | None = None,
 ) -> RevertReport:
     """`revert_operation` for a caller that already holds the lock."""
     status = op.status
     unfinished = status == journal.FAILED and op.data.get("pending_revert")
     if status not in (journal.OPEN, journal.DONE) and not unfinished:
         raise RevertError(f"operation {op.id} is {status}; there is nothing to revert", op_id=op.id)
-    report = revert_entries(env, op, runner, force=force)
+    report = revert_entries(env, op, runner, force=force, recovery_id=recovery_id)
     note = None
     if report.skipped_cli:
         skipped_names = [e.get("description") or f"entry #{e['seq']}" for e in report.skipped_cli]

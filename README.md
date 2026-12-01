@@ -1,6 +1,6 @@
 # one-setup-all-agents
 
-**One setup for all your AI coding agents.** A shared agent config for Claude Code, Codex, OpenCode and Antigravity: write your config once, every agent gets the same setup, and any change can be undone with one command.
+**One setup for all your AI coding agents.** A shared agent config for Claude Code, Codex, OpenCode and Antigravity: write your config once, give every agent the same setup, and use one journal for recovery and undo.
 
 > **Status: pre-alpha.** The four public commands (`init`, `sync`, `status`, `undo`) are implemented with full engine safety guarantees (atomic writes, journaled operations, backups, and undo). Real-world verification against live tool environments is in progress. Do not install it expecting a finished production release.
 
@@ -12,7 +12,7 @@ If you use more than one AI coding agent, you keep the same things in several pl
 
 - **Write once.** One source config; every detected tool gets the same instructions, MCP servers and skills.
 - **Safe by default.** `sync` shows a dry run first. Every write is atomic, backed up and recorded.
-- **Undo with one command.** `all-agents undo` reverses the last change, from one journal that covers every kind of change.
+- **Journaled recovery and undo.** `all-agents undo` recovers unfinished work or reverses the last completed operation.
 - **Nothing to trust blindly.** Zero runtime dependencies (Python standard library only). Secrets are referenced by environment-variable name; their values are never read from your environment, printed, or written by `all-agents` into your configs (backups keep exact copies of the files they protect).
 
 ## Quick Start (5 minutes)
@@ -147,8 +147,8 @@ CI runs the tests on Windows, Linux and macOS.
 - **Private permissions:** State directories are created with `0700` and journal files with `0600` on POSIX systems.
 - **Automatic backups:** Every modified file is backed up before any write occurs.
 - **Unified journal:** All operations (file edits, links, CLI calls) are recorded with exact inverse actions in an append-only journal.
-- **Drift detection:** `undo` checks that file contents match what was written. If you edited a file manually after running `sync`, `undo` refuses to overwrite your manual changes unless `--force` is specified.
-- **What undo does not promise:** External edits made outside `all-agents` cannot be anticipated, and processes terminated abruptly during external CLI invocations must be inspected manually.
+- **Drift detection:** `undo` checks that file contents match what was written. If you edited a file manually after running `sync`, ordinary `undo` requires `--force` to overwrite your edits. During manual CLI recovery, `--force` acknowledges the reconciled steps and drift checks still apply.
+- **Unfinished CLI changes:** If a tool command fails or is interrupted, `status` reports the unfinished operation and `sync` refuses to proceed. Run `all-agents undo --recover OP_ID` with the reported operation ID. If recovery reports an uncertain forward or inverse command, ensure the child process has stopped and restore the tool state from just before the original forward step. Then run `all-agents undo --recover OP_ID --force` to acknowledge that step and continue recovery. If an inverse fails during recovery, inspect and reconcile that step before acknowledging it in a separate invocation. Targeted recovery refuses a finished or missing operation ID, so a stale hint leaves completed work in place.
 
 ## Known Boundaries & Limits
 

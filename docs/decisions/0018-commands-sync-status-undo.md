@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
+
 Phase 5 implements the core public commands that maintain configurations across tools: `all-agents sync`, `all-agents status`, and `all-agents undo`.
 
 ## Decision

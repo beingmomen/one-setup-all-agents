@@ -521,8 +521,8 @@ class CmdUndoTests(EngineCase):
 
         ctx_sync, out_sync, err_sync = self._ctx()
         code_sync = main(["sync", "--dry-run"], context=ctx_sync)
-        self.assertNotIn("an earlier run did not finish", err_sync.getvalue())
-        self.assertNotEqual(code_sync, 1)
+        self.assertIn("an earlier run did not finish", err_sync.getvalue())
+        self.assertEqual(code_sync, 1)
 
         ctx2, out2, err2 = self._ctx()
         code2 = main(["undo"], context=ctx2)
@@ -556,7 +556,7 @@ class CmdUndoTests(EngineCase):
 
         import one_setup_all_agents.engine.revert as revert_mod
 
-        def failing_revert(env, op, runner, force=False):
+        def failing_revert(env, op, runner, *, force=False, recovery_id=None):
             raise RuntimeError("simulated undo crash before revert")
 
         with patch.object(revert_mod, "revert_locked", side_effect=failing_revert):

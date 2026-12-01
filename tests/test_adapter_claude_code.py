@@ -487,14 +487,18 @@ class McpPlanTests(Base):
         self.assertEqual(self.servers()["demo-server"], new)
         self.assertEqual(self.plan_mcp({"demo-server": self.stdio(args=("--new",))}), [])
 
-    def test_a_failed_add_after_the_remove_puts_the_old_entry_back(self):
+    def test_recovery_after_a_failed_add_puts_the_old_entry_back(self):
         self.sync_mcp({"demo-server": self.stdio()})
         before = self.state_file.read_bytes()
         plan = Plan(self.plan_mcp({"demo-server": self.stdio(args=("--new",))}))
         self.cli.fail_if = lambda argv: argv[2] == "add-json" and "--new" in argv[4]
         with self.assertRaises(ApplyError) as ctx:
             self.applier.apply(plan)
-        self.assertTrue(ctx.exception.reverted)
+        self.assertFalse(ctx.exception.reverted)
+        self.assertFalse(self.state_file.exists())
+        from one_setup_all_agents.engine.apply import recover_operation
+
+        recover_operation(self.env, run_cli=self.cli, force=True)
         self.assertEqual(self.state_file.read_bytes(), before)
         self.assertEqual(self.owned(Kind.MCP), {"demo-server"})
 

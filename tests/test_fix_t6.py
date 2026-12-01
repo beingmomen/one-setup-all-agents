@@ -179,6 +179,12 @@ class FixT6Tests(EngineCase):
         # Old open op survives
         self.assertIn(old_open.id, op_ids)
 
+        # Recovery gets its own command invocation before walking the undo stack.
+        ctx_recover, out_recover, _ = self._ctx()
+        self.assertEqual(main(["undo"], context=ctx_recover), 0)
+        self.assertIn(old_open.id, out_recover.getvalue())
+        self.assertIn("21 more can be undone", out_recover.getvalue())
+
         # Repeated undo can undo 20 unpinned operations plus the pinned init
         undone = 0
         while True:
@@ -248,7 +254,7 @@ class FixT6Tests(EngineCase):
         help_text = parser.format_help()
         self.assertNotIn("or a chosen one", help_text)
 
-    def test_undo_prints_recovered_ids_when_followed_by_nothing_to_undo(self):
+    def test_undo_prints_recovered_ids_when_no_undoable_operations_remain(self):
         self.env.state_dir.mkdir(exist_ok=True)
         # Plant an unfinished open operation with no done operations
         journal.begin(self.env.state_dir, "crashed-op")
@@ -258,7 +264,8 @@ class FixT6Tests(EngineCase):
         code = main(["undo"], context=ctx)
         self.assertEqual(code, 0)
         self.assertIn("recovered unfinished operation(s):", out.getvalue())
-        self.assertIn("Nothing to undo.", out.getvalue())
+        self.assertNotIn("Nothing to undo.", out.getvalue())
+        self.assertIn("0 more can be undone", out.getvalue())
 
     def test_undo_prints_reverted_entry_descriptions(self):
         ctx, _, _ = self._ctx()

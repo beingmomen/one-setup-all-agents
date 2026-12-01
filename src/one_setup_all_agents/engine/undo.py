@@ -28,70 +28,76 @@ class UndoResult:
     reverted_descriptions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     skipped_cli: list[dict] = field(default_factory=list)
+    acknowledged_cli: list[tuple[str, int, str]] = field(default_factory=list)
+
+
+def _recovered_result(state_dir: Path, recovered: list[str]) -> UndoResult:
+    interrupted_undo = None
+    target_of_undo = None
+    acknowledged_cli = []
+    skipped_cli = []
+    seen_targets = set()
+    for op_id in recovered:
+        op = journal.load(state_dir, op_id)
+        target = op
+        if op.kind == "undo" and op.undoes:
+            target = journal.load(state_dir, op.undoes)
+            if interrupted_undo is None:
+                interrupted_undo, target_of_undo = op, target
+        if target.id in seen_targets:
+            continue
+        seen_targets.add(target.id)
+        acknowledged_cli.extend(
+            (target.id, e["seq"], "inverse" if e["revert_acknowledged"] == "inverse" else "forward")
+            for e in target.entries if e.get("revert_acknowledged")
+        )
+        skipped_cli.extend({"description": d} for d in target.data.get("skipped_entries", ()))
+
+    reverted_entries = [
+        e for e in target_of_undo.entries
+        if e.get("reverted") and not (e.get("revert_acknowledged") or e.get("revert_skipped"))
+    ] if target_of_undo is not None else []
+    prune_warnings = journal.prune(state_dir)
+    return UndoResult(
+        op_id=target_of_undo.id if target_of_undo is not None else "",
+        label=target_of_undo.label if target_of_undo is not None else "",
+        reverted_entries=[e["seq"] for e in reverted_entries],
+        recovered=recovered,
+        undo_op_id=interrupted_undo.id if interrupted_undo is not None else "",
+        remaining=len(journal.list_undoable(state_dir)),
+        reverted_descriptions=[e["description"] for e in reverted_entries if e.get("description")],
+        warnings=list(prune_warnings),
+        skipped_cli=skipped_cli,
+        acknowledged_cli=acknowledged_cli,
+    )
 
 
 def undo(
     env: Env,
     *,
     force: bool = False,
+    recover_id: str | None = None,
     run_cli: Runner | None = None,
     lock_timeout: float = 0.0,
 ) -> UndoResult | None:
     """Reverse the most recent undoable operation (status `done` and kind != `undo`).
 
-    A crashed operation (`open`) is recovered first. When `force` is False, drift in any
+    If an operation is unfinished, only recovery is performed. If `recover_id` is supplied,
+    it must identify an unfinished operation. When `force` is False, drift in any
     affected path refuses the revert with `RevertError`. When `force` is True, safety copies
     of current path states are recorded in the undo operation's journal.
     """
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout):
         # (a) Recover unfinished operations
-        recovered = recover_locked(env, runner, force=force)
+        recovered = recover_locked(env, runner, force=force, recover_id=recover_id)
 
-        # Check if an unfinished undo operation was recovered
-        recovered_undo_op = None
-        for r_id in recovered:
-            r_op = journal.load(env.state_dir, r_id)
-            if r_op.kind == "undo" and r_op.undoes:
-                recovered_undo_op = r_op
-                break
-
-        if recovered_undo_op is not None:
-            target_op = journal.load(env.state_dir, recovered_undo_op.undoes)
-            remaining = len(journal.list_undoable(env.state_dir))
-            reverted_seqs = [e["seq"] for e in target_op.entries if e.get("reverted")]
-            prune_warnings = journal.prune(env.state_dir)
-            skipped_cli = []
-            if target_op.data.get("skipped_entries"):
-                skipped_cli = [{"description": d} for d in target_op.data["skipped_entries"]]
-            return UndoResult(
-                op_id=target_op.id,
-                label=target_op.label,
-                reverted_entries=reverted_seqs,
-                recovered=recovered,
-                undo_op_id=recovered_undo_op.id,
-                remaining=remaining,
-                reverted_descriptions=[
-                    e.get("description") or f"entry #{e['seq']}"
-                    for e in target_op.entries
-                    if e.get("reverted") and e.get("description")
-                ],
-                warnings=list(prune_warnings),
-                skipped_cli=skipped_cli,
-            )
+        if recovered:
+            return _recovered_result(env.state_dir, recovered)
 
         # (b) Get undoable operations
         undoable = journal.list_undoable(env.state_dir)
         if not undoable:
-            if recovered:
-                return UndoResult(
-                    op_id="",
-                    label="",
-                    reverted_entries=[],
-                    recovered=recovered,
-                    undo_op_id="",
-                    remaining=0,
-                )
             return None
 
         # (c) Target newest undoable operation
@@ -159,7 +165,9 @@ def undo(
             if target_op.status != journal.UNDONE:
                 target_op.data["pending_revert"] = True
                 target_op.save()
-            report = revert.revert_locked(env, target_op, runner, force=force)
+            report = revert.revert_locked(
+                env, target_op, runner, force=force, recovery_id=undo_op.id,
+            )
             undo_op.set_status(journal.DONE)
             undo_op.data["pending_revert"] = False
             undo_op.save()

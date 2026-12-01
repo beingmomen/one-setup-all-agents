@@ -16,17 +16,105 @@ from ..config_source import (
 from ..context import CommandContext
 from ..detect import detect_all, mask_home, render_detections
 from ..engine import journal
+from ..engine.errors import recovery_command
 from ..engine.plan import build_plan
 from ..model import Kind, Plan, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
 
 
+def _render_unfinished(unfinished: list[dict]) -> str:
+    lines = []
+    for op in unfinished:
+        affected = [f"{pair['tool']}/{pair['kind']}" for pair in op["affected"]]
+        if op["unknown_scope"]:
+            affected.append("global/unknown")
+        op_id = op["id"]
+        lines.append(
+            f"Unfinished operation {op_id}: needs_inspection ({', '.join(affected)}). "
+            f"Run `{recovery_command(op_id)}` to recover it."
+        )
+    return "\n".join(lines)
+
+
+def _warn_unfinished(ctx: CommandContext, unfinished: list[dict]) -> None:
+    commands = ", ".join(f"`{recovery_command(op['id'])}`" for op in reversed(unfinished))
+    warn(ctx, f"unfinished operation(s) need inspection: run {commands}")
+
+
+def _affected_pairs(entry: dict, known_tools: set[str]) -> tuple[set[tuple[str, str]], bool]:
+    known_kinds = {kind.value for kind in Kind}
+    pairs = set()
+    unknown = False
+    for field in ("claims", "releases", "affected"):
+        refs = entry.get(field, [])
+        if not isinstance(refs, list) or not all(isinstance(ref, dict) for ref in refs):
+            raise journal.JournalError("journal.json has invalid affected references")
+        for ref in refs:
+            tool, kind = ref.get("tool"), ref.get("kind")
+            if (
+                isinstance(tool, str)
+                and tool in known_tools
+                and isinstance(kind, str)
+                and kind in known_kinds
+            ):
+                pairs.add((tool, kind))
+            else:
+                unknown = True
+    return pairs, unknown or not pairs
+
+
+def _unfinished_operations(ctx: CommandContext, known_tools: set[str]) -> list[dict]:
+    state_dir = ctx.env.state_dir
+    unfinished = []
+    for op_id in journal.find_unfinished(state_dir):
+        op = journal.load(state_dir, op_id)
+        target = journal.load(state_dir, op.undoes) if op.kind == "undo" and op.undoes else op
+        entries = target.data.get("entries")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise journal.JournalError("journal.json has invalid operation entries")
+        pending = [entry for entry in entries if not entry.get("reverted")]
+        pairs = set()
+        unknown_scope = not pending
+        for entry in pending:
+            known, unknown = _affected_pairs(entry, known_tools)
+            pairs.update(known)
+            unknown_scope |= unknown
+        unfinished.append(
+            {
+                "id": op_id,
+                "state": "needs_inspection",
+                "affected": [{"tool": tool, "kind": kind} for tool, kind in sorted(pairs)],
+                "unknown_scope": unknown_scope,
+            }
+        )
+    return unfinished
+
+
+def _overlay_unfinished(tools_data: list[dict], unfinished: list[dict]) -> None:
+    affected: dict[str, set[str]] = {}
+    for op in unfinished:
+        for pair in op["affected"]:
+            affected.setdefault(pair["tool"], set()).add(pair["kind"])
+    for tool in tools_data:
+        kinds = affected.get(tool["id"], set())
+        if kinds:
+            tool["previous_state"] = tool["state"]
+            tool["state"] = "needs_inspection"
+        for kind in tool["kinds"].keys() & kinds:
+            info = tool["kinds"][kind]
+            info["previous_state"] = info["state"]
+            info["state"] = "needs_inspection"
+
+
 def _render_human_status(tools_data: list[dict], undoable_count: int) -> str:
     lines = []
     for t in tools_data:
         ver_str = f" ({t['version']})" if t.get("version") else ""
-        lines.append(f"{t['label']} ({t['id']}){ver_str}: {t['state']}")
+        state = t["state"]
+        if t.get("previous_state"):
+            state += f" (detected state: {t['previous_state']})"
+        lines.append(f"{t['label']} ({t['id']}){ver_str}: {state}")
         if t.get("binary"):
             lines.append(f"  binary: {t['binary']}")
         for w in t.get("warnings", ()):
@@ -37,6 +125,8 @@ def _render_human_status(tools_data: list[dict], undoable_count: int) -> str:
                 continue
             k_state = k_info["state"]
             details = []
+            if k_info.get("previous_state"):
+                details.append(f"detected state: {k_info['previous_state']}")
             if k_info.get("items"):
                 details.append(f"items: {', '.join(k_info['items'])}")
             if k_info.get("reasons"):
@@ -53,36 +143,58 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     is_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
 
-    # 1. Check if initialised
-    config_file = ctx.env.config_dir / SOURCE_CONFIG_NAME
-    if not config_file.is_file():
-        if is_json:
-            data = {
-                "schema": 1,
-                "initialised": False,
-                "tools": [],
-                "undoable_operations": 0,
-            }
-            say_json(ctx, data)
-        elif quiet:
-            warn(ctx, "not initialised: run `all-agents init`")
-        else:
-            detections = detect_all(ctx.env, versions=versions, probe=ctx.probe)
-            say(ctx, render_detections(detections, ctx.env))
-            say(ctx, "not initialised: run `all-agents init`")
-        return 1
-
     adapters_by_id = {a.id: a for a in all_adapters()}
-
-    # 2. Load source configuration
     try:
-        source_config = load_source(ctx.env.config_dir, list(adapters_by_id.keys()))
-    except SourceError as exc:
+        unfinished = _unfinished_operations(ctx, set(adapters_by_id))
+    except journal.JournalError as exc:
         if is_json:
             say_json(ctx, {"schema": 1, "error": str(exc)})
         else:
             warn(ctx, str(exc))
         return 1
+
+    def report_error(exc: Exception) -> int:
+        if is_json:
+            say_json(ctx, {"schema": 1, "error": str(exc), "unfinished_operations": unfinished})
+        else:
+            warn(ctx, str(exc))
+            if unfinished:
+                if quiet:
+                    _warn_unfinished(ctx, unfinished)
+                else:
+                    warn(ctx, _render_unfinished(unfinished))
+        return 1
+
+    config_file = ctx.env.config_dir / SOURCE_CONFIG_NAME
+    if not config_file.is_file():
+        if is_json:
+            say_json(
+                ctx,
+                {
+                    "schema": 1,
+                    "initialised": False,
+                    "tools": [],
+                    "undoable_operations": 0,
+                    "unfinished_operations": unfinished,
+                },
+            )
+        elif quiet:
+            if unfinished:
+                _warn_unfinished(ctx, unfinished)
+            else:
+                warn(ctx, "not initialised: run `all-agents init`")
+        else:
+            detections = detect_all(ctx.env, versions=versions, probe=ctx.probe)
+            say(ctx, render_detections(detections, ctx.env))
+            say(ctx, "not initialised: run `all-agents init`")
+            if unfinished:
+                say(ctx, _render_unfinished(unfinished))
+        return 1
+
+    try:
+        source_config = load_source(ctx.env.config_dir, list(adapters_by_id))
+    except SourceError as exc:
+        return report_error(exc)
 
     # 3. Detect tools and read configurations
     detections = detect_all(ctx.env, versions=versions, probe=ctx.probe)
@@ -105,11 +217,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     try:
         plan = build_plan(ctx.env, active_adapters, desired) if active_adapters else Plan()
     except journal.JournalError as exc:
-        if is_json:
-            say_json(ctx, {"schema": 1, "error": str(exc)})
-        else:
-            warn(ctx, str(exc))
-        return 1
+        return report_error(exc)
 
     tools_data: list[dict] = []
     supported_kinds = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
@@ -245,11 +353,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         try:
             undoable_count = len(journal.list_undoable(ctx.env.state_dir))
         except journal.JournalError as exc:
-            if is_json:
-                say_json(ctx, {"schema": 1, "error": str(exc)})
-            else:
-                warn(ctx, str(exc))
-            return 1
+            return report_error(exc)
 
     has_issues = any(
         kd["state"] in ("differs", "conflict", "unreadable")
@@ -258,7 +362,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     )
 
     if quiet:
-        if has_issues:
+        if unfinished:
+            _warn_unfinished(ctx, unfinished)
+        elif has_issues:
             drifting = [
                 td["id"]
                 for td in tools_data
@@ -273,15 +379,19 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             )
         return 0
 
+    _overlay_unfinished(tools_data, unfinished)
     if is_json:
         data = {
             "schema": 1,
             "initialised": True,
             "tools": tools_data,
             "undoable_operations": undoable_count,
+            "unfinished_operations": unfinished,
         }
         say_json(ctx, data)
     else:
         say(ctx, _render_human_status(tools_data, undoable_count))
+        if unfinished:
+            say(ctx, _render_unfinished(unfinished))
 
-    return 2 if has_issues else 0
+    return 2 if has_issues or unfinished else 0

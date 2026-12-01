@@ -740,6 +740,7 @@ class ClaudeCodeAdapter(ToolAdapter):
                 inverse_argv=[*cli, "add-json", name, _compact(old), *scope_args],
                 description=f"{why} MCP server {mask_name(name)} in Claude Code",
                 releases=(ItemRef(self.id, Kind.MCP, name),) if release else (),
+                affected=() if release else ((self.id, Kind.MCP),),
             )
 
         for name, server in desired.items():
@@ -869,7 +870,7 @@ class ClaudeCodeAdapter(ToolAdapter):
             "write ~/.claude.json; the claude CLI must be on PATH (or set ALL_AGENTS_CLAUDE_BIN), "
             "otherwise the MCP changes are reported as conflicts and skipped",
             "the file is only read: a server added by Claude Code between the plan and the apply "
-            "makes the add fail and the engine reverts; a change in between is not detected "
+            "can make the add fail and require manual inspection; changes are not detected "
             "(a RunCli has no drift check)",
             "MCP: cwd and startup_timeout_sec cannot be stored; a remote server cannot carry "
             "args, env, env_vars or cwd; OAuth is Claude Code's default and is not written",
