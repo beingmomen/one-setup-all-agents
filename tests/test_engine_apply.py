@@ -619,6 +619,47 @@ class RevertTests(ApplyCase):
 
 
 class RunCliTests(ApplyCase):
+    def test_sensitive_argv_never_reaches_the_runner_journal_or_backups(self):
+        safe = ["tool", "mcp", "demo-server", '{"z": 1, "a": 2}']
+        sensitive_args = (
+            ["--token=one demo-planted-private"],
+            ["it's token=' demo-planted-private'"],
+            ['url "https://demo.test?token=[a;demo-planted-private]&mode=on" next'],
+            ['url "https://demo.test?token=\'a;demo-planted-private\'&mode=on" next'],
+            ["'X-Api-Key: '&demo-planted-private"],
+            ["'X-Api-Key: '&\u00a0demo-planted-private"],
+            ["-H", "'X-Api-Key: '&part\tdemo-planted-private"],
+            ["--header='X-Api-Key: '&part demo-planted-private"],
+            ["'X-Api-Key: ';demo-planted-private"],
+            ["'X-Api-Key: ',demo-planted-private"],
+            ["--token", "***"],
+        )
+        for args in sensitive_args:
+            literal = ["tool", *args]
+            for argv, inverse_argv in ((literal, safe), (safe, literal)):
+                with self.subTest(argv=argv, inverse_argv=inverse_argv):
+                    runner = FakeRunner()
+                    before = self.listing()
+                    with self.assertRaises(PlanError) as refused:
+                        self.apply(RunCli(argv, inverse_argv, "change demo server"), runner=runner)
+                    self.assertNotIn("demo-planted-private", str(refused.exception))
+                    self.assertEqual(runner.calls, [])
+                    self.assertEqual(self.listing(), before)
+
+    def test_undo_replays_clean_argv_verbatim_and_restores_exact_backup_bytes(self):
+        previous = b"legacy file with token=demo-legacy-value\r\n"
+        path = self.write(self.home / "a.txt", previous)
+        argv = ["tool", "mcp", "demo-server", '{"z":1,"a":2}']
+        inverse = ["tool", "mcp", "demo-server", ' { "y": 1, "a": 2 } ']
+        runner = FakeRunner()
+        op_id = self.apply(
+            self.edit(path, b"new file\n"), RunCli(argv, inverse, "change demo server"), runner=runner
+        )
+        self.assertNotIn(b"demo-legacy-value", journal.journal_path(self.state, op_id).read_bytes())
+        self.revert(op_id, runner=runner)
+        self.assertEqual(runner.calls, [argv, inverse])
+        self.assertEqual(path.read_bytes(), previous)
+
     def test_the_command_runs_through_the_runner_and_its_inverse_runs_on_revert(self):
         runner = FakeRunner()
         op = RunCli(

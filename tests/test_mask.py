@@ -1,12 +1,234 @@
 """Tests for _core.mask: credential and path masking."""
 
+import itertools
+import json
 import unittest
 
 import _bootstrap  # noqa: F401
+from mask_corpus import ARGV_CASES, ENV_CASES, JSON_CASES, REFERENCES, TEXT_CASES
 from one_setup_all_agents._core import mask
 
 
 class MaskTests(unittest.TestCase):
+    def test_compatibility_corpus(self):
+        cases = (
+            (mask.mask_text, TEXT_CASES),
+            (mask.mask_args, ARGV_CASES),
+            (mask.mask_json, JSON_CASES),
+            (lambda entry: mask.env_value_looks_secret(*entry), ENV_CASES),
+        )
+        for render, examples in cases:
+            for supplied, expected in examples:
+                with self.subTest(render=render.__name__, supplied=supplied):
+                    self.assertEqual(render(supplied), expected)
+        for reference in REFERENCES:
+            with self.subTest(reference=reference):
+                self.assertTrue(mask.is_env_ref(reference))
+                self.assertEqual(mask.mask_args(["--token", reference]), ["--token", reference])
+                self.assertFalse(mask.has_secret_argv(["--token", reference]))
+
+    def test_tokenizer_never_reveals_a_planted_value_or_changes_an_already_masked_value(self):
+        marker = "demo-planted-private"
+        payloads = (
+            marker,
+            f'"{marker}"',
+            f"'a\\'{marker}'",
+            f"a\\ {marker}",
+            f'"${{TOKEN}}"{marker}',
+            f"${{NAME:-${{DEFAULT}}{marker}}}",
+        )
+        for head, payload, tail in itertools.product(
+            ("token=", "Bearer ", "Cookie: "), payloads, ("", "\r\nnext")
+        ):
+            text = head + payload + tail
+            with self.subTest(text=text):
+                rendered = mask.mask_text(text)
+                self.assertNotIn(marker, rendered)
+                self.assertTrue(rendered.endswith(tail))
+                self.assertEqual(mask.mask_text(rendered), rendered)
+
+    def test_enclosing_quotes_keep_the_argument_after_a_masked_value(self):
+        for command, expected in (
+            ('tool "token=demo-marker another-word" next', 'tool "token=***" next'),
+            ('tool "token=${TOKEN}"demo-marker next', 'tool "token=***" next'),
+            ('tool "token="${TOKEN}"demo-marker" next', 'tool "token=***" next'),
+            ("tool 'token='one demo-marker one'' next", "tool 'token=***' next"),
+            ("tool 'Bearer 'one demo-marker one'' next", "tool 'Bearer ***' next"),
+        ):
+            with self.subTest(command=command):
+                rendered = mask.mask_text(command)
+                self.assertEqual(rendered, expected)
+                self.assertEqual(mask.mask_text(rendered), rendered)
+
+    def test_prose_apostrophe_does_not_hide_the_start_of_a_quoted_credential(self):
+        text = "it's token=' demo-marker' next"
+        expected = "it's token='***' next"
+        self.assertEqual(mask.mask_text(text), expected)
+        self.assertEqual(mask.mask_text(expected), expected)
+        self.assertTrue(mask.has_secret_text(text))
+        self.assertTrue(mask.has_secret_argv([text]))
+        for empty_value in ("echo 'token=' 'other'", "echo 'token=' other"):
+            with self.subTest(empty_value=empty_value):
+                self.assertEqual(mask.mask_text(empty_value), empty_value)
+                self.assertFalse(mask.has_secret_text(empty_value))
+                self.assertFalse(mask.has_secret_argv([empty_value]))
+
+    def test_bracketed_query_credentials_mask_all_parts_and_keep_adjacent_arguments(self):
+        values = (
+            "[a;demo-marker]",
+            "[a;demo-marker]glued-demo-marker",
+            '{"value":["a]&demo-marker",5]}',
+            r"[a\];demo-marker]",
+            "demo-marker",
+        )
+        url = "https://demo.test?token="
+        for value, template in itertools.product(values, ('url "{}" next', "url {} next")):
+            with self.subTest(value=value, template=template):
+                text = template.format(url + value + "&mode=on")
+                expected = template.format(url + "***&mode=on")
+                self.assertEqual(mask.mask_text(text), expected)
+                self.assertEqual(mask.mask_text(expected), expected)
+                self.assertTrue(mask.has_secret_text(text))
+                self.assertTrue(mask.has_secret_argv([text]))
+        malformed = 'url "' + url + '[a;demo-marker}&mode=on" next\r\nuntouched'
+        expected = 'url "' + url + '***\r\nuntouched'
+        self.assertEqual(mask.mask_text(malformed), expected)
+        self.assertEqual(mask.mask_text(expected), expected)
+        for reference in ("${TOKEN}", "{env:TOKEN}", "{{TOKEN}}"):
+            with self.subTest(reference=reference):
+                text = f'url "{url}{reference}&mode=on" next'
+                self.assertEqual(mask.mask_text(text), text)
+                self.assertFalse(mask.has_secret_text(text))
+                self.assertFalse(mask.has_secret_argv([text]))
+
+    def test_quoted_url_respects_inner_quote_boundaries_before_query_separators(self):
+        url = "https://demo.test?token="
+        values = (
+            ("'a;demo-marker'", "'***'"),
+            ("'a&demo-marker'", "'***'"),
+            (r"'a\'&demo-marker'", "'***'"),
+            ("'a;demo-marker'glued-demo-marker", "***"),
+            ("'a;demo-marker' more-demo-marker", "***"),
+        )
+        for (value, redacted), separator in itertools.product(values, "&;"):
+            with self.subTest(value=value, separator=separator):
+                tail = f'{separator}mode=on" next\r\nuntouched'
+                text = f'url "{url}{value}{tail}'
+                expected = f'url "{url}{redacted}{tail}'
+                self.assertEqual(mask.mask_text(text), expected)
+                self.assertEqual(mask.mask_text(expected), expected)
+                self.assertTrue(mask.has_secret_argv([text]))
+
+        for reference in REFERENCES:
+            text = f'url "{url}\'{reference}\'&mode=on" next'
+            with self.subTest(reference=reference):
+                self.assertEqual(mask.mask_text(text), text)
+                self.assertFalse(mask.has_secret_argv([text]))
+
+    def test_unclosed_inner_query_quote_consumes_up_to_outer_boundary(self):
+        text = 'url "https://demo.test?token=\'a;demo-marker&mode=on" next\r\nuntouched'
+        expected = 'url "https://demo.test?token=***" next\r\nuntouched'
+        self.assertEqual(mask.mask_text(text), expected)
+        self.assertEqual(mask.mask_text(expected), expected)
+        self.assertTrue(mask.has_secret_argv([text]))
+
+    def test_quoted_header_punctuation_masks_glued_payload_and_keeps_real_separator(self):
+        for quote, punctuation in itertools.product(("'", '"', "`"), "&;,"):
+            with self.subTest(quote=quote, punctuation=punctuation):
+                header = f"{quote}X-Api-Key: "
+                text = f"-H {header}{quote}{punctuation}demo-marker next"
+                expected = f"-H {header}***{quote} next"
+                self.assertEqual(mask.mask_text(text), expected)
+                self.assertEqual(mask.mask_text(expected), expected)
+                self.assertTrue(mask.has_secret_argv([text]))
+                bare_header = f"{header}{quote}{punctuation}demo-marker"
+                self.assertNotIn("demo-marker", mask.mask_args([bare_header])[0])
+                self.assertTrue(mask.has_secret_argv([bare_header]))
+                for tail in (punctuation, punctuation + " next", punctuation + "\r\nnext"):
+                    reference = f"-H {header}${{TOKEN}}{quote}{tail}"
+                    self.assertEqual(mask.mask_text(reference), reference)
+                    self.assertFalse(mask.has_secret_argv([reference]))
+
+    def test_header_prose_treats_unicode_spacing_as_payload(self):
+        for spacing, glued in itertools.product(("\u00a0", "\u2003"), ("", "&", ";part", ",part")):
+            with self.subTest(spacing=spacing, glued=glued):
+                text = f"-H 'X-Api-Key: '{glued}{spacing}demo-marker next\r\nuntouched"
+                expected = "-H 'X-Api-Key: ***' next\r\nuntouched"
+                self.assertEqual(mask.mask_text(text), expected)
+                self.assertEqual(mask.mask_text(expected), expected)
+                self.assertTrue(mask.has_secret_text(text))
+
+    def test_standalone_header_argument_masks_payload_through_its_end(self):
+        for spacing in (" ", "\t"):
+            with self.subTest(spacing=spacing):
+                header = f"'X-Api-Key: '&part{spacing}demo-marker"
+                args = ["-H", header, "--mode=on"]
+                expected = ["-H", "'X-Api-Key: ***", "--mode=on"]
+                self.assertEqual(mask.mask_args(args), expected)
+                self.assertEqual(mask.mask_args(expected), expected)
+                self.assertTrue(mask.has_secret_argv(args))
+                self.assertEqual(mask.mask_text("-H " + header), f"-H 'X-Api-Key: ***'{spacing}demo-marker")
+
+    def test_standalone_header_argument_preserves_complete_references(self):
+        for header in (
+            "X-Api-Key: \t ",
+            "X-Api-Key: ${TOKEN}",
+            'Authorization: "Bearer ${TOKEN}"',
+            "'Authorization: Bearer ${TOKEN}'\t",
+            "'X-Api-Key: \"${TOKEN}\"'",
+        ):
+            with self.subTest(header=header):
+                args = ["-H", header, "--mode=on"]
+                self.assertEqual(mask.mask_args(args), args)
+                self.assertFalse(mask.has_secret_argv(args))
+
+    def test_glued_header_payload_in_one_argument_stays_masked_after_internal_space(self):
+        prefixes = (" \t", "-H", "--header=", "--options=")
+        for prefix, space, tail in itertools.product(prefixes, (" ", "\t"), ("", "\r\nnext")):
+            with self.subTest(prefix=prefix, space=space, tail=tail):
+                start = f"{prefix}'X-Api-Key: "
+                header = f"{start}'&part{space}demo-marker{tail}"
+                args = [header, "--mode=on"]
+                expected = [f"{start}***{tail}", "--mode=on"]
+                self.assertEqual(mask.mask_args(args), expected)
+                self.assertEqual(mask.mask_args(expected), expected)
+                self.assertTrue(mask.has_secret_argv(args))
+                self.assertEqual(mask.mask_text(header), f"{start}***'{space}demo-marker{tail}")
+
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                args = [f"{prefix}'X-Api-Key: ${{TOKEN}}'& next", "--mode=on"]
+                self.assertEqual(mask.mask_args(args), args)
+                self.assertFalse(mask.has_secret_argv(args))
+
+    def test_structured_arguments_mask_complete_values_and_keep_neighboring_fields(self):
+        marker = "demo-planted-private"
+        for assignment in ("--token", "API_TOKEN"):
+            with self.subTest(assignment=assignment):
+                args = [f"{assignment}=a value with {marker}", "--mode=on"]
+                self.assertEqual(mask.mask_args(args), [f"{assignment}=***", "--mode=on"])
+                self.assertTrue(mask.has_secret_argv(args))
+        config = json.dumps({"api_key": marker, "mode": "on", "env": {"PWD": "/demo"}})
+        [shown] = mask.mask_args(["--config=" + config])
+        self.assertEqual(
+            json.loads(shown.removeprefix("--config=")),
+            {"api_key": "***", "mode": "on", "env": {"PWD": "/demo"}},
+        )
+        self.assertEqual(mask.mask_args([shown]), [shown])
+
+    def test_an_uninspectable_json_argument_is_never_displayed_as_prose(self):
+        for arg in ('{"token":"demo-unclosed"', '--config=[{"token":"demo-unclosed"}'):
+            with self.subTest(arg=arg):
+                self.assertTrue(mask.has_secret_argv([arg]))
+                self.assertNotIn("demo-unclosed", mask.mask_args([arg])[0])
+        self.assertEqual(mask.mask_args(["[::1]", "{{TOKEN}}"]), ["[::1]", "{{TOKEN}}"])
+
+    def test_detection_is_independent_of_whether_the_rendered_marker_changes(self):
+        args = ["--token", "***"]
+        self.assertEqual(mask.mask_args(args), args)
+        self.assertTrue(mask.has_secret_argv(args))
+        self.assertTrue(mask.has_secret_text("${NAME:-***}"))
+
     def test_token_shapes_built_at_runtime(self):
         shapes = [
             "ghp_" + "Ab1" * 8,

@@ -569,6 +569,14 @@ class RenderTests(PlanCase):
 
 
 class RenderMaskingTests(unittest.TestCase):
+    def test_clean_json_plan_display_keeps_sort_order_and_header_reference(self):
+        config = '{"mode":"on","headers":{"Authorization":"Bearer ${TOKEN}"}}'
+        plan = Plan([RunCli(["tool", "add", config], ["tool", "remove"], "add demo")])
+        self.assertIn(
+            '{"headers": {"Authorization": "Bearer ${TOKEN}"}, "mode": "on"}',
+            render_plan(plan),
+        )
+
     def test_secret_keys_and_numbers_are_masked_and_no_line_is_lost(self):
         from one_setup_all_agents.model import Conflict, Kind, RunCli
 
