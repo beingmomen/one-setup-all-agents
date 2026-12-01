@@ -304,6 +304,7 @@ class RunCli:
     description: str
     claims: tuple[ItemRef, ...] = ()
     releases: tuple[ItemRef, ...] = ()
+    affected: tuple[tuple[str, Kind], ...] = ()  # provenance without an ownership change
 
 
 @dataclass(frozen=True)

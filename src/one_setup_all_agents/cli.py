@@ -15,12 +15,12 @@ Exit codes (ADR 0018 §3):
   - 1: Refusal, error, lock contention, unfinished operation, invalid flag, or failed apply.
   - 3: Unresolved conflicts remain in the plan (both during dry-run and after apply).
 - all-agents status:
-  - 0: In sync (no pending operations or differences).
+  - 0: In sync, or a drift/recovery warning in quiet mode.
   - 1: Error (uninitialised, corrupted source config / syntax error, or unreadable
        ledger / state error).
-  - 2: Differences, conflicts, or unreadable tool configuration files exist.
+  - 2: Differences, conflicts, unreadable tool configuration, or unfinished operations.
 - all-agents undo:
-  - 0: Successful revert or nothing to undo.
+  - 0: Successful recovery, successful revert, or nothing to undo.
   - 1: Refusal, error, unforced drift detected, or inverse command was skipped
        during `undo --force`.
 
@@ -32,7 +32,7 @@ Behavior of each command (v0.1, global scope only):
     sync    Plan, show, and (after confirmation) apply the source config to every
             detected tool. Shows a dry run by default.
     status  Show, per tool and per kind, whether the tool matches the source config.
-    undo    Reverse the last operation from the unified journal.
+    undo    Recover unfinished work or reverse the last completed operation.
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "One setup for all your AI coding agents: a shared agent config for "
             f"{_tool_names()}. Write your config once, "
-            "every agent gets the same setup, and any change can be undone with one command."
+            "every agent gets the same setup, with journaled recovery and undo."
         ),
         epilog="Status: pre-alpha.",
     )
@@ -160,20 +160,26 @@ def build_parser() -> argparse.ArgumentParser:
     adv_status.add_argument(
         "--quiet",
         action="store_true",
-        help="print nothing when in sync, one summary line to stderr on drift, exit 0",
+        help="warn on drift or unfinished operations without failing the hook",
     )
     status.set_defaults(func=_cmd_status)
 
 
     undo = sub.add_parser(
         "undo",
-        help="reverse the last change with one command",
-        description="Reverse the last operation using the journal.",
+        help="recover unfinished work or undo the last completed operation",
+        description="Recover unfinished work or reverse the last completed operation.",
     )
     adv_undo = undo.add_argument_group("advanced options")
-    adv_undo.add_argument("--list", action="store_true", help="list operations that can be undone")
+    undo_mode = adv_undo.add_mutually_exclusive_group()
+    undo_mode.add_argument("--list", action="store_true", help="list operations that can be undone")
+    undo_mode.add_argument(
+        "--recover", metavar="OP_ID", help="recover only this unfinished operation",
+    )
     adv_undo.add_argument(
-        "--force", action="store_true", help="also revert files changed since the operation"
+        "--force",
+        action="store_true",
+        help="override ordinary drift or acknowledge manual recovery of CLI steps",
     )
     undo.set_defaults(func=_cmd_undo)
 

@@ -196,17 +196,17 @@ class CmdSyncTests(EngineCase):
         instr_file = self.env.config_dir / INSTRUCTIONS_NAME
         instr_file.write_text("# Updated instructions\n", encoding="utf-8")
 
-        journal.begin(self.env.state_dir, "unfinished-sync")
+        op = journal.begin(self.env.state_dir, "unfinished-sync")
 
         ctx, out, err = self._ctx()
         code = main(["sync", "--yes"], context=ctx)
         self.assertEqual(code, 1)
         self.assertIn(
-            "an earlier run did not finish; run `all-agents undo` to recover",
+            f"all-agents undo --recover {op.id}",
             err.getvalue(),
         )
 
-    def test_i_failing_runner_for_runcli_exits_one_and_reverts_home(self):
+    def test_i_failing_runner_for_runcli_exits_one_and_requires_recovery(self):
         # Configure fake claude binary so claude adapter plans RunCli for an added MCP server
         fake_binary = self.root / "fake_claude.exe"
         fake_binary.touch()
@@ -224,8 +224,11 @@ class CmdSyncTests(EngineCase):
 
         code = main(["sync", "--yes"], context=ctx)
         self.assertEqual(code, 1)
-        self.assertIn("put back", err.getvalue().lower())
-        self.assertEqual(self.listing(self.home), before_home)
+        self.assertIn("outcome of the forward command for CLI entry", err.getvalue())
+        (op_id,) = journal.find_unfinished(self.state)
+        self.assertIn(f"`all-agents undo --recover {op_id} --force`", err.getvalue())
+        self.assertNotIn(f"`all-agents undo --recover {op_id}`", err.getvalue())
+        self.assertNotEqual(self.listing(self.home), before_home)
 
     def test_j_source_error_bad_version_exits_one_and_writes_nothing(self):
         config_file = self.env.config_dir / SOURCE_CONFIG_NAME

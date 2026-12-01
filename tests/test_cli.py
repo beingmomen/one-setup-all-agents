@@ -67,6 +67,14 @@ class HelpTests(unittest.TestCase):
                 "advanced options:", out.lower(), f"missing advanced options group in {command}"
             )
 
+    def test_undo_help_and_recovery_argument_constraints(self):
+        code, out, _ = _run_main(["undo", "--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("--recover OP_ID", out)
+        code, _, err = _run_main(["undo", "--list", "--recover", "demo"])
+        self.assertEqual(code, 2)
+        self.assertIn("not allowed with argument --list", err)
+
     def test_epilog_status(self):
         _, out, _ = _run_main(["--help"])
         self.assertIn("Status: pre-alpha.", out)

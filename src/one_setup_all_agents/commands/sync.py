@@ -8,6 +8,7 @@ from ..adapters import all_adapters
 from ..config_source import SOURCE_CONFIG_NAME, SourceError, desired_all, load_source
 from ..context import CommandContext
 from ..detect import detect_all
+from ..engine import journal
 from ..engine.apply import apply_plan
 from ..engine.errors import (
     ApplyError,
@@ -23,6 +24,15 @@ from ..ui import confirm, say, warn
 
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     """Run the sync command: reconcile shared source config with detected tools."""
+    try:
+        unfinished = journal.find_unfinished(ctx.env.state_dir)
+    except JournalError as exc:
+        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        return 1
+    if unfinished:
+        warn(ctx, OpenOperationError(unfinished).recovery_hint())
+        return 1
+
     # (1) Check if initialised
     config_file = ctx.env.config_dir / SOURCE_CONFIG_NAME
     if not config_file.is_file():
@@ -120,8 +130,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except EngineLockedError as exc:
         warn(ctx, str(exc))
         return 1
-    except OpenOperationError:
-        warn(ctx, "an earlier run did not finish; run `all-agents undo` to recover")
+    except OpenOperationError as exc:
+        warn(ctx, exc.recovery_hint())
         return 1
     except (PlanError, ApplyError) as exc:
         warn(ctx, str(exc))

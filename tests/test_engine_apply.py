@@ -277,8 +277,11 @@ class AutomaticRevertTests(ApplyCase):
         before = self.listing()
         ledger_before = (self.state / "ledger.json").read_bytes()
 
-        failing = RunCli(["tool", "add", "boom"], ["tool", "remove", "boom"], "add boom")
-        runner = FakeRunner(fail_on=[["tool", "add", "boom"]])
+        def fail(_old):
+            raise OSError("disk went away")
+
+        failing = EditFile(self.home / "boom", fail, None, "edit boom")
+        runner = FakeRunner()
         ops = [
             self.edit(existing, b'{"keep": false}\n', claims=(MCP,)),
             self.edit(script, b"#!/bin/sh\necho changed\n"),
@@ -301,8 +304,8 @@ class AutomaticRevertTests(ApplyCase):
         self.assertEqual(journal.owned_items(self.state), {("example", "mcp", "old-server")})
         self.assertEqual(
             runner.calls,
-            [["tool", "add", "ok"], ["tool", "add", "boom"], ["tool", "remove", "ok"]],
-            "the inverse of the step that worked ran; the step that failed was not inverted",
+            [["tool", "add", "ok"], ["tool", "remove", "ok"]],
+            "the inverse of the verified CLI step ran",
         )
         op = journal.load(self.state, error.op_id)
         self.assertEqual((op.status, op.data["pending_revert"]), ("failed", False))
@@ -408,7 +411,9 @@ class AutomaticRevertTests(ApplyCase):
     def test_when_the_revert_itself_fails_the_journal_says_so_and_recovery_finishes_it(self):
         a = self.write(self.home / "a.txt", b"a-old")
         b = self.write(self.home / "b.txt", b"b-old")
-        runner = FakeRunner(fail_on=[["t", "boom"]])
+        def fail(_old):
+            raise OSError("disk went away")
+
         real_restore = backup_module.restore
         broken = {"on": True}
 
@@ -422,8 +427,7 @@ class AutomaticRevertTests(ApplyCase):
                 self.apply(
                     self.edit(a, b"a-new"),
                     self.edit(b, b"b-new"),
-                    RunCli(["t", "boom"], ["t", "unboom"], "boom"),
-                    runner=runner,
+                    EditFile(self.home / "boom", fail, None, "edit boom"),
                 )
         error = ctx.exception
         self.assertFalse(error.reverted)
@@ -474,7 +478,8 @@ class LockInteractionTests(ApplyCase):
             self.apply(
                 RunCli(["t", "x"], ["t", "y"], "boom"), runner=FakeRunner(fail_on=[["t", "x"]])
             )
-        self.apply(self.edit(self.home / "a.txt", b"x"))
+        with self.assertRaises(OpenOperationError):
+            self.apply(self.edit(self.home / "a.txt", b"x"))
 
 
 class RevertTests(ApplyCase):
@@ -648,14 +653,14 @@ class RunCliTests(ApplyCase):
         self.assertIn("exited with code 1", str(ctx.exception.__cause__))
         self.assertEqual(runner.calls, [["t", "x"]], "a failed command is not inverted")
 
-    def test_a_runner_that_raises_is_a_failure_and_the_inverse_is_tried_anyway(self):
+    def test_a_runner_that_raises_leaves_the_entry_pending(self):
         runner = FakeRunner(raise_on=["x"])
         with self.assertRaises(ApplyError) as ctx:
             self.apply(RunCli(["t", "x"], ["t", "y"], "x"), runner=runner)
-        self.assertTrue(ctx.exception.reverted)
-        self.assertEqual(runner.calls, [["t", "x"], ["t", "y"]])
+        self.assertFalse(ctx.exception.reverted)
+        self.assertEqual(runner.calls, [["t", "x"]])
 
-    def test_remove_then_add_where_the_add_fails_restores_the_old_entry(self):
+    def test_recover_remove_then_add_where_the_add_fails_restores_the_old_entry(self):
         remove = RunCli(
             ["tool", "remove", "demo-server"],
             ["tool", "add", "demo-server", "OLD"],
@@ -672,7 +677,10 @@ class RunCliTests(ApplyCase):
         runner = FakeRunner(fail_on=[["tool", "add", "demo-server", "NEW"]])
         with self.assertRaises(ApplyError) as ctx:
             self.apply(remove, add, runner=runner)
-        self.assertTrue(ctx.exception.reverted)
+        self.assertFalse(ctx.exception.reverted)
+        with self.assertRaises(RevertError):
+            recover_operation(self.env, run_cli=runner)
+        recover_operation(self.env, run_cli=runner, force=True)
         self.assertEqual(
             runner.calls,
             [
@@ -684,17 +692,19 @@ class RunCliTests(ApplyCase):
         )
         self.assertEqual(journal.owned_for(self.state, "example", "mcp"), {"demo-server"})
 
-    def test_a_planned_command_after_a_crash_is_inverted_and_a_failing_inverse_is_tolerated(self):
+    def test_a_planned_command_after_a_crash_requires_acknowledgement(self):
         op = RunCli(["t", "x"], ["t", "undo-x"], "x")
         runner = FakeRunner(fail_on=[["t", "undo-x"]])
         with self.process_dies():
             self.apply(op, runner=mock.Mock(side_effect=Crash))
         (op_id,) = journal.find_unfinished(self.state)
         self.assertEqual(self.entries(op_id)[0]["status"], "planned")
-        report = recover_operation_report(self, runner)
-        self.assertEqual(runner.calls, [["t", "undo-x"]])
-        self.assertEqual(report.uncertain, [1])
-        self.assertIn("may never have run", self.entries(op_id)[0]["revert_note"])
+        with self.assertRaises(RevertError):
+            recover_operation(self.env, run_cli=runner)
+        self.assertFalse(self.entries(op_id)[0].get("reverted"))
+        recover_operation(self.env, run_cli=runner, force=True)
+        self.assertEqual(runner.calls, [])
+        self.assertIn("manual recovery acknowledged", self.entries(op_id)[0]["revert_note"])
 
     def test_an_inverse_that_fails_for_a_done_command_stops_the_revert_and_resumes_later(self):
         runner = FakeRunner()
@@ -736,14 +746,6 @@ class RunCliTests(ApplyCase):
         with mock.patch.object(apply_module, "default_runner") as default:
             self.apply(self.edit(self.home / "a.txt", b"x"), runner=FakeRunner())
         default.assert_not_called()
-
-
-def recover_operation_report(case, runner):
-    """Like recover_operation, but return the RevertReport of the one open operation."""
-    from one_setup_all_agents.engine.revert import revert_operation as revert
-
-    (op_id,) = journal.find_unfinished(case.state)
-    return revert(case.env, op_id, run_cli=runner)
 
 
 class AdoptionCarrierTests(ApplyCase):

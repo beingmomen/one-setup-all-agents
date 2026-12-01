@@ -300,11 +300,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except EngineLockedError as exc:
         warn(ctx, f"engine is locked: {exc}")
         return 1
-    except OpenOperationError:
-        warn(
-            ctx,
-            "an earlier run did not finish; `all-agents undo` recovers it",
-        )
+    except OpenOperationError as exc:
+        warn(ctx, exc.recovery_hint())
         return 1
     except SourceError as exc:
         warn(ctx, f"proposed source is invalid: {exc}")

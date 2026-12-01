@@ -331,6 +331,8 @@ def begin(
 
 def load(state_dir: Path, op_id: str) -> Operation:
     """Load one operation's journal."""
+    if not isinstance(op_id, str) or not _OP_ID_RE.fullmatch(op_id):
+        raise JournalError("invalid operation ID")
     path = journal_path(state_dir, op_id)
     if not path.is_file():
         raise JournalError(f"no journal for operation {op_id}")
@@ -345,16 +347,26 @@ def find_unfinished(state_dir: Path) -> list[str]:
     `pending_revert` (an automatic revert that could not finish).
     """
     base = ops_dir(state_dir)
-    if not base.is_dir():
+    try:
+        children = sorted(base.iterdir())
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise JournalError(f"cannot read operation journals: {type(exc).__name__}") from exc
     found = []
-    for child in sorted(base.iterdir()):
+    for child in children:
         path = child / "journal.json"
         if not path.is_file():
             continue
         data = _read_json(path, JOURNAL_FORMAT, JOURNAL_VERSION)
+        if (
+            not _OP_ID_RE.fullmatch(child.name)
+            or data.get("id") != child.name
+            or data.get("status") not in STATUSES
+        ):
+            raise JournalError("journal.json has an invalid status or operation ID")
         if data["status"] == OPEN or (data["status"] == FAILED and data.get("pending_revert")):
-            found.append(data["id"])
+            found.append(child.name)
     return found
 
 

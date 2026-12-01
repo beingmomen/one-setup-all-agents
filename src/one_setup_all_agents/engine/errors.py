@@ -37,6 +37,10 @@ class JournalError(EngineError):
     """The journal or ledger on disk is missing, unreadable or not in the known format."""
 
 
+def recovery_command(op_id: str, *, force: bool = False) -> str:
+    return f"all-agents undo --recover {op_id}" + (" --force" if force else "")
+
+
 class OpenOperationError(EngineError):
     """An earlier operation did not finish (a crash, or a revert that was interrupted).
 
@@ -50,6 +54,10 @@ class OpenOperationError(EngineError):
             "call engine.apply.recover_operation(env) to put its changes back before applying again"
         )
 
+    def recovery_hint(self) -> str:
+        commands = ", ".join(f"`{recovery_command(op_id)}`" for op_id in reversed(self.op_ids))
+        return f"an earlier run did not finish; run {commands} to recover"
+
 
 class RevertError(EngineError):
     """A revert was refused (drift) or stopped half way.
@@ -57,6 +65,7 @@ class RevertError(EngineError):
     `drifted` lists the paths whose current state differs from what the journal recorded; when it
     is set nothing was changed. `partial` is True when some entries were already put back; the
     journal keeps track, and calling the revert again continues where it stopped.
+    `inspection_required` means an ambiguous CLI step still needs manual acknowledgement.
     """
 
     def __init__(
@@ -66,10 +75,16 @@ class RevertError(EngineError):
         op_id: str,
         drifted: Sequence[Path] = (),
         partial: bool = False,
+        manual_recovery: bool = False,
+        inspection_required: bool = False,
+        recovery_id: str | None = None,
     ) -> None:
         self.op_id = op_id
         self.drifted = list(drifted)
         self.partial = partial
+        self.manual_recovery = manual_recovery
+        self.inspection_required = inspection_required
+        self.recovery_id = recovery_id
         super().__init__(message)
 
 

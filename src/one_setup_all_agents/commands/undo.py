@@ -9,7 +9,13 @@ from ..context import CommandContext
 from ..detect import mask_home
 from ..engine import journal
 from ..engine import undo as undo_mod
-from ..engine.errors import BackupError, EngineLockedError, OpenOperationError, RevertError
+from ..engine.errors import (
+    BackupError,
+    EngineLockedError,
+    OpenOperationError,
+    RevertError,
+    recovery_command,
+)
 from ..ui import say, warn
 
 
@@ -36,7 +42,8 @@ def _has_journal(state_dir: Path) -> bool:
 
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     """Run the undo command: reverse operations from the write-ahead journal."""
-    if not _has_journal(ctx.env.state_dir):
+    recover_id = getattr(args, "recover", None)
+    if recover_id is None and not _has_journal(ctx.env.state_dir):
         if getattr(args, "list", False):
             say(ctx, "No undoable operations.")
         else:
@@ -71,6 +78,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         result = undo_mod.undo(
             ctx.env,
             force=getattr(args, "force", False),
+            recover_id=recover_id,
             run_cli=ctx.run_cli,
         )
     except BackupError as exc:
@@ -80,12 +88,30 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except RevertError as exc:
         msg = mask_home(str(exc), ctx.env)
         if getattr(exc, "drifted", None):
-            warn(ctx, f"revert refused due to drift: {msg}; use --force to override")
+            if exc.manual_recovery:
+                command = recovery_command(
+                    exc.recovery_id or exc.op_id, force=exc.inspection_required,
+                )
+                hint = "Restore the drifted paths. "
+                if exc.inspection_required:
+                    hint += (
+                        "Ensure the child process has stopped. Inspect the affected CLI step "
+                        "and restore the tool state from before the original forward step. "
+                    )
+                hint += f"Resume CLI recovery with `{command}`."
+            elif exc.recovery_id:
+                hint = f"Use `{recovery_command(exc.recovery_id, force=True)}` to override."
+            else:
+                hint = "Use --force to override."
+            warn(ctx, f"revert refused due to drift: {msg}. {hint}")
         else:
             warn(ctx, f"revert failed: {msg}")
         return 1
-    except (EngineLockedError, OpenOperationError) as exc:
+    except EngineLockedError as exc:
         warn(ctx, str(exc))
+        return 1
+    except OpenOperationError as exc:
+        warn(ctx, exc.recovery_hint())
         return 1
     except journal.JournalError as exc:
         warn(ctx, f"{exc}; restore from backup or reinitialise")
@@ -98,14 +124,17 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     if result is not None and result.recovered:
         say(ctx, f"recovered unfinished operation(s): {', '.join(result.recovered)}")
 
-    if result is None or not result.op_id:
+    if result is None:
         say(ctx, "Nothing to undo.")
         return 0
 
-    for desc in result.reverted_descriptions:
-        say(ctx, f"  {desc}")
+    for op_id, seq, phase in result.acknowledged_cli:
+        say(ctx, f"acknowledged manual recovery for operation {op_id}, CLI entry {seq} ({phase})")
 
-    say(ctx, f"undone operation {result.op_id} ({result.label})")
+    if result.op_id:
+        for desc in result.reverted_descriptions:
+            say(ctx, f"  {desc}")
+        say(ctx, f"undone operation {result.op_id} ({result.label})")
     say(ctx, f"{result.remaining} more can be undone")
 
     if result.skipped_cli:

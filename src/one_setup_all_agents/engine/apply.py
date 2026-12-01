@@ -25,7 +25,7 @@ import hashlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .._core.mask import mask_args, mask_name, mask_text
+from .._core.mask import mask_name, mask_text
 from ..model import Conflict, EditFile, Env, ItemRef, Kind, Link, Op, Plan, RunCli
 from . import backup, fsops, journal, links
 from .atomic import atomic_write, resolve_target
@@ -34,7 +34,9 @@ from .errors import (
     EngineError,
     OpenOperationError,
     PlanError,
+    RevertError,
     VerificationError,
+    recovery_command,
 )
 from .lock import engine_lock
 from .plan import runcli_has_secret, secret_conflict_reason
@@ -220,17 +222,22 @@ class _Run:
             before=None,
             after=None,
         )
+        if op.affected:
+            entry["affected"] = [{"tool": tool, "kind": kind.value} for tool, kind in op.affected]
         self.op.append(entry)
-        shown = mask_args(list(op.argv)[:3])
         try:
             code = self.runner(list(op.argv))
-        except BaseException as exc:  # no exit code is recorded: the outcome is unknown
-            self._fail_entry(entry, exc)
-            raise
+        except BaseException as exc:  # the exception can contain full argv and captured output
+            error = VerificationError(f"CLI entry {entry['seq']} raised {type(exc).__name__}")
+            self._fail_entry(entry, error)
+            if not isinstance(exc, Exception):
+                raise
+            raise error from None
         entry["result"] = {"exit_code": code}
         if code != 0:
-            self._fail_entry(entry, VerificationError(f"command {shown} exited with code {code}"))
-            raise VerificationError(f"command {shown} exited with code {code}")
+            error = VerificationError(f"CLI entry {entry['seq']} exited with code {code}")
+            self._fail_entry(entry, error)
+            raise error
         self._done(entry, op)
 
     # -- the end of a successful run ---------------------------------------------------------
@@ -316,16 +323,22 @@ def apply_plan(
 
 def _fail_run(env: Env, op: journal.Operation, runner: Runner, exc: BaseException) -> None:
     """Revert what this run did, mark the operation failed, and raise (always raises)."""
-    reason = mask_text(f"{type(exc).__name__}: {exc}")
+    last_entry = op.entries[-1] if op.entries else {}
+    if last_entry.get("type") == "run_cli" and last_entry["status"] == journal.ENTRY_FAILED:
+        reason = last_entry["error"]
+    else:
+        reason = mask_text(f"{type(exc).__name__}: {exc}")
     where = f"operation {op.id} failed ({reason})"
     try:
         revert_entries(env, op, runner)
     except Exception as revert_exc:
         op.set_status(journal.FAILED, error=reason, pending_revert=True)
+        recovery_hint = f". Run `{recovery_command(op.id)}` to resume recovery"
+        if isinstance(revert_exc, RevertError) and revert_exc.inspection_required:
+            recovery_hint = ""
         raise ApplyError(
-            f"{where}; the automatic revert did not finish: {revert_exc}. The journal is kept at "
-            f"{journal.journal_path(env.state_dir, op.id)}; fix the cause and call "
-            "engine.revert.revert_operation or engine.apply.recover_operation",
+            f"{where}. The automatic revert did not finish: {revert_exc}. The journal is kept at "
+            f"{journal.journal_path(env.state_dir, op.id)}{recovery_hint}",
             op_id=op.id,
             reverted=False,
         ) from exc
@@ -403,10 +416,21 @@ def _recapture_safety_copies(env: Env, op: journal.Operation, target_op: journal
                     op.save()
 
 
-def recover_locked(env: Env, runner: Runner, *, force: bool = False) -> list[str]:
-    """Put right every unfinished operation for a caller that already holds the lock."""
+def recover_locked(
+    env: Env, runner: Runner, *, force: bool = False, recover_id: str | None = None,
+) -> list[str]:
+    """Recover unfinished operations, or just the requested one, under the caller's lock."""
+    unfinished = journal.find_unfinished(env.state_dir)
+    if recover_id is not None:
+        if recover_id not in unfinished:
+            raise RevertError(
+                "the requested operation is no longer unfinished or does not exist; "
+                "nothing changed",
+                op_id=recover_id,
+            )
+        unfinished = [recover_id]
     recovered = []
-    for op_id in reversed(journal.find_unfinished(env.state_dir)):
+    for op_id in reversed(unfinished):
         op = journal.load(env.state_dir, op_id)
         if op.kind == "undo" and op.undoes:
             target_op = journal.load(env.state_dir, op.undoes)
@@ -423,13 +447,13 @@ def recover_locked(env: Env, runner: Runner, *, force: bool = False) -> list[str
             else:
                 if force:
                     _recapture_safety_copies(env, op, target_op)
-                revert_locked(env, target_op, runner, force=force)
+                revert_locked(env, target_op, runner, force=force, recovery_id=op.id)
                 op.set_status(journal.DONE)
                 op.data["pending_revert"] = False
                 op.save()
                 recovered.append(op_id)
         else:
-            revert_locked(env, op, runner, force=force)
+            revert_locked(env, op, runner, force=force, recovery_id=op.id)
             recovered.append(op_id)
     return recovered
 
