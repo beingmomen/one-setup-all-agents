@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
 ### Added
 - Docs: MCP servers guide (`docs/mcp.md`): source schema, variable references, per-tool translation, and limits (#1).
 - OpenCode: map `startup_timeout_sec` to per-server `timeout.startup` (milliseconds) in the v2 layout while preserving sibling `catalog` and `execution` timeout keys (#3).
