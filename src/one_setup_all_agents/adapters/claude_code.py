@@ -94,10 +94,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from .._core.mask import (
-    SECRET_NAME,
     env_value_looks_secret,
+    has_secret_argv,
+    is_header_credential_key,
+    is_secret_flag,
+    is_secret_key,
     looks_like_credential,
-    mask_args,
     mask_name,
 )
 from ..model import (
@@ -479,7 +481,6 @@ def _patched(old: Mapping, fresh: Mapping) -> dict:
 _REFERENCE_ONLY = re.compile(
     rf"(?:(?P<scheme>{HEADER_SCHEME_PATTERN}) )?\$\{{(?P<var>[A-Za-z_][A-Za-z0-9_]*)\}}"
 )
-_CREDENTIAL_KEY = re.compile(r"(?i)authorization|cookie")
 
 
 def _secret_field(node: object, path: tuple[str, ...] = ()) -> str | None:
@@ -492,8 +493,7 @@ def _secret_field(node: object, path: tuple[str, ...] = ()) -> str | None:
     """
     key = path[-1] if path else ""
     where = ".".join(mask_name(part) for part in path) or "(entry)"  # a key may look secret
-    credential_key = bool(SECRET_NAME.search(key) or _CREDENTIAL_KEY.search(key))
-    if credential_key and node is not None and not isinstance(node, str):
+    if is_secret_key(key) and node is not None and not isinstance(node, str):
         return where  # a number or a structure under a credential key is a secret too
     if isinstance(node, str):
         ref = _REFERENCE_ONLY.fullmatch(node)
@@ -501,8 +501,8 @@ def _secret_field(node: object, path: tuple[str, ...] = ()) -> str | None:
         if ref and (in_headers or not ref["scheme"]):
             # a name, not a secret (a scheme word only in a header), unless a part is a credential
             return where if _credential_in_ref(ref) else None
-        credential = _CREDENTIAL_KEY.search(key) and node  # as mask_json: any non-empty value
-        # env_value_looks_secret judges a JSON string field by field, any other text by pattern
+        # Claude expands only its own reference syntax in credential headers.
+        credential = is_header_credential_key(key) and bool(node)
         if env_value_looks_secret(key, node) or credential:
             return where
         return None
@@ -517,13 +517,11 @@ def _secret_field(node: object, path: tuple[str, ...] = ()) -> str | None:
     if isinstance(node, (list, tuple)):
         # a number right after `--token` is judged like a string there
         strings = [str(x) for x in node if isinstance(x, (str, int, float))]
-        if strings and mask_args(strings) != strings:
+        if has_secret_argv(strings):
             return where
         for before, item in zip([None, *node], node, strict=False):
             if (
-                isinstance(before, str)
-                and before.startswith("-")
-                and mask_args([before, "x"])[1] == "***"
+                is_secret_flag(before)
                 and isinstance(item, (dict, list, tuple))
             ):
                 return where  # a structure right after a secret flag

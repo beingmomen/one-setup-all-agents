@@ -17,10 +17,10 @@ from pathlib import Path
 from ._core import jsonc
 from ._core.mask import (
     env_value_looks_secret,
+    has_secret_argv,
+    has_secret_text,
     looks_like_credential,
-    mask_args,
     mask_name,
-    mask_text,
 )
 from .engine.plan import DesiredState
 from .model import HEADER_SCHEME_PATTERN, HEADER_SCHEME_RE, HeaderRef, McpServer, SkillRef
@@ -102,15 +102,15 @@ def server_secret_problems(server: ServerEntry | McpServer) -> list[str]:
     problems: list[str] = []
 
     # 1. command, url, cwd
-    if srv.command and mask_text(str(srv.command)) != str(srv.command):
+    if srv.command and has_secret_text(str(srv.command)):
         problems.append("command")
-    if srv.url and mask_text(str(srv.url)) != str(srv.url):
+    if srv.url and has_secret_text(str(srv.url)):
         problems.append("url")
-    if srv.cwd and mask_text(str(srv.cwd)) != str(srv.cwd):
+    if srv.cwd and has_secret_text(str(srv.cwd)):
         problems.append("cwd")
 
     # 2. args
-    if srv.args and mask_args(list(srv.args)) != [str(a) for a in srv.args]:
+    if has_secret_argv(srv.args):
         problems.append("arg")
 
     # 3. env (a variable NAME that is itself a credential counts too)

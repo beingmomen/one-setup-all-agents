@@ -11,7 +11,6 @@ to `DesiredState` when tools get different servers or skills). The loader is a l
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
@@ -19,11 +18,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .._core.mask import (
-    MASK,
-    loads_strict,
+    has_secret_argv,
     mask_args,
     mask_fallbacks,
-    mask_json,
     mask_name,
     mask_text,
 )
@@ -100,11 +97,8 @@ def _plan_kind(
 
 
 def runcli_has_secret(op: RunCli) -> bool:
-    """Return True if op.argv or op.inverse_argv changes under masking (a JSON argument is
-    judged field by field, never by patterns that could match across its delimiters)."""
-    return any(
-        _mask_argv(argv) != [_canonical(a) for a in argv] for argv in (op.argv, op.inverse_argv)
-    )
+    """Check both commands before the engine records them in the journal."""
+    return has_secret_argv(op.argv) or has_secret_argv(op.inverse_argv)
 
 
 def _refused_runcli(ops: Sequence[Op], i: int, tool: str, kind: Kind) -> tuple[tuple, Conflict]:
@@ -335,48 +329,8 @@ def merge_links(
 # -- rendering -----------------------------------------------------------------------------------
 
 
-_mask_json = mask_json
-
-
-def _json_arg(arg: str) -> object:
-    """The parsed JSON document an argument holds, or None."""
-    text = str(arg).strip()
-    if text[:1] in ("{", "["):
-        try:
-            return loads_strict(text)  # a key written twice: not parsed, so it is masked whole
-        except (ValueError, RecursionError):
-            return None  # judged as text by mask_args, which masks what it cannot inspect
-    return None
-
-
-def _canonical(arg: str) -> str:
-    """An argument as `_mask_argv` prints it when nothing is masked."""
-    doc = _json_arg(arg)
-    return str(arg) if doc is None else json.dumps(doc, sort_keys=True)
-
-
-def _mask_argv(argv: Sequence[str]) -> list[str]:
-    """Mask a command line: a JSON argument field by field, every other one with `mask_args`
-    (so a value after a secret flag is masked too, a JSON one included)."""
-    args = [str(a) for a in argv]
-    docs = [_json_arg(a) for a in args]
-    plain = mask_args(["{}" if d is not None else a for a, d in zip(args, docs, strict=True)])
-    out = []
-    for doc, masked in zip(docs, plain, strict=True):
-        if doc is None:
-            out.append(masked)
-        elif masked == MASK:  # a JSON value right after a secret flag
-            out.append(MASK)
-        else:
-            try:
-                out.append(json.dumps(_mask_json(doc), sort_keys=True))
-            except RecursionError:
-                out.append(MASK)
-    return out
-
-
 def _argv(argv: Sequence[str]) -> str:
-    return shlex.join(_mask_argv(argv))
+    return shlex.join(mask_args(argv, canonical=True))
 
 
 def _describe(op: Op, number: int) -> str:
