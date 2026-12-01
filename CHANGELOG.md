@@ -13,11 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docs: MCP servers guide (`docs/mcp.md`): source schema, variable references, per-tool translation, and limits (#1).
 - OpenCode: map `startup_timeout_sec` to per-server `timeout.startup` (milliseconds) in the v2 layout while preserving sibling `catalog` and `execution` timeout keys (#3).
 - ADR 0021 recording MCP source validation rules, literal-secret import behavior, and adapter alignment (#3).
+- `undo --recover OP_ID` recovers only that unfinished operation; if it has finished or is missing, the command exits with an error without undoing completed work. `--recover` works with `--force` and cannot be combined with `--list` (#7).
+- `status --json` adds `unfinished_operations` (each with `id`, `state` `needs_inspection`, `affected` tool/kind pairs and `unknown_scope`); an affected tool or kind shows `needs_inspection` and keeps its detected state in `previous_state` (#7).
+- ADR 0022 recording how unfinished operations are reported and how unverified CLI steps are recovered (#7).
+- ADR 0023 recording that secret detection and masking derive from the same analysis (#5).
 
 ### Changed
 - Source loader and adapters share one HTTP header scheme rule (`^[A-Za-z][A-Za-z0-9._-]*$`) (#3).
 - Preserve `description` on `ServerEntry` through `mcp.jsonc` load/render round trips without writing it to any tool (#3).
 - Update Claude Code `CLAUDE_CONFIG_DIR` notes: relocation of `.claude.json` is verified on Windows; relocation of `CLAUDE.md` and skills, and Linux/macOS, are unverified (#3).
+- `status` reports every unfinished operation (its ID, the affected tool/kind pairs or `global/unknown`, and the `all-agents undo --recover OP_ID` command) even when the tools match the source; it exits 2, and `status --quiet` prints one warning and exits 0 (#7).
+- `sync` checks for unfinished operations before reading the source, planning or reporting nothing to do, and stops with exit 1 and a hint naming `all-agents undo --recover OP_ID` (#7).
+- `undo`: an invocation that recovers an unfinished operation ends after the recovery; the preceding completed operation stays on the undo stack (#7).
+- Secret masking: a quote-, escape- and line-aware scanner (`_core/_masklex.py`) replaces the regular expressions that guessed value boundaries, and detection (`has_secret_argv`, `has_secret_text`) uses the same analysis as masking; the source checks, Claude Code's owned-entry check and the engine plan use it instead of comparing masked output with the input (#5).
+- `mask_args` keeps a clean JSON argument byte for byte; a rendered plan still sorts the keys of a standalone JSON argument, and clean JSON attached to a flag keeps its format (#5).
 
 ### Fixed
 - OpenCode: always own `headers` so removing the last header of an owned server removes `headers` from `opencode.jsonc` (#3).
@@ -79,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import note never carries a credential-shaped server name raw (masked like the field name); `status --json` keeps one conflict item per conflict, so two names that mask alike stay two items; a held-back command's direct secret reason replaces the conflict of its own server only, not an earlier one with the same masked name (#3).
 - Claude Code: a clean JSON value in `env` or `args` is no longer refused by text patterns that ran across its delimiters (the owned-entry check judges JSON field by field, like every other check) (#3).
 - JSONC editor: removing a member keeps a `/* ... */` comment that starts on the previous member's line and spans lines whole (#3).
+- A CLI step that exited non-zero, raised, or was left planned is no longer taken as having changed nothing: recovery stops and asks to stop the child process, inspect the tool and restore its state, then `all-agents undo --recover OP_ID --force` marks the step handled without running its inverse (#7).
+- Manual CLI recovery records in the journal that an inverse has started before running it; if the inverse fails or the process stops, recovery stops with that inverse pending inspection instead of rerunning it (#7).
+- Secret detection: a value that already reads `***` (`--token ***`, `${NAME:-***}`) still counts as a secret (#5).
+- Masking: escaped or glued value parts and a credential header with a space inside one argument are masked to the end of the value, and the arguments next to it stay visible (#5).
 
 ## [0.1.0] - 2026-11-10
 
