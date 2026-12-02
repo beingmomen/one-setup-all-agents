@@ -601,11 +601,6 @@ class ClaudeCodeAdapter(ToolAdapter):
         if bin_warning:
             warnings.append(bin_warning)
         configured = root.is_dir() or state_file(env).is_file()
-        if binary is None and configured:
-            warnings.append(
-                "the claude CLI was not found: MCP changes cannot be applied "
-                f"(put it on PATH or set {BIN_ENV})"
-            )
         return Detection(
             installed=binary is not None or configured,
             binary=binary,

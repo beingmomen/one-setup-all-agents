@@ -84,17 +84,21 @@ class CaptureRestoreTests(EngineCase):
         self.assertTrue((folder / "SKILL.md").exists())
 
     def test_symlink_to_a_file_round_trip(self):
-        if not POSIX:
-            self.skipTest("file symlinks need privileges on Windows")
         real = self.write(self.home / "real.txt", b"x")
         link = self.home / "link.txt"
-        os.symlink(real, link)
+        try:
+            os.symlink(real, link)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("file symlinks need privileges on Windows")
+            raise
+        original_target = os.readlink(link)
         state = backup.capture(self.state, OP, link, 1)
         self.assertEqual(state["state"], "symlink")
         link.unlink()
         backup.restore(self.state, OP, link, state)
         self.assertTrue(link.is_symlink())
-        self.assertEqual(os.readlink(link), str(real))
+        self.assertEqual(os.readlink(link), original_target)
 
     def test_directory_link_round_trip(self):
         if not can_make_dir_link(self.root):

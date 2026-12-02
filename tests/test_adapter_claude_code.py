@@ -36,6 +36,7 @@ from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.engine.errors import ApplyError
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
+    STATUS_CONFIG_ONLY,
     Conflict,
     EditFile,
     Env,
@@ -194,12 +195,13 @@ class PathTests(Base):
         self.assertIsNone(self.adapter.detect(bare).binary)
         self.assertFalse(self.adapter.detect(bare).installed)
 
-    def test_detect_warns_when_configured_but_the_cli_is_missing(self):
+    def test_detect_reports_config_only_without_a_missing_cli_warning(self):
         bare = self.make_env(with_cli=False)
         self.write_state({"numStartups": 1})
         detection = self.adapter.detect(bare)
         self.assertTrue(detection.installed)
-        self.assertTrue(any("claude CLI was not found" in w for w in detection.warnings))
+        self.assertEqual(detection.status, STATUS_CONFIG_ONLY)
+        self.assertFalse(detection.warnings)
 
     def test_find_cli_override_path_and_a_typo(self):
         self.assertEqual(find_cli(self.make_env())[:2], (str(self.binary), self.binary))

@@ -124,18 +124,22 @@ class BasicApplyTests(ApplyCase):
         self.assertFalse(self.state.exists())
 
     def test_an_edit_through_a_symlink_keeps_the_link_and_undo_restores_the_real_file(self):
-        if not POSIX:
-            self.skipTest("file symlinks need privileges on Windows")
         real = self.write(self.home / "dotfiles" / "cfg.json", b"{}\n", 0o600)
         link = self.home / "cfg.json"
-        os.symlink(real, link)
+        try:
+            os.symlink(real, link)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("file symlinks need privileges on Windows")
+            raise
         op_id = self.apply(self.edit(link, b'{"a": 1}\n'))
         self.assertTrue(link.is_symlink())
         self.assertEqual(real.read_bytes(), b'{"a": 1}\n')
         self.revert(op_id)
         self.assertTrue(link.is_symlink())
         self.assertEqual(real.read_bytes(), b"{}\n")
-        self.assertEqual(self.mode(real), 0o600)
+        if POSIX:
+            self.assertEqual(self.mode(real), 0o600)
 
     def test_an_edit_that_changes_nothing_writes_nothing(self):
         path = self.write(self.home / "a.txt", b"same")
