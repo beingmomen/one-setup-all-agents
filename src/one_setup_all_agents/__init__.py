@@ -16,4 +16,4 @@ Layout:
     adapters/    one module per tool; adapters detect, read and plan, never write
 """
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"

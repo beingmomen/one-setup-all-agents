@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-02
+
+### Fixed
+- Claude Code: a missing CLI is reported as a conflict when a pending MCP change requires it. Tool detection still reports invalid path overrides (#12).
+- `sync`, including `sync --dry-run`, now names the missing `config.toml` and directs users to `all-agents init` (#12).
+
+### Changed
+- Document initialization, how to merge hand-written MCP entries after import, and how to target OpenCode in `sync` (#12).
+- Run the engine's file symlink backup and undo tests on Windows when the environment permits symlink creation (#13).
+
 ## [0.1.1] - 2026-12-01
 
 ### Added
