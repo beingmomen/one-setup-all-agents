@@ -50,6 +50,8 @@ initialised operation 20261110T024601Z-71bf
 the safety snapshot is kept permanently
 ```
 
+`all-agents init --dry-run` previews the import. Complete `init` to create the `config.toml` required by `sync`, including `sync --dry-run`. If you set `--config-dir`, use the same directory for both commands. See the [MCP guide](docs/mcp.md#where-mcpjsonc-lives) if you already drafted an `mcp.jsonc`.
+
 ### 2. Review and apply changes to all agents
 
 Preview the planned changes across all tools, then confirm to apply:

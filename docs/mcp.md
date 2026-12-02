@@ -12,6 +12,10 @@
 
 You can override the source directory on any OS with `--config-dir DIR` or the `ALL_AGENTS_CONFIG_DIR` environment variable (`--config-dir` takes precedence over the environment variable).
 
+`all-agents sync`, including `sync --dry-run`, requires `config.toml`. Use `all-agents init --dry-run` to preview the import, then complete `all-agents init` to create the shared config before you preview sync changes. If you pass `--config-dir`, use the same directory for both commands.
+
+If you already drafted an `mcp.jsonc`, keep it outside the shared source directory during `init` so the import can create its own file. After `init`, merge the draft's server definitions into the generated file, keeping the imported entries. If `init` created no `mcp.jsonc`, copy your draft into the source directory.
+
 The file uses UTF-8 JSONC: `//` line comments, `/* */` block comments, and trailing commas are allowed. A UTF-8 BOM is accepted when reading; newly generated source files use LF (`\n`) line endings.
 
 ## `mcp.jsonc` Schema
@@ -353,6 +357,12 @@ See the individual reports in [`docs/verification/`](verification/) and the [Sup
 - **`Conflict` (something in the way):**
   - Reported when a server with the same name already exists, was not created or adopted by `all-agents`, and differs from what would be written (an identical unowned entry is left alone with no conflict, unless it carries literal HTTP headers, which is always a conflict), when a tool config file cannot be parsed, or when the `claude` CLI is missing for a pending Claude Code MCP change.
   - Conflicting items are left untouched. They appear under `Conflicts (left alone, not changed):` in `sync` (exit code `3`) and as `mcp: conflict (...)` in `status` (exit code `2`). A tool config that cannot be read or parsed is a `Conflict` in the `sync` plan, but `status` checks the reader first and shows it as `mcp: unreadable (...)` (also exit code `2`).
+
+`init` enables detected tools in `config.toml`, including tools whose configuration exists without a CLI binary. Leftover Claude Code settings can therefore make Claude a target for servers without a `tools` list. `sync` reports a conflict when a pending Claude MCP change requires the missing CLI. If you use OpenCode only, choose the scope you need.
+
+- For a single MCP preview, run `all-agents sync --dry-run --only mcp --tool opencode`.
+- To target OpenCode for a specific server, set `"tools": ["opencode"]` on that server in `mcp.jsonc`.
+- To exclude Claude from all sync runs, set `enabled = false` under `[tools.claude]` in `config.toml`.
 
 ## Walkthrough: From OpenCode to All Tools
 

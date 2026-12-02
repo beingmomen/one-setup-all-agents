@@ -36,7 +36,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     # (1) Check if initialised
     config_file = ctx.env.config_dir / SOURCE_CONFIG_NAME
     if not config_file.is_file():
-        warn(ctx, "not initialised; run `all-agents init`")
+        warn(ctx, f"Missing {SOURCE_CONFIG_NAME}. To initialise, run `all-agents init`.")
         return 1
 
     # (2) Load source

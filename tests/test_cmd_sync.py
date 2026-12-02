@@ -64,14 +64,53 @@ class CmdSyncTests(EngineCase):
         )
         return ctx, out, err
 
-    def test_not_initialised_exits_one(self):
-        config_file = self.env.config_dir / SOURCE_CONFIG_NAME
-        config_file.unlink()
+    def test_missing_config_toml_refuses_sync_even_with_mcp_source(self):
+        (self.env.config_dir / SOURCE_CONFIG_NAME).unlink()
+        (self.env.config_dir / MCP_NAME).write_text(
+            '{"version": 1, "servers": {"demo-server": {"command": "demo-cmd"}}}',
+            encoding="utf-8",
+        )
+        before_files = self.listing()
+        before_state = self.listing(self.state)
 
-        ctx, out, err = self._ctx()
-        code = main(["sync"], context=ctx)
-        self.assertEqual(code, 1)
-        self.assertIn("not initialised; run `all-agents init`", err.getvalue())
+        for options in (("--yes",), ("--dry-run", "--only", "mcp")):
+            with self.subTest(options=options):
+                ctx, out, err = self._ctx()
+                code = main(["sync", *options], context=ctx)
+                self.assertEqual(code, 1)
+                self.assertIn(SOURCE_CONFIG_NAME, err.getvalue())
+                self.assertIn("run `all-agents init`", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(self.listing(), before_files)
+                self.assertEqual(self.listing(self.state), before_state)
+                self.assertFalse(self.runner.calls)
+
+    def test_missing_claude_cli_only_surfaces_for_pending_claude_mcp_changes(self):
+        source = self.env.config_dir / MCP_NAME
+        for target, exit_code in (("opencode", 0), ("claude", 3)):
+            with self.subTest(target=target):
+                source.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "servers": {"demo-server": {"command": "demo-cmd", "tools": [target]}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ctx, out, err = self._ctx()
+
+                code = main(["sync", "--dry-run", "--only", "mcp"], context=ctx)
+
+                self.assertEqual(code, exit_code)
+                self.assertNotIn("the claude CLI was not found", err.getvalue())
+                if target == "opencode":
+                    self.assertIn("Plan: 1 change(s), 0 conflict(s)", out.getvalue())
+                    self.assertNotIn("the claude CLI was not found", out.getvalue())
+                else:
+                    self.assertIn("claude mcp 'demo-server'", out.getvalue())
+                    self.assertIn("the claude CLI was not found", out.getvalue())
+                self.assertFalse(self.runner.calls)
 
     def test_a_dry_run_prints_plan_and_writes_nothing(self):
         instr_file = self.env.config_dir / INSTRUCTIONS_NAME
