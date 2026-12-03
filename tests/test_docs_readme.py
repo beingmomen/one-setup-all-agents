@@ -34,7 +34,8 @@ class DocsReadmeTests(unittest.TestCase):
         parser = cli.build_parser()
         # Extract commands from fenced code blocks
         in_fence = False
-        all_agents_cmds: list[str] = []
+        cli_prefixes = ("all-agents ", "python -m one_setup_all_agents ")
+        cli_commands: list[tuple[str, list[str]]] = []
         install_cmds: list[str] = []
 
         for line in self.readme_text.splitlines():
@@ -43,17 +44,19 @@ class DocsReadmeTests(unittest.TestCase):
                 in_fence = not in_fence
                 continue
             if in_fence:
-                if stripped.startswith("all-agents "):
-                    all_agents_cmds.append(stripped)
-                elif stripped.startswith("uvx one-setup-all-agents ") or stripped.startswith("pipx install one-setup-all-agents"):
+                for prefix in cli_prefixes:
+                    if stripped.startswith(prefix):
+                        cli_commands.append((stripped, stripped[len(prefix):].split()))
+                        break
+                if stripped.startswith(("uvx one-setup-all-agents ", "pipx install one-setup-all-agents")):
                     install_cmds.append(stripped)
 
-        self.assertGreater(len(all_agents_cmds), 0, "No all-agents commands found in README")
+        for prefix in cli_prefixes:
+            self.assertTrue(any(cmd.startswith(prefix) for cmd, _ in cli_commands),
+                            f"No {prefix.strip()} commands found in README")
         self.assertGreater(len(install_cmds), 0, "No install commands found in README")
 
-        for cmd in all_agents_cmds:
-            # Parse arguments without --help which causes SystemExit
-            tokens = cmd.split()[1:]
+        for cmd, tokens in cli_commands:
             try:
                 parsed = parser.parse_args(tokens)
                 self.assertIsNotNone(parsed.command, f"Failed to parse valid subcommand from '{cmd}'")

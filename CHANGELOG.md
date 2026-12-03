@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Document the Python module workaround for Windows 11 Smart App Control blocking the CLI launchers (#21).
+
 ## [0.1.2] - 2026-12-02
 
 ### Fixed
