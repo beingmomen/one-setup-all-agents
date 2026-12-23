@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Updated on journal and ledger format 2, ledger-table deltas and baselines by [0027](0027-engine-v1-1.md).
+
 ## Context
 
 "Any change can be undone with one command" is the product promise and the top risk. A previous prototype of this idea kept four different manifest formats, needed the user to pass a folder path to roll back, refused changed files without a way forward, wrote one tool's config through a non-atomic remove-then-add, and treated links as something other than files. This project has one format for every kind of change.

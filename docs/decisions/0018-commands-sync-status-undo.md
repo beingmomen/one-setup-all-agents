@@ -3,6 +3,10 @@
 Status: Proposed
 
 Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
+Updated on `status` records, flags and exit codes by [0024](0024-drift-model-and-status.md).
+Updated on the hidden session-start command by [0025](0025-session-notice-and-host-surfaces.md).
+Updated on the `resolve` command by [0026](0026-resolve-command.md).
+Updated on the global `--state-dir` flag by [0027](0027-engine-v1-1.md).
 
 Phase 5 implements the core public commands that maintain configurations across tools: `all-agents sync`, `all-agents status`, and `all-agents undo`.
 

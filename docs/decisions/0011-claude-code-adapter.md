@@ -3,6 +3,8 @@
 Status: Accepted
 
 Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
+Updated on CLI step subjects and fingerprints by [0027](0027-engine-v1-1.md).
+Updated on per-tool disable on Claude Code by [0028](0028-source-schema-disable-and-shared-skills.md).
 
 This records the choices made while porting the Claude Code adapter (`adapters/claude_code.py`). It changes no rule of 0005 to 0010. Where it settles an open point of an accepted ADR, it says so. Facts marked [docs] come from the official Claude Code documentation, [prototype] from the legacy implementation this project grew out of (ported in `_core/`), and [unverified] were not checked against a live tool.
 

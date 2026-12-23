@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Updated on CLI step fingerprints, `effect: "none"` and `inverse_started` before every inverse by [0027](0027-engine-v1-1.md).
+
 This updates the CLI recovery behavior in [0010](0010-engine-v1.md), the Claude Code
 replacement behavior in [0011](0011-claude-code-adapter.md), and the command behavior in
 [0018](0018-commands-sync-status-undo.md).

@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Updated on ledger-only operations and adapter callbacks injected into the engine by [0027](0027-engine-v1-1.md).
+
 ## Decision
 
 - An adapter **detects, reads and plans. It never writes.** It returns `Op` objects. Only `engine/` touches the disk, takes backups, keeps the journal, verifies and undoes.

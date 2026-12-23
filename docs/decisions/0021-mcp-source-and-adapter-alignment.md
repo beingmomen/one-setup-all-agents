@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Updated on `disabled_for` in `mcp.jsonc` by [0028](0028-source-schema-disable-and-shared-skills.md).
+
 Supersedes in part: [0015](0015-source-layout-v1.md) (point 2: `mcp.jsonc` transport rules, secret checks, header schemes, and `description`), [0017](0017-init-import-adoption-snapshot.md) (point 4: MCP literal-secret import behavior), and [0019](0019-verification-results-v0.1.md) (OpenCode startup timeout note; scope of the `CLAUDE_CONFIG_DIR` verification).
 
 While documenting `docs/mcp.md`, several discrepancies were found between earlier ADRs, the source loader, and the four tool adapters. This ADR records the real rules and aligns the loader and adapters.

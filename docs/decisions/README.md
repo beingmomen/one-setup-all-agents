@@ -27,5 +27,10 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0021](0021-mcp-source-and-adapter-alignment.md) | MCP source and adapter alignment | Proposed |
 | [0022](0022-interrupted-cli-recovery.md) | Report unfinished operations and require inspection of unverified CLI steps | Accepted |
 | [0023](0023-structured-secret-masking.md) | Derive secret detection and masking from the same analysis | Accepted |
+| [0024](0024-drift-model-and-status.md) | Drift model and status v1-additive | Accepted |
+| [0025](0025-session-notice-and-host-surfaces.md) | Session-start drift notice and host surfaces | Accepted |
+| [0026](0026-resolve-command.md) | The `resolve` command | Accepted |
+| [0027](0027-engine-v1-1.md) | Engine v1.1 | Accepted |
+| [0028](0028-source-schema-disable-and-shared-skills.md) | Source schema for per-tool disable, the hook switch, and shared skill folders | Accepted |
 | [0035](0035-junctions-and-safe-restore.md) | Junctions without a target, and a restore that never loses the current entry | Accepted |
 | [0036](0036-windows-state-directory-acl.md) | Private permissions for the state directory on Windows | Accepted |

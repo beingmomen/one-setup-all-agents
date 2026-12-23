@@ -2,6 +2,9 @@
 
 Status: Accepted (the maintainer accepted the recommendation on each open point below)
 
+Updated on the ownership transfer of shared skill links by [0027](0027-engine-v1-1.md).
+Updated on shared skill folders and `[[skills.config]]` by [0028](0028-source-schema-disable-and-shared-skills.md).
+
 This records the choices made while porting the Codex adapter (`adapters/codex.py`) and while fixing a bug in how the engine merges skill links that two tools share. It changes no rule of 0005 to 0011. Where it settles an open point of an accepted ADR, it says so. Facts marked [docs] come from the Codex source and documentation (read through the `context7` index of the `openai/codex` repository), [prototype] from the legacy implementation this project grew out of (ported in `_core/`), and [unverified] were not checked against a live tool.
 
 ## Decision
