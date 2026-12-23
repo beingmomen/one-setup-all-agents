@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 
-from ..adapters import all_adapters
-from ..config_source import SOURCE_CONFIG_NAME, SourceError, desired_all, load_source
+from ..adapters import ToolAdapter, all_adapters
+from ..config_source import (
+    SOURCE_CONFIG_NAME,
+    SourceConfig,
+    SourceError,
+    desired_all,
+    load_source,
+)
 from ..context import CommandContext
 from ..detect import detect_all
 from ..engine import journal
@@ -18,10 +25,26 @@ from ..engine.errors import (
     PlanError,
     StateDirError,
 )
-from ..engine.plan import build_plan, render_plan
-from ..model import Conflict, Kind
+from ..engine.plan import build_plan, link_consumers, render_plan
+from ..model import Conflict, Detection, Env, Kind, Plan, WantedLink
 from ..ui import confirm, say, warn
 from ._state import is_real_run, protect_existing_state
+
+
+def _active_ids(source: SourceConfig, detections: Sequence[Detection]) -> list[str]:
+    """The tools that are both installed and enabled in the shared config, in plan order."""
+    installed = {d.tool for d in detections if d.installed}
+    return sorted(tool for tool, s in source.tools.items() if s.enabled and tool in installed)
+
+
+def _wanted_links_now(env: Env, adapters_by_id: Mapping[str, ToolAdapter]) -> list[WantedLink]:
+    """The skill links that every active tool wants, read again while the engine holds the lock."""
+    try:
+        source = load_source(env.config_dir, list(adapters_by_id))
+    except SourceError as exc:
+        raise PlanError(f"the shared config changed: {exc}; nothing was written") from exc
+    active = _active_ids(source, detect_all(env, versions=False))
+    return link_consumers(env, [adapters_by_id[t] for t in active], desired_all(source, active))
 
 
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
@@ -51,9 +74,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     # (3) Detections and tool filtering
     detections = detect_all(ctx.env, versions=False)
-    installed_ids = {d.tool for d in detections if d.installed}
-    enabled_ids = {tid for tid, s in source_config.tools.items() if s.enabled}
-    candidate_ids = installed_ids & enabled_ids
+    active_ids = _active_ids(source_config, detections)
+    candidate_ids = set(active_ids)
 
     if getattr(args, "tool", None):
         for t in args.tool:
@@ -84,11 +106,18 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         kinds = None
 
     # (6) Desired state and plan generation
+    # Selected tools and kinds decide what is written. Every active tool protects the shared skill
+    # links it still wants (docs/decisions/0027).
     chosen_ids = sorted(candidate_ids)
-    desired = desired_all(source_config, chosen_ids)
+    desired = desired_all(source_config, active_ids)
     active_adapters = [adapters_by_id[tid] for tid in chosen_ids]
+    consumers = [adapters_by_id[tid] for tid in active_ids]
+
+    def make_plan() -> Plan:
+        return build_plan(ctx.env, active_adapters, desired, kinds=kinds, consumers=consumers)
+
     try:
-        plan = build_plan(ctx.env, active_adapters, desired, kinds=kinds)
+        plan = make_plan()
     except JournalError as exc:
         warn(ctx, f"{exc}; restore from backup or reinitialise")
         return 1
@@ -132,6 +161,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             label="sync",
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
+            wanted_links=lambda: _wanted_links_now(ctx.env, adapters_by_id),
         )
     except EngineLockedError as exc:
         warn(ctx, str(exc))
@@ -151,7 +181,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     # (13) Re-plan verification
     try:
-        re_plan = build_plan(ctx.env, active_adapters, desired, kinds=kinds)
+        re_plan = make_plan()
     except JournalError as exc:
         warn(ctx, f"{exc}; restore from backup or reinitialise")
         return 1

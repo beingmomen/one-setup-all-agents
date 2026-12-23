@@ -1,11 +1,14 @@
-"""Classify observed items against the finalized plan (docs/decisions/0024). Pure."""
+"""Classify observed items against the finalized plan (docs/decisions/0024).
+
+Read-only: the file system is asked only whether two link paths are one entry (`fsops.entry_key`).
+"""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 
-from ..engine.plan import _norm as link_key
+from ..engine.fsops import entry_key
 from ..model import UNKNOWN, Conflict, ItemRef, Kind, Link, Op, Plan
 from .model import Action, Item, Recommendation, Record, State, item_id
 
@@ -33,8 +36,7 @@ def state_of(item: Item) -> State | None:
 class PlanEffects:
     """What the finalized plan does to each item, by the claims, releases and paths of its ops."""
 
-    def __init__(self, plan: Plan, items: Iterable[Item]) -> None:
-        self._agreeing = {i.ref for i in items if i.view.agrees}
+    def __init__(self, plan: Plan) -> None:
         self._claims: dict[ItemRef, Op] = {}
         self._releases: dict[ItemRef, Op] = {}
         self._places: dict[str, Link] = {}
@@ -42,15 +44,7 @@ class PlanEffects:
             self._claims.update(dict.fromkeys(op.claims, op))
             self._releases.update(dict.fromkeys(op.releases, op))
             if isinstance(op, Link):
-                self._places[link_key(op.link)] = op
-
-    def _only_ownership(self, op: Op) -> bool:
-        """A `Link` to where the entry already leads: it moves ownership and changes no file."""
-        return (
-            isinstance(op, Link)
-            and op.target is not None
-            and any(ref in self._agreeing for ref in op.claims)
-        )
+                self._places[entry_key(op.link)] = op
 
     def on(self, item: Item) -> tuple[Action, bool]:
         """The change of the item's content, and whether `sync` touches its ownership record."""
@@ -58,7 +52,7 @@ class PlanEffects:
         ours = op is not None
         if op is None and item.place is not None:  # another tool's op on a shared folder entry
             op = self._places.get(item.place)
-        if op is None or self._only_ownership(op):
+        if op is None or (isinstance(op, Link) and op.transfer):  # only the ownership moves
             return Action.NONE, ours
         writes = item.ref in op.claims or (isinstance(op, Link) and op.target is not None)
         if writes:
@@ -102,7 +96,7 @@ def classify(
     `kinds` are the (tool, kind) pairs the items were observed for. A conflict there that names no
     observed item becomes a kind-wide row, so that it is never lost.
     """
-    effects = PlanEffects(plan, items)
+    effects = PlanEffects(plan)
     known = {item.ref for item in items}
     blockers: dict[ItemRef, list[str]] = {}
     general: dict[tuple[str, Kind], list[str]] = {}

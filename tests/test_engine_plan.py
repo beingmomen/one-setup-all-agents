@@ -11,7 +11,6 @@ from one_setup_all_agents.engine import journal
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.plan import (
     DesiredState,
-    _norm,
     build_plan,
     merge_links,
     render_plan,
@@ -198,16 +197,18 @@ class SharedLinkTests(PlanCase):
             self.assertEqual(merged[0].claims, (ref_b,))
             self.assertEqual(merged[0].releases, (ref_a,))
 
-    def test_different_targets_for_one_path_keep_the_first_and_report_a_conflict(self):
+    def test_different_targets_for_one_path_write_nothing_and_report_both(self):
         ref_a, ref_b = (ItemRef(t, Kind.SKILLS, "s") for t in ("example", "shared"))
         dest = self.skills / "s"
         one, two = self.home / "one", self.home / "two"
         merged = merge_links(
             [Link(dest, one, "a", claims=(ref_a,)), Link(dest, two, "b", claims=(ref_b,))]
         )
-        self.assertEqual([type(op) for op in merged], [Link, Conflict])
-        self.assertEqual(merged[0].target, one)
-        self.assertEqual((merged[1].tool, merged[1].key, merged[1].path), ("shared", "s", dest))
+        self.assertEqual([type(op) for op in merged], [Conflict, Conflict])
+        self.assertEqual(
+            [(op.tool, op.key, op.path) for op in merged],
+            [("example", "s", dest), ("shared", "s", dest)],
+        )
 
     def test_the_fallback_flag_survives_only_if_every_adapter_allows_it(self):
         dest, src = self.skills / "s", self.home / "src"
@@ -326,28 +327,29 @@ class WithdrawnSharedLinkTests(PlanCase):
         (op,) = [op for op in plan.executable if isinstance(op, Link)]
         self.assertIsNone(op.target)
 
-    def test_a_link_that_does_not_point_where_the_other_tool_wants_is_not_kept_for_it(self):
+    def test_a_link_that_does_not_point_where_the_other_tool_wants_is_not_removed(self):
         self.sync_both()
         other = self.skill("elsewhere").path
         wish = WantedLink(self.dest, other, ItemRef("shared", Kind.SKILLS, "demo-skill"))
         removal = Link(
             self.dest, None, "gone", releases=(ItemRef("example", Kind.SKILLS, "demo-skill"),)
         )
-        merged = merge_links([removal], {_norm(self.dest): [wish]})
-        self.assertIsNone(merged[0].target, "the link does not give what the other tool wants")
+        (conflict,) = merge_links([removal], [wish])
+        self.assertIsInstance(conflict, Conflict)
+        self.assertEqual((conflict.tool, conflict.key), ("example", "demo-skill"))
+        self.assertIn("shared still uses this entry", conflict.reason)
 
     def test_the_wanting_tool_must_be_another_one(self):
         self.sync_both()
         ref = ItemRef("example", Kind.SKILLS, "demo-skill")
         removal = Link(self.dest, None, "gone", releases=(ref,))
-        own_wish = {_norm(self.dest): [WantedLink(self.dest, self.skill_ref.path, ref)]}
+        own_wish = [WantedLink(self.dest, self.skill_ref.path, ref)]
         self.assertIsNone(merge_links([removal], own_wish)[0].target)
 
     def test_a_removal_without_wanted_links_is_unchanged(self):
         ref = ItemRef("example", Kind.SKILLS, "demo-skill")
         removal = Link(self.dest, None, "gone", releases=(ref,))
         self.assertEqual(merge_links([removal]), [removal])
-        self.assertEqual(merge_links([removal], {}), [removal])
 
     def test_the_kept_link_is_shown_in_the_dry_run(self):
         self.sync_both()

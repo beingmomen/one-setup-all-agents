@@ -3,7 +3,8 @@
 Order of events for one run (docs/decisions/0005, 0010):
 
     1. take the engine lock (engine/lock.py); a second run fails fast
-    2. refuse to start if an earlier operation is unfinished (`recover_operation` fixes it)
+    2. refuse to start if an earlier operation is unfinished (`recover_operation` fixes it), or
+       if a link is no longer right for every tool that uses it (docs/decisions/0027)
     3. open a new operation in the journal
     4. for each executable op, in order:
          capture the "before" state and write the backup payload (fsynced)
@@ -22,16 +23,28 @@ adapters' source of truth; it only runs the ops it is given.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from .._core.mask import mask_name, mask_text
-from ..model import Conflict, EditFile, Env, ItemRef, Kind, Link, Op, Plan, RunCli
+from ..model import (
+    Conflict,
+    EditFile,
+    Env,
+    ItemRef,
+    Kind,
+    Link,
+    Op,
+    Plan,
+    RunCli,
+    WantedLink,
+)
 from . import backup, fsops, journal, links
 from .atomic import atomic_write, resolve_target
 from .errors import (
     ApplyError,
     EngineError,
+    LinkError,
     OpenOperationError,
     PlanError,
     RevertError,
@@ -69,6 +82,24 @@ def _validate(ops: list) -> None:
         elif isinstance(op, EditFile):
             if not callable(op.transform):
                 raise PlanError(f"EditFile '{mask_text(op.description)}' has no transform")
+
+
+def _check_links(
+    env: Env, ops: Sequence[Op], wanted_links: Callable[[], Iterable[WantedLink]] | None
+) -> None:
+    """Refuse the whole run, before its operation is opened, when a `Link` is stale."""
+    chosen = [op for op in ops if isinstance(op, Link)]
+    if not chosen:
+        return
+    now = None if wanted_links is None else links.by_place(wanted_links())
+    owned = journal.owned_items(env.state_dir)
+    for op in chosen:
+        try:
+            links.check_shared(op, owned, now)
+        except LinkError as exc:
+            raise PlanError(
+                f"{exc}; nothing was written. Run the command again to see the new plan"
+            ) from exc
 
 
 class _Run:
@@ -185,7 +216,9 @@ class _Run:
             entry["before"] = backup.capture(
                 self.state_dir, self.op.id, Path(op.link), entry["seq"], current=current
             )
-            entry["after"] = links.expected_after(op)
+            entry["after"] = links.expected_after(op, current)
+            if op.transfer:
+                entry["effect"] = "none"  # never written, so an undo leaves the path alone too
             entry["created_dirs"] = (
                 [str(p) for p in fsops.missing_ancestors(Path(op.link))]
                 if op.target is not None
@@ -261,6 +294,7 @@ def apply_plan(
     lock_timeout: float = 0.0,
     pinned: bool = False,
     warn: Callable[[str], None] | None = None,
+    wanted_links: Callable[[], Iterable[WantedLink]] | None = None,
 ) -> str | None:
     """Execute `plan` and return the id of the journal operation that records it.
 
@@ -269,6 +303,10 @@ def apply_plan(
     earlier run is unfinished, `PlanError` for a plan that cannot run, and `ApplyError` if an op
     failed (the entries already done were reverted; `ApplyError.reverted` says whether that
     finished).
+
+    `wanted_links` reads again, under the lock, which links all enabled and installed tools want
+    (`plan.link_consumers`). It is called only for a plan with a `Link`, which is refused with
+    `PlanError` when the answer is not the one the plan was made with.
     """
     new_ops: list[Op] = []
     secret_refusal: str | None = None
@@ -306,6 +344,7 @@ def apply_plan(
         unfinished = journal.find_unfinished(env.state_dir)
         if unfinished:
             raise OpenOperationError(unfinished)
+        _check_links(env, ops, wanted_links)
         op = journal.begin(env.state_dir, label, pinned=pinned)
         run = _Run(env, op, runner, adopt=adopt)
         try:

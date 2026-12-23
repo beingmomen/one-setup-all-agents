@@ -12,7 +12,7 @@ from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.drift import report
 from one_setup_all_agents.drift.classify import classify, classify_kind, state_of
 from one_setup_all_agents.drift.model import Action, Item, ItemId, Recommendation, State, item_id
-from one_setup_all_agents.engine.plan import _norm as link_key
+from one_setup_all_agents.engine.fsops import entry_key
 from one_setup_all_agents.model import (
     UNKNOWN,
     Conflict,
@@ -154,13 +154,20 @@ class SharedLinkTests(unittest.TestCase):
 
     def pair(self, one: dict, two: dict):
         return [
-            item(tool=tool, kind=SKILLS, place=link_key(SHARED), **sides)
+            item(tool=tool, kind=SKILLS, place=entry_key(SHARED), **sides)
             for tool, sides in (("one", one), ("two", two))
         ]
 
     def test_a_kept_link_moves_only_the_ownership(self):
         leaving, staying = self.pair({"desired": None, "owned": True}, {"owned": True})
-        keep = Link(SHARED, Path("s"), "keep", claims=(staying.ref,), releases=(leaving.ref,))
+        keep = Link(
+            SHARED,
+            Path("s"),
+            "keep",
+            claims=(staying.ref,),
+            releases=(leaving.ref,),
+            transfer=True,
+        )
         found = rows([leaving, staying], keep)
         self.assertEqual([r.ref for r in found], [leaving.ref])  # the other one is equal
         self.assertIs(found[0].action, Action.NONE)

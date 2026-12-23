@@ -4,6 +4,7 @@ Status: Accepted
 
 Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
 Updated on preflight, op order, CLI step verification and ledger-only operations by [0027](0027-engine-v1-1.md).
+Updated on merging links that several tools use (`merge_links`) by [0027](0027-engine-v1-1.md).
 
 Updated on junction creation and restore by [0035](0035-junctions-and-safe-restore.md).
 Updated on Windows permissions of the state directory by [0036](0036-windows-state-directory-acl.md).

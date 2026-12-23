@@ -11,6 +11,8 @@ Behavior:
   still to be reverted is compared with the state the journal recorded. If any path differs
   (the tool or the user changed it since), NOTHING is changed, the paths are reported, and
   `RevertError` is raised.
+- An entry that changed nothing at its path (an ownership transfer of a shared link, 0027) is not
+  part of that check, and its path is not written, also under `force`.
 - A restore that a killed process left half done is settled first (0035), so the preflight sees
   the path as it was before or after it.
 - A verified `RunCli` entry is reversed by running its inverse. A planned or failed CLI
@@ -50,6 +52,22 @@ def _entry_path(entry: dict) -> Path:
     return Path(entry.get("real_path") or entry["path"])
 
 
+def left_path_alone(entry: dict) -> bool:
+    """True for an entry that never changed its path: a write that was refused, an ownership
+    transfer, or a link that already was as wanted. Undoing it does not touch the path either,
+    whatever is there by now. An equal copy proves nothing: a copy is always made again."""
+    if entry.get("effect") == "none":
+        return True
+    before, after = entry.get("before"), entry.get("after")
+    return (
+        entry["type"] == "link"
+        and before is not None
+        and before["state"] != "copy_tree"
+        and "expected_after" not in entry
+        and backup.states_match(before, after)
+    )
+
+
 def _allowed_states(entry: dict) -> list[dict]:
     """The states a path may be in now without that counting as drift."""
     allowed = [s for s in (entry.get("after"), entry.get("before")) if s is not None]
@@ -64,8 +82,8 @@ def drifted_paths(entries: list[dict]) -> list[Path]:
     for entry in entries:
         if entry["type"] not in _PATH_TYPES or entry.get("before") is None:
             continue
-        if entry.get("effect") == "none":
-            continue  # the write was refused: the path was never changed by this entry
+        if left_path_alone(entry):
+            continue
         path = _entry_path(entry)
         try:
             current = backup.describe(path)
@@ -155,7 +173,7 @@ def _revert_path_entry(env: Env, op_id: str, entry: dict, report: RevertReport) 
         report.skipped.append(entry["seq"])  # failed before anything was captured or changed
         return
     path = _entry_path(entry)
-    if entry.get("effect") == "none" or backup.states_match(backup.describe(path), before):
+    if left_path_alone(entry) or backup.states_match(backup.describe(path), before):
         report.skipped.append(entry["seq"])
     else:
         backup.restore(env.state_dir, op_id, path, before)

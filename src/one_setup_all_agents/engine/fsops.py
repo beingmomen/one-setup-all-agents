@@ -20,7 +20,9 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -155,7 +157,9 @@ def is_dir_symlink(path: Path) -> bool:
 
 def resolved(path: str | Path) -> str:
     """The place `path` names, with links followed, in the form `same_target` compares."""
-    return os.path.normcase(os.path.realpath(_strip_win_prefix(str(path))))
+    real = os.path.realpath(_strip_win_prefix(str(path)))
+    # Windows already answers with the names as they are on disk; macOS keeps them as given
+    return os.path.normcase(real) if IS_WINDOWS else _one_name(real)
 
 
 def same_target(a: str | Path, b: str | Path) -> bool:
@@ -163,6 +167,61 @@ def same_target(a: str | Path, b: str | Path) -> bool:
     a, b = _strip_win_prefix(str(a)), _strip_win_prefix(str(b))
     norm = lambda p: os.path.normcase(os.path.normpath(os.path.abspath(p)))  # noqa: E731
     return norm(a) == norm(b) or resolved(a) == resolved(b)
+
+
+def _other_case(name: str) -> str:
+    return "".join(c.swapcase() if c.isascii() else c for c in name)
+
+
+def _one_spelling(name: str, *, ignore_case: bool) -> str:
+    """`name` in the spelling that all names of the same entry share."""
+    if IS_WINDOWS:
+        return os.path.normcase(name) if ignore_case else name
+    if ignore_case or sys.platform == "darwin":  # macOS also ignores how accents are composed
+        name = unicodedata.normalize("NFD", name)
+    return name.casefold() if ignore_case else name
+
+
+def entry_key(path: str | Path) -> str:
+    """The identity of the named entry at `path`: `realpath(parent)/name` (docs/decisions/0027).
+
+    Two paths with one key are one place on disk, also when a parent folder is a link. The entry
+    itself is not followed, and nothing has to exist.
+    """
+    text = _strip_win_prefix(str(path))
+    folder = _strip_win_prefix(os.path.realpath(os.path.dirname(text)))
+    return _one_name(os.path.join(folder, os.path.basename(os.path.abspath(text))))
+
+
+def _one_name(path: str) -> str:
+    """The absolute `path` in the spelling that all names of the same place share.
+
+    Whether case counts is asked from the file system, by looking up each existing name in its
+    other case; a name that does not exist follows the rule of the folders above it.
+    """
+    drive, rest = os.path.splitdrive(path)
+    here = drive + os.sep
+    parts = [os.path.normcase(drive)]
+    ignore_case = IS_WINDOWS or sys.platform == "darwin"
+    for name in filter(None, rest.split(os.sep)):
+        other = _other_case(name)
+        if other != name:
+            try:
+                found = os.lstat(os_path(os.path.join(here, name)))
+            except (OSError, ValueError):
+                pass
+            else:
+                ignore_case = _is_entry(os.path.join(here, other), found)
+        parts.append(_one_spelling(name, ignore_case=ignore_case))
+        here = os.path.join(here, name)
+    return os.sep.join(parts)
+
+
+def _is_entry(path: str, found: os.stat_result) -> bool:
+    try:
+        return os.path.samestat(os.lstat(os_path(path)), found)
+    except OSError:
+        return False
 
 
 def native_link_kind() -> str:
@@ -200,6 +259,39 @@ def create_dir_link(link: Path, target: Path) -> None:
 def create_symlink(link: Path, target: str, *, directory: bool) -> None:
     """Re-create a symlink exactly as it was recorded (`target` is used verbatim)."""
     os.symlink(target, os_path(link), target_is_directory=directory)
+
+
+def can_create_symlinks() -> bool:
+    """May this process create a symlink? Windows needs a privilege or developer mode for it.
+
+    Found out by making one in a temporary folder that is removed again.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="all-agents-") as folder:
+            probe = os.path.join(folder, "probe")
+            os.symlink(folder, probe, target_is_directory=True)
+            remove_link(Path(probe))
+    except OSError:
+        return False
+    return True
+
+
+def recreate_problem(path: Path) -> str | None:
+    """Why the link at `path` could not be made again once it is removed; None when it could.
+
+    Anything else than a link has a backup with its content, so it is never a problem here.
+    """
+    kind = link_kind(path)
+    if kind == "junction":
+        from . import junction
+
+        try:
+            junction.reparse_buffer(read_link(path))
+        except OSError as exc:
+            return str(exc)
+    elif kind == "symlink" and IS_WINDOWS and not can_create_symlinks():
+        return "it is a symlink, and this account may not create symlinks (Windows developer mode)"
+    return None
 
 
 def remove_link(path: Path) -> None:
