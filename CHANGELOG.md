@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sync --tool` no longer removes a skill link that another enabled tool still uses, for example the folder that Codex and OpenCode share. This also holds when the skills folder of one tool is itself a link to the folder of another (#16).
 - A shared skill that was copied instead of linked is no longer replaced by a link when one tool withdraws it, and a copy that is out of date no longer counts as what the other tool wants (#16).
 - `undo` of an ownership change of a shared skill link leaves the link alone. Before, it was refused when the link had changed since, and `--force` rewrote it (#16).
+- `undo` restores a copied skill that was replaced by a copy of another folder with the same content. Before, the copy kept the name of the new folder as its source (#16).
 - Windows: `undo` restores a skill link (junction) whose target folder no longer exists, also for folder names with `&`, `%` or `^` and for link paths longer than 260 characters (#27).
 - `undo`: if an entry cannot be restored, for example because its backup is damaged or missing, the entry that is there now is kept or put back. If the process is killed half way, the next `undo` continues (#27).
 - Linux and macOS: `undo` can restore a skill link whose target folder no longer exists (#27).

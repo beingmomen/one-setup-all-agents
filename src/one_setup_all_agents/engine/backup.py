@@ -112,7 +112,8 @@ def states_match(a: dict | None, b: dict | None) -> bool:
     if state == "dir_link":
         return a["kind"] == b["kind"] and fsops.same_target(a["target"], b["target"])
     if state == "copy_tree":
-        return a["tree_sha256"] == b["tree_sha256"]
+        # the marker is part of the copy: it says which folder the copy is of
+        return a["tree_sha256"] == b["tree_sha256"] and a["marker"] == b["marker"]
     raise BackupError(f"unknown state {state!r}")
 
 

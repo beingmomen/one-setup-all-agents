@@ -53,15 +53,16 @@ def _entry_path(entry: dict) -> Path:
 
 
 def left_path_alone(entry: dict) -> bool:
-    """True for an entry that never changed its path: a write that was refused, or a link that
-    already was as wanted (the ownership moved between tools). Undoing it does not touch the path
-    either, whatever is there by now."""
+    """True for an entry that never changed its path: a write that was refused, an ownership
+    transfer, or a link that already was as wanted. Undoing it does not touch the path either,
+    whatever is there by now. An equal copy proves nothing: a copy is always made again."""
     if entry.get("effect") == "none":
         return True
     before, after = entry.get("before"), entry.get("after")
     return (
         entry["type"] == "link"
         and before is not None
+        and before["state"] != "copy_tree"
         and "expected_after" not in entry
         and backup.states_match(before, after)
     )

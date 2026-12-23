@@ -21,8 +21,8 @@ from engine_support import POSIX, WINDOWS, EngineCase, can_make_dir_link
 from one_setup_all_agents import config_source
 from one_setup_all_agents.cli import main
 from one_setup_all_agents.context import CommandContext
-from one_setup_all_agents.engine import apply, fsops, journal, links
-from one_setup_all_agents.engine.errors import ApplyError, PlanError
+from one_setup_all_agents.engine import apply, fsops, journal, links, undo
+from one_setup_all_agents.engine.errors import ApplyError, PlanError, RevertError
 from one_setup_all_agents.model import EditFile, ItemRef, Kind, Link, Plan, SkillRef, WantedLink
 from status_support import StatusCase
 
@@ -488,13 +488,15 @@ class UndoTests(SharedCase):
         self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
 
     def test_the_journal_has_no_new_field(self):
-        """0.1.2 must read it, and 16a adds no field (docs/decisions/0027)."""
+        """0.1.2 must read it, and 16a adds no field (docs/decisions/0027). `effect` is not new:
+        0.1.2 leaves the path of such an entry alone too."""
         first = journal.load(self.env.state_dir, self.operations()[-1])
         self.transfer()
         op = journal.load(self.env.state_dir, self.operations()[0])
         known = next(e for e in first.entries if e["type"] == "link")
         (entry,) = op.entries
-        self.assertEqual(entry.keys(), known.keys())
+        self.assertEqual(entry.keys(), known.keys() | {"effect"})
+        self.assertEqual(entry["effect"], "none")
         self.assertEqual(op.data.keys(), first.data.keys())
         self.assertEqual(entry["before"], entry["after"])
         self.assertEqual(json.loads(json.dumps(op.data)), op.data)
@@ -558,6 +560,47 @@ class TransferTests(EngineCase):
     def test_a_transfer_to_nobody_is_refused(self):
         with self.assertRaisesRegex(PlanError, "no tool is left"):
             apply.apply_plan(self.env, Plan([replace(self.op, consumers=())]), label="test")
+
+
+class RewrittenCopyTests(EngineCase):
+    """A copy that was made again, from another folder with the same content, is a real write."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.old, self.new = self.home / "old" / "one", self.home / "new" / "one"
+        for folder in (self.old, self.new):
+            self.write(folder / "SKILL.md", b"demo\n")
+        self.entry = self.home / "skills" / "one"
+        self.entry.parent.mkdir()
+        fsops.make_marked_copy(self.old, self.entry)
+        self.state.mkdir()
+        journal.set_owned(self.state, "codex", "skills", {"one"})
+        self.before = self.listing()
+        ref = ItemRef("codex", Kind.SKILLS, "one")
+        link = Link(self.entry, self.new, "relink", allow_copy_fallback=True, claims=(ref,))
+        with mock.patch.object(fsops, "create_dir_link", side_effect=OSError("no links here")):
+            apply.apply_plan(self.env, Plan([link]), label="test")
+        self.assertEqual(fsops.read_marker(self.entry)["source"], str(self.new))
+
+    def test_undo_brings_back_the_copy_of_the_first_folder(self):
+        undo.undo(self.env)
+        self.assertEqual(self.listing(), self.before)
+
+    def test_a_later_change_is_drift_and_force_restores(self):
+        changes = {
+            "edited": lambda: self.write(self.entry / "SKILL.md", b"edited\n"),
+            "gone": lambda: fsops.remove_tree(self.entry),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                change()
+                changed = self.listing()
+                with self.assertRaises(RevertError) as caught:
+                    undo.undo(self.env)
+                self.assertEqual(caught.exception.drifted, [self.entry])
+                self.assertEqual(self.listing(), changed)
+        undo.undo(self.env, force=True)
+        self.assertEqual(self.listing(), self.before)
 
 
 class EvidenceTests(EngineCase):

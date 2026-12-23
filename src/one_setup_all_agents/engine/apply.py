@@ -217,6 +217,8 @@ class _Run:
                 self.state_dir, self.op.id, Path(op.link), entry["seq"], current=current
             )
             entry["after"] = links.expected_after(op, current)
+            if op.transfer:
+                entry["effect"] = "none"  # never written, so an undo leaves the path alone too
             entry["created_dirs"] = (
                 [str(p) for p in fsops.missing_ancestors(Path(op.link))]
                 if op.target is not None
