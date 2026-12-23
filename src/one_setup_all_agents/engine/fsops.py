@@ -157,7 +157,9 @@ def is_dir_symlink(path: Path) -> bool:
 
 def resolved(path: str | Path) -> str:
     """The place `path` names, with links followed, in the form `same_target` compares."""
-    return os.path.normcase(os.path.realpath(_strip_win_prefix(str(path))))
+    real = os.path.realpath(_strip_win_prefix(str(path)))
+    # Windows already answers with the names as they are on disk; macOS keeps them as given
+    return os.path.normcase(real) if IS_WINDOWS else _one_name(real)
 
 
 def same_target(a: str | Path, b: str | Path) -> bool:
@@ -184,13 +186,20 @@ def entry_key(path: str | Path) -> str:
     """The identity of the named entry at `path`: `realpath(parent)/name` (docs/decisions/0027).
 
     Two paths with one key are one place on disk, also when a parent folder is a link. The entry
-    itself is not followed, and nothing has to exist. Whether case counts is asked from the file
-    system, by looking up each existing name in its other case; a name that does not exist follows
-    the rule of the folders above it.
+    itself is not followed, and nothing has to exist.
     """
     text = _strip_win_prefix(str(path))
     folder = _strip_win_prefix(os.path.realpath(os.path.dirname(text)))
-    drive, rest = os.path.splitdrive(os.path.join(folder, os.path.basename(os.path.abspath(text))))
+    return _one_name(os.path.join(folder, os.path.basename(os.path.abspath(text))))
+
+
+def _one_name(path: str) -> str:
+    """The absolute `path` in the spelling that all names of the same place share.
+
+    Whether case counts is asked from the file system, by looking up each existing name in its
+    other case; a name that does not exist follows the rule of the folders above it.
+    """
+    drive, rest = os.path.splitdrive(path)
     here = drive + os.sep
     parts = [os.path.normcase(drive)]
     ignore_case = IS_WINDOWS or sys.platform == "darwin"

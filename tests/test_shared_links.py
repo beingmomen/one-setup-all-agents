@@ -646,6 +646,7 @@ class EntryKeyTests(EngineCase):
         self.assertEqual(self.same(folder, self.home / "fOLDER"), ignores_case)
         self.assertEqual(self.same(folder / "New", folder / "new"), ignores_case)
         self.assertEqual(self.same(folder / "New", self.home / "fOLDER" / "New"), ignores_case)
+        self.assertEqual(fsops.same_target(folder, self.home / "fOLDER"), ignores_case)
 
     def test_two_entries_whose_names_differ_in_case_stay_two(self):
         folder = self.home / "folder"
