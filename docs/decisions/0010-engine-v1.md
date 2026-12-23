@@ -5,6 +5,7 @@ Status: Accepted
 Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
 
 Updated on junction creation and restore by [0035](0035-junctions-and-safe-restore.md).
+Updated on Windows permissions of the state directory by [0036](0036-windows-state-directory-acl.md).
 
 This records the choices made while building `engine/` (plan item "Build the unified engine"): one operation model, one journal for backup and ledger, automatic revert when a write fails. It changes no rule of 0002, 0005, 0006, 0007, 0008 or 0009. Where it settles an open point of an accepted ADR, it says so. The legacy formats in `_core/` are not wired to this engine and stay until the adapters are ported, so "one journal instead of four formats" is true for the new engine only.
 
@@ -57,7 +58,7 @@ This records the choices made while building `engine/` (plan item "Build the uni
 
 - Advisory locks on NFS or SMB are unverified; the state directory is machine-local by design.
 - macOS, and CPython 3.11 to 3.13, are not run here.
-- Windows ACLs on the state directory are not set.
+- Windows ACLs on the state directory are not set. Resolved by [0036](0036-windows-state-directory-acl.md).
 - Backups are never pruned yet; retention of 20 is Phase 5.
 - A link replace is two steps (remove, create), not atomic; recovery handles it, but a POSIX rename-into-place could remove the window.
 - A hard crash during a copy can leave a `.all-agents-tmp-*` sibling folder; recovery does not delete it.

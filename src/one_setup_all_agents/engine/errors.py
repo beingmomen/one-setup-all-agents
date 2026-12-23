@@ -41,6 +41,10 @@ def recovery_command(op_id: str, *, force: bool = False) -> str:
     return f"all-agents undo --recover {op_id}" + (" --force" if force else "")
 
 
+class StateDirError(EngineError):
+    """The state directory cannot be made private, so no backup is written to it (0036)."""
+
+
 class OpenOperationError(EngineError):
     """An earlier operation did not finish (a crash, or a revert that was interrupted).
 

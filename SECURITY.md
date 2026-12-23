@@ -58,12 +58,14 @@ When submitting a report, please include:
    - Enforced in `src/one_setup_all_agents/detect.py` and `src/one_setup_all_agents/engine/runcli.py`.
 3. **Atomic Writes and File Permissions:**
    - All file modifications are staged through temporary files and applied atomically.
-   - Files are written with restricted permissions (`0600` for sensitive files, `0700` for state directories on POSIX systems).
-   - Enforced in `src/one_setup_all_agents/engine/atomic.py` and `src/one_setup_all_agents/engine/fsops.py`.
+   - On POSIX, state directories are `0700` and sensitive files are created with `0600`.
+   - On Windows, the state directory has a protected ACL: full control for the current user, SYSTEM and Administrators, and nothing inherited from the parent folder. Older state directories, with the backups in them, are corrected by the next `sync` or `undo` that is not a dry run, even when it has nothing to change.
+   - If the Windows file system has no ACLs (for example exFAT), the command continues with a warning. If the ACL cannot be set for another reason and other accounts may have access, the command stops before it writes a backup.
+   - Enforced in `src/one_setup_all_agents/engine/atomic.py`, `src/one_setup_all_agents/engine/fsops.py` and `src/one_setup_all_agents/engine/winacl.py`.
 4. **Safety Backups and Reversible Journal:**
    - Before any file edit or link change is performed, a full byte backup is captured in the engine state directory.
    - Enforced in `src/one_setup_all_agents/engine/backup.py`.
-   - Backups are never printed and cannot be read without local user permissions.
+   - Backups are never printed. They are not encrypted: programs that run as the same user can read them, and so can administrators (root on POSIX, Administrators and SYSTEM on Windows).
 5. **Zero Runtime Dependencies:**
    - The runtime relies exclusively on the Python standard library, eliminating third-party dependency vulnerabilities.
 6. **Data Guardrails:**

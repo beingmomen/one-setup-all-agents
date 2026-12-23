@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,16 +80,18 @@ def undo(
     recover_id: str | None = None,
     run_cli: Runner | None = None,
     lock_timeout: float = 0.0,
+    warn: Callable[[str], None] | None = None,
 ) -> UndoResult | None:
     """Reverse the most recent undoable operation (status `done` and kind != `undo`).
 
     If an operation is unfinished, only recovery is performed. If `recover_id` is supplied,
     it must identify an unfinished operation. When `force` is False, drift in any
     affected path refuses the revert with `RevertError`. When `force` is True, safety copies
-    of current path states are recorded in the undo operation's journal.
+    of current path states are recorded in the undo operation's journal. `warn` receives a
+    warning about the state directory itself (`engine_lock`), before anything is reverted.
     """
     runner = run_cli or default_runner(env)
-    with engine_lock(env.state_dir, timeout=lock_timeout):
+    with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         # (a) Recover unfinished operations
         recovered = recover_locked(env, runner, force=force, recover_id=recover_id)
 

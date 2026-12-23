@@ -16,10 +16,12 @@ from ..engine.errors import (
     JournalError,
     OpenOperationError,
     PlanError,
+    StateDirError,
 )
 from ..engine.plan import build_plan, render_plan
 from ..model import Conflict, Kind
 from ..ui import confirm, say, warn
+from ._state import is_real_run, protect_existing_state
 
 
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
@@ -64,6 +66,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         candidate_ids &= set(args.tool)
 
     if not candidate_ids:
+        if is_real_run(args, ctx) and not protect_existing_state(ctx):
+            return 1
         say(ctx, "nothing to sync")
         return 0
 
@@ -99,6 +103,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     # (9) Executable check
     if not plan.executable:
+        if is_real_run(args, ctx) and not protect_existing_state(ctx):
+            return 1
         if has_conflicts:
             say(ctx, "Nothing to apply; conflicts exist.")
             return 3
@@ -133,7 +139,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except OpenOperationError as exc:
         warn(ctx, exc.recovery_hint())
         return 1
-    except (PlanError, ApplyError) as exc:
+    except (PlanError, ApplyError, StateDirError) as exc:
         warn(ctx, str(exc))
         return 1
     except JournalError as exc:

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `undo`: if an entry cannot be restored, for example because its backup is damaged or missing, the entry that is there now is kept or put back. If the process is killed half way, the next `undo` continues (#27).
 - Linux and macOS: `undo` can restore a skill link whose target folder no longer exists (#27).
 
+### Security
+- Windows: the state directory, which holds backups of the tools' config files, gives access only to the current user, SYSTEM and Administrators, and no longer inherits permissions from its parent folder. The next `sync` or `undo` that is not a dry run corrects an existing directory and the backups in it, even when it has nothing to change, also one chosen with `ALL_AGENTS_STATE_DIR` (use a dedicated folder). A file system without ACLs gives a warning; if the ACL cannot be set while other accounts may have access, the command stops before it writes a backup (#28).
+
 ## [0.1.2] - 2026-12-02
 
 ### Fixed

@@ -11,7 +11,8 @@ State directory layout (docs/decisions/0002):
     ops/<op-id>/files/NNNN       backup payloads referenced by the journal
 
 Every file here is written with `engine/atomic.py` and is created `0600` on POSIX, in `0700`
-folders (docs/decisions/0002). The functions do not take the engine lock: the caller holds it.
+folders (docs/decisions/0002); on Windows the folders have a private ACL that the files inherit
+(docs/decisions/0036). The functions do not take the engine lock: the caller holds it.
 
 `owned` in the ledger is `{tool: {kind: [item key, ...]}}`. Inside the engine an item is the
 triple `(tool, kind value, key)`.
@@ -20,6 +21,7 @@ triple `(tool, kind value, key)`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 from collections.abc import Callable, Iterable
@@ -60,6 +62,33 @@ def op_dir(state_dir: Path, op_id: str) -> Path:
 
 def journal_path(state_dir: Path, op_id: str) -> Path:
     return op_dir(state_dir, op_id) / "journal.json"
+
+
+def _is_state_entry(name: str) -> bool:
+    """True for what all-agents itself puts directly in the state directory."""
+    name = os.path.normcase(name)
+    return name in ("ledger.json", "lock", "ops") or name.startswith(".ledger.json.")
+
+
+def ensure_state_dir(state_dir: Path) -> str | None:
+    """Create the state directory and make it private; return a warning or None.
+
+    On Windows this also closes what older versions left in it. Anything else the user keeps
+    there is not touched, because `ALL_AGENTS_STATE_DIR` can name a folder that is not empty.
+    """
+    return fsops.ensure_private_dir(Path(state_dir), own=_is_state_entry)
+
+
+def protect_existing_state_dir(state_dir: Path) -> str | None:
+    """`ensure_state_dir` for a run that has nothing to write: never creates the directory.
+
+    Windows only: on POSIX every version made the directory `0700`, so there is nothing to catch
+    up on. It needs no lock. A run that holds the lock has made the directory private already, so
+    this finds nothing to do; if both correct it at once, they set the same permissions.
+    """
+    if not fsops.IS_WINDOWS or not Path(state_dir).is_dir():
+        return None
+    return ensure_state_dir(state_dir)
 
 
 def now_iso(now: datetime | None = None) -> str:
@@ -108,7 +137,7 @@ def read_ledger(state_dir: Path) -> dict:
 
 
 def write_ledger(state_dir: Path, ledger: dict) -> None:
-    fsops.ensure_private_dir(Path(state_dir))
+    ensure_state_dir(state_dir)
     _write_json(ledger_path(state_dir), ledger)
 
 
@@ -285,7 +314,7 @@ def begin(
 ) -> Operation:
     """Open a new operation (status `open`) and return it."""
     state_dir = Path(state_dir)
-    fsops.ensure_private_dir(state_dir)
+    ensure_state_dir(state_dir)
     fsops.ensure_private_dir(ops_dir(state_dir))
     while True:
         op_id = new_op_id(now)

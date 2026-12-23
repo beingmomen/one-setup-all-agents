@@ -302,7 +302,7 @@ def apply_plan(
     if ops:
         _validate(ops)
     runner = run_cli or default_runner(env)
-    with engine_lock(env.state_dir, timeout=lock_timeout):
+    with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         unfinished = journal.find_unfinished(env.state_dir)
         if unfinished:
             raise OpenOperationError(unfinished)

@@ -3,7 +3,7 @@
 Every write of file CONTENT goes through `engine/atomic.py` (docs/decisions/0006). Three things
 have no atomic-write equivalent and live here and nowhere else:
 
-- directory creation and removal (including the private `0700` state directories of 0002)
+- directory creation and removal (including the private state directories of 0002 and 0036)
 - links: a Windows directory junction (no administrator rights), a symlink elsewhere, and their
   removal (docs/decisions/0007, 0010, 0035)
 - copied trees: the copy-plus-marker fallback of 0007, with a tree hash and a marker file
@@ -22,6 +22,7 @@ import stat
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from .._core.fsutil import is_junction
@@ -71,12 +72,21 @@ def os_path(path: str | Path) -> str:
 # -- directories -------------------------------------------------------------------------------
 
 
-def ensure_private_dir(path: Path) -> None:
-    """Create `path` (and parents) and, on POSIX, make it `0700` (docs/decisions/0002)."""
+def ensure_private_dir(path: Path, *, own: Callable[[str], bool] | None = None) -> str | None:
+    """Create `path` (and parents) and make it private to the user.
+
+    POSIX: mode `0700` (docs/decisions/0002). Windows: a protected ACL (docs/decisions/0036),
+    which also closes what is already in the folder; `own` limits that to the direct children
+    whose name it accepts. Returns a warning when Windows cannot protect the folder, else None.
+    """
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    if not IS_WINDOWS:
-        os.chmod(path, 0o700)
+    if IS_WINDOWS:
+        from . import winacl  # Windows only
+
+        return winacl.make_private(str(path), own)
+    os.chmod(path, 0o700)
+    return None
 
 
 def missing_ancestors(path: Path) -> list[Path]:
@@ -273,9 +283,12 @@ def apply_tree_modes(root: Path, modes: dict[str, int]) -> None:
 def copy_tree(src: Path, dest: Path, *, private: bool = False) -> None:
     """Copy a folder to a path that does not exist. `private`: folders 0700, files 0600 on POSIX.
 
+    On Windows a private copy gets its ACL by inheritance from the folder it is made in. Mode
+    0700 is not used there: newer Python versions turn it into an ACL for the *owner* of the
+    folder, which is not the user when an elevated process made it (docs/decisions/0036).
     A link inside the source is refused (see `tree_hash`).
     """
-    os.mkdir(dest, 0o700 if private else 0o777)
+    os.mkdir(dest, 0o700 if private and not IS_WINDOWS else 0o777)
     with os.scandir(src) as scan:
         entries = sorted(scan, key=lambda e: e.name)
     for entry in entries:

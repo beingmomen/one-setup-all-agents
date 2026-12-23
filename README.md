@@ -117,14 +117,14 @@ Source configuration and engine state locations follow standard platform convent
 | Linux | `$XDG_CONFIG_HOME/one-setup-all-agents` (or `~/.config/...`) | `$XDG_STATE_HOME/one-setup-all-agents` (or `~/.local/state/...`) |
 | macOS | `~/.config/one-setup-all-agents` | `~/.local/state/one-setup-all-agents` |
 
-Overrides: Setting `ALL_AGENTS_CONFIG_DIR` or `ALL_AGENTS_STATE_DIR` overrides the default paths on all operating systems.
+Overrides: Setting `ALL_AGENTS_CONFIG_DIR` or `ALL_AGENTS_STATE_DIR` overrides the default paths on all operating systems. Use a folder dedicated to `all-agents` for `ALL_AGENTS_STATE_DIR`, because its permissions are replaced with private ones.
 
 ## How Secrets Work
 
 `one-setup-all-agents` operates under a zero-secret-exposure principle:
 
 - **Variable References Only:** Secrets (API keys, tokens, auth headers) are referenced strictly by environment-variable name (e.g. `${GITHUB_TOKEN}` or `Authorization: Bearer ${NAME}`).
-- **No Secret Values:** Cleartext secret values are never requested, read from your environment, printed to stdout/stderr, or added by `all-agents` to `mcp.jsonc` or tool configs (servers it does not own, and keys it does not manage, are kept as they are); however, `init` snapshots and operation backups copy existing tool config files byte for byte into the private state directory (`0700` dirs, `0600` files on POSIX), so pre-existing literal secrets in those files stay in the backups (see [Secrets and Variable References](docs/mcp.md#secrets-and-variable-references)).
+- **No Secret Values:** Cleartext secret values are never requested, read from your environment, printed to stdout/stderr, or added by `all-agents` to `mcp.jsonc` or tool configs (servers it does not own, and keys it does not manage, are kept as they are); however, `init` snapshots and operation backups copy existing tool config files byte for byte into the private state directory (`0700` dirs, `0600` files on POSIX; on Windows an ACL for you, SYSTEM and Administrators only), so pre-existing literal secrets in those files stay in the backups (see [Secrets and Variable References](docs/mcp.md#secrets-and-variable-references)).
 - **CLI Guard:** If an adapter must run an external CLI (such as `claude mcp add-json`), arguments are scanned to ensure no secret values are passed on the process command line.
 
 For the full `mcp.jsonc` schema, variable reference rules, per-tool translations, and limits, see the [MCP servers guide](docs/mcp.md).
@@ -148,7 +148,7 @@ CI runs the tests on Windows, Linux and macOS.
 
 - **Dry-run by default:** `sync` shows a detailed change plan before asking for confirmation.
 - **Atomic file writes:** Config files are written using temporary siblings and atomic replacements; incomplete writes never corrupt your setup.
-- **Private permissions:** State directories are created with `0700` and journal files with `0600` on POSIX systems.
+- **Private permissions:** On POSIX, state directories are `0700` and journal files are created with `0600`. On Windows, the state directory gives access only to you, SYSTEM and Administrators, and inherits nothing from its parent folder; a file system without ACLs (such as exFAT) gives a warning instead. Administrators can still read the backups on every system.
 - **Automatic backups:** Every modified file is backed up before any write occurs.
 - **Unified journal:** All operations (file edits, links, CLI calls) are recorded with exact inverse actions in an append-only journal.
 - **Drift detection:** `undo` checks that file contents match what was written. If you edited a file manually after running `sync`, ordinary `undo` requires `--force` to overwrite your edits. During manual CLI recovery, `--force` acknowledges the reconciled steps and drift checks still apply.
