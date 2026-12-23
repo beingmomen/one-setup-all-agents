@@ -1,26 +1,32 @@
-"""Implementation of the `all-agents status` command."""
+"""Implementation of the `all-agents status` command (docs/decisions/0018, 0024). Read-only."""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 
 from .._core.mask import mask_name, mask_text
 from ..adapters import all_adapters
 from ..config_source import (
     SOURCE_CONFIG_NAME,
     SourceError,
-    ToolSettings,
     desired_all,
     load_source,
 )
 from ..context import CommandContext
 from ..detect import detect_all, mask_home, render_detections
+from ..drift import report
+from ..drift.model import Record, State
 from ..engine import journal
 from ..engine.errors import recovery_command
 from ..engine.plan import build_plan
 from ..model import Kind, Plan, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
+from ._drift import ToolView, details, drift_records, excluded_keys
+
+#: One row of `changes`, with its details when they were asked for.
+Row = tuple[Record, report.Details | None]
 
 
 def _render_unfinished(unfinished: list[dict]) -> str:
@@ -107,7 +113,34 @@ def _overlay_unfinished(tools_data: list[dict], unfinished: list[dict]) -> None:
             info["state"] = "needs_inspection"
 
 
-def _render_human_status(tools_data: list[dict], undoable_count: int) -> str:
+def _warn_quietly(ctx: CommandContext, records: Sequence[Record]) -> None:
+    """The one line of `--quiet`. It names `sync` only when nothing else is in the way."""
+
+    def tools(rows: Sequence[Record]) -> str:
+        return ", ".join(sorted({row.tool for row in rows}))
+
+    pending = [r for r in records if r.needs_attention]
+    unreadable = [r for r in pending if r.state is State.UNREADABLE]
+    blocked = [r for r in pending if r.blockers]
+    look = "run `all-agents status --details`"
+    if unreadable:
+        warn(ctx, f"configuration that cannot be read ({tools(unreadable)}): {look}")
+    elif blocked:
+        warn(ctx, f"items that need your decision ({tools(blocked)}): {look}")
+    elif pending:
+        warn(ctx, f"drift detected ({tools(pending)}): run `all-agents sync`")
+
+
+def _render_rows(rows: Sequence[Row]) -> list[str]:
+    """The rows of one tool and kind: each in full with details, else in a few lines."""
+    lines = report.summary_lines([record for record, shown in rows if shown is None])
+    for record, shown in rows:
+        if shown is not None:
+            lines += report.detail_lines(record, shown)
+    return [f"    {line}" for line in lines]
+
+
+def _render_human_status(tools_data: list[dict], undoable_count: int, rows: Sequence[Row]) -> str:
     lines = []
     for t in tools_data:
         ver_str = f" ({t['version']})" if t.get("version") else ""
@@ -133,6 +166,9 @@ def _render_human_status(tools_data: list[dict], undoable_count: int) -> str:
                 details.append(f"reasons: {'; '.join(k_info['reasons'])}")
             suffix = f" ({'; '.join(details)})" if details else ""
             lines.append(f"  {k_name}: {k_state}{suffix}")
+            lines += _render_rows(
+                [row for row in rows if (row[0].tool, row[0].kind.value) == (t["id"], k_name)]
+            )
     lines.append(f"Undoable operations: {undoable_count}")
     return "\n".join(lines)
 
@@ -142,20 +178,30 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     versions = bool(getattr(args, "versions", False))
     is_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
+    with_details = bool(getattr(args, "details", False))
+    only_tools = getattr(args, "tool", None)
 
     adapters_by_id = {a.id: a for a in all_adapters()}
     try:
         unfinished = _unfinished_operations(ctx, set(adapters_by_id))
     except journal.JournalError as exc:
         if is_json:
-            say_json(ctx, {"schema": 1, "error": str(exc)})
+            say_json(ctx, {"schema": 1, "error": str(exc), "changes": []})
         else:
             warn(ctx, str(exc))
         return 1
 
-    def report_error(exc: Exception) -> int:
+    def report_error(exc: Exception | str) -> int:
         if is_json:
-            say_json(ctx, {"schema": 1, "error": str(exc), "unfinished_operations": unfinished})
+            say_json(
+                ctx,
+                {
+                    "schema": 1,
+                    "error": str(exc),
+                    "changes": [],
+                    "unfinished_operations": unfinished,
+                },
+            )
         else:
             warn(ctx, str(exc))
             if unfinished:
@@ -164,6 +210,11 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                 else:
                     warn(ctx, _render_unfinished(unfinished))
         return 1
+
+    for tool_id in only_tools or ():
+        if tool_id not in adapters_by_id:
+            valid = ", ".join(sorted(adapters_by_id))
+            return report_error(f"unknown tool '{tool_id}'; valid tools: {valid}")
 
     config_file = ctx.env.config_dir / SOURCE_CONFIG_NAME
     if not config_file.is_file():
@@ -174,6 +225,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                     "schema": 1,
                     "initialised": False,
                     "tools": [],
+                    "changes": [],
                     "undoable_operations": 0,
                     "unfinished_operations": unfinished,
                 },
@@ -203,29 +255,48 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     readings = read_all(ctx.env, all_adapters(), detections)
     readings_by_tool = {r.tool: r for r in readings}
 
-    # 4. Active adapters: installed and enabled in source config
-    active_adapters = [
-        adapters_by_id[d.tool]
-        for d in detections
-        if d.installed
-        and d.tool in adapters_by_id
-        and source_config.tools.get(d.tool, ToolSettings()).enabled
-    ]
-    active_ids = {a.id for a in active_adapters}
+    # 4. Active adapters, exactly as a plain `sync` chooses and orders them: installed, and enabled
+    # in the source config. The plan is always the full one, because one tool's change can reach
+    # another's (a shared skills folder); `--tool` only limits what is shown.
+    enabled_ids = {tool_id for tool_id, s in source_config.tools.items() if s.enabled}
+    active_ids = sorted(d.tool for d in detections if d.installed and d.tool in enabled_ids)
+    active_adapters = [adapters_by_id[tool_id] for tool_id in active_ids]
 
-    desired = desired_all(source_config, sorted(active_ids)) if active_ids else {}
+    desired = desired_all(source_config, active_ids)
     try:
         plan = build_plan(ctx.env, active_adapters, desired) if active_adapters else Plan()
+        ledger = journal.owned(ctx.env.state_dir)
     except journal.JournalError as exc:
         return report_error(exc)
+
+    views = {
+        a.id: ToolView(
+            adapter=a,
+            reading=readings_by_tool[a.id],
+            desired=desired[a.id],
+            owned=ledger.get(a.id, {}),
+            excluded=excluded_keys(source_config, a.id, desired[a.id]),
+        )
+        for a in active_adapters
+    }
+    shown_ids = set(only_tools or adapters_by_id)
+    records = [
+        record
+        for record in drift_records(
+            ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
+        )
+        if record.tool in shown_ids
+    ]
 
     tools_data: list[dict] = []
     supported_kinds = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
 
     for a in all_adapters():
+        if a.id not in shown_ids:
+            continue
         d = detections_by_tool.get(a.id)
         is_installed = d.installed if d else False
-        is_enabled = source_config.tools.get(a.id, ToolSettings()).enabled
+        is_enabled = a.id in enabled_ids
 
         kinds_data: dict[str, dict] = {}
 
@@ -335,6 +406,11 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warnings = (
             [mask_text(mask_home(w, ctx.env)) for w in d.warnings] if d and d.warnings else []
         )
+        if is_installed and a.id not in source_config.tools:
+            warnings.append(
+                f"installed but not listed in {SOURCE_CONFIG_NAME}, so `sync` skips it; "
+                f"to include it, add [tools.{a.id}] with enabled = true"
+            )
 
         tools_data.append(
             {
@@ -355,43 +431,30 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         except journal.JournalError as exc:
             return report_error(exc)
 
-    has_issues = any(
-        kd["state"] in ("differs", "conflict", "unreadable")
-        for td in tools_data
-        for kd in td["kinds"].values()
-    )
-
     if quiet:
         if unfinished:
             _warn_unfinished(ctx, unfinished)
-        elif has_issues:
-            drifting = [
-                td["id"]
-                for td in tools_data
-                if any(
-                    kd["state"] in ("differs", "conflict", "unreadable")
-                    for kd in td["kinds"].values()
-                )
-            ]
-            warn(
-                ctx,
-                f"drift detected ({', '.join(drifting)}): run `all-agents sync`",
-            )
+        else:
+            _warn_quietly(ctx, records)
         return 0
 
+    rows: list[Row] = [
+        (r, details(ctx.env, views[r.tool], plan, r) if with_details else None) for r in records
+    ]
     _overlay_unfinished(tools_data, unfinished)
     if is_json:
         data = {
             "schema": 1,
             "initialised": True,
             "tools": tools_data,
+            "changes": [report.to_json(record, shown) for record, shown in rows],
             "undoable_operations": undoable_count,
             "unfinished_operations": unfinished,
         }
         say_json(ctx, data)
     else:
-        say(ctx, _render_human_status(tools_data, undoable_count))
+        say(ctx, _render_human_status(tools_data, undoable_count, rows))
         if unfinished:
             say(ctx, _render_unfinished(unfinished))
 
-    return 2 if has_issues or unfinished else 0
+    return 2 if unfinished or any(r.needs_attention for r in records) else 0

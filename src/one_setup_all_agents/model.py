@@ -51,6 +51,37 @@ INSTRUCTIONS_KEY = "instructions"
 Owned = frozenset[str]
 
 
+class Unknown(enum.Enum):
+    """The type of `UNKNOWN`: something could not be observed or compared (docs/decisions/0024).
+
+    It is not absence. `None` stands for absence, and only when absence is proven.
+    """
+
+    UNKNOWN = "unknown"
+
+
+UNKNOWN = Unknown.UNKNOWN
+
+
+@dataclass(frozen=True)
+class OwnedView:
+    """One item on both sides, projected on the fields its adapter owns (docs/decisions/0024).
+
+    `ToolAdapter.owned_view` makes it. The bytes are private to the adapter: they are compared (and
+    later digested), never shown. Each side is `None` when it is absent and `UNKNOWN` when it cannot
+    be observed or projected.
+    """
+
+    basis: str  # id of the projection rule; it changes when the rule or its set of fields changes
+    local: bytes | None | Unknown
+    desired: bytes | None | Unknown
+
+    @property
+    def agrees(self) -> bool:
+        """Both sides are known and equal (absent on both sides included)."""
+        return self.local is not UNKNOWN and self.local == self.desired
+
+
 @dataclass(frozen=True)
 class ItemRef:
     """One managed item: a tool, a kind and the item key (see `INSTRUCTIONS_KEY`).
@@ -347,6 +378,8 @@ class Conflict:
     key: str  # the item key (see `INSTRUCTIONS_KEY`)
     reason: str
     path: Path | None = None  # the destination that is in the way, if there is one
+    #: The exact item, set when `key` holds a masked name. Never shown.
+    subject: ItemRef | None = field(default=None, repr=False, compare=False)
 
 
 Op = EditFile | RunCli | Link | Unsupported | Conflict

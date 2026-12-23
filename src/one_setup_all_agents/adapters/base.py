@@ -25,6 +25,8 @@ docs/decisions/0009-adapter-interface-v1.md:
   information (for example, a field its config format has no place for).
 
 Required: `detect`, `paths`, `read_*`, `plan_instructions`, `plan_mcp`, `plan_skills`.
+Optional, for a `status` per item: `raw_member` and `owned_view` (docs/decisions/0024), and
+`raw_keys` (docs/decisions/0037).
 Optional (hooks, permissions, memory): the defaults below return an `Unsupported`
 op so the plan shows the gap as lossy instead of silently skipping it.
 
@@ -42,6 +44,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ..model import (
+    UNKNOWN,
     Detection,
     Env,
     ImportNote,
@@ -51,14 +54,16 @@ from ..model import (
     McpServer,
     Op,
     Owned,
+    OwnedView,
     Paths,
     Scope,
     SkillRef,
+    Unknown,
     Unsupported,
     VersionProbe,
     WantedLink,
 )
-from ._common import parse_version
+from ._common import parse_version, whole_file_view
 
 
 class ConfigUnreadable(ValueError):
@@ -123,6 +128,57 @@ class ToolAdapter(ABC):
     def import_notes(self, env: Env, scope: Scope = Scope.GLOBAL) -> list[ImportNote]:
         """Notes about unimported secrets or settings in this tool's configuration."""
         return []
+
+    def raw_member(
+        self, env: Env, scope: Scope, kind: Kind, key: str
+    ) -> bytes | None | Unknown:
+        """One stored item exactly as the tool holds it, also one that `read_*` skips. Read-only.
+
+        `None` only when the item is proven absent; `UNKNOWN` when it cannot be inspected (a file
+        that does not parse, no permission). The bytes are private to the adapter and never shown.
+        For a skill they are a cheap descriptor of the entry, not its content.
+
+        Default: `UNKNOWN`. `status` then reports the tool per kind, from its plan and its reader
+        problems, instead of per item (docs/decisions/0024).
+        """
+        return UNKNOWN
+
+    def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
+        """The keys of all stored items of one kind, also of those that `read_*` skips. Read-only.
+
+        It holds every key that `read_*` returns, and `raw_member` never returns `None` for a key
+        in it. What the tool itself would not take for an item (a plain file in the skills folder)
+        is not in it. `UNKNOWN` when the place that holds the items cannot be inspected.
+
+        Default: `UNKNOWN`. `status` then knows only the items that the readers, the shared config,
+        the ledger or the plan name (docs/decisions/0037).
+        """
+        return UNKNOWN
+
+    def owned_view(
+        self,
+        env: Env,
+        scope: Scope,
+        kind: Kind,
+        key: str,
+        *,
+        member: bytes | None | Unknown,
+        desired: str | McpServer | SkillRef | None,
+    ) -> OwnedView:
+        """Both sides of one item, projected on the fields this adapter owns. Read-only.
+
+        `member` is what `raw_member` returned and `desired` the neutral value of this one item
+        (`None`: not wanted here). Equal sides promise that the plan holds no op that changes the
+        item's content, so an override uses the adapter's own planning rules. A value the tool
+        cannot store at all projects to `None`.
+
+        Default: instructions by their exact bytes. For the other kinds it can tell presence, but
+        a wanted value stays `UNKNOWN`: it never claims that bytes it cannot read are equal.
+        """
+        if kind is Kind.INSTRUCTIONS:
+            return whole_file_view(member, desired)
+        wanted = None if desired is None else UNKNOWN
+        return OwnedView(f"{self.id}/{kind.value}/presence/1", member, wanted)
 
     # -- planning (pure: no writes) ----------------------------------------
 

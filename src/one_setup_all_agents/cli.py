@@ -15,10 +15,12 @@ Exit codes (ADR 0018 §3):
   - 1: Refusal, error, lock contention, unfinished operation, invalid flag, or failed apply.
   - 3: Unresolved conflicts remain in the plan (both during dry-run and after apply).
 - all-agents status:
-  - 0: In sync, or a drift/recovery warning in quiet mode.
-  - 1: Error (uninitialised, corrupted source config / syntax error, or unreadable
-       ledger / state error).
-  - 2: Differences, conflicts, unreadable tool configuration, or unfinished operations.
+  - 0: Nothing to do (items that exist only in a tool and block nothing included), or a
+       drift/recovery warning in quiet mode.
+  - 1: Error (uninitialised, unknown tool, corrupted source config / syntax error, or
+       unreadable ledger / state error).
+  - 2: Changes `sync` would make, conflicts, unreadable tool configuration, or unfinished
+       operations (ADR 0024).
 - all-agents undo:
   - 0: Successful recovery, successful revert, or nothing to undo.
   - 1: Refusal, error, unforced drift detected, or inverse command was skipped
@@ -31,7 +33,8 @@ Behavior of each command (v0.1, global scope only):
             source config. Writes nothing without confirmation.
     sync    Plan, show, and (after confirmation) apply the source config to every
             detected tool. Shows a dry run by default.
-    status  Show, per tool and per kind, whether the tool matches the source config.
+    status  Show, per tool, kind and item, whether the tool matches the source config.
+            Writes nothing.
     undo    Recover unfinished work or reverse the last completed operation.
 """
 
@@ -62,6 +65,8 @@ def _cmd_sync(args: argparse.Namespace, ctx: CommandContext) -> int:
 def _cmd_status(args: argparse.Namespace, ctx: CommandContext) -> int:
     from .commands import status
 
+    if args.quiet and (args.json or args.details):
+        args.usage_error("--quiet cannot be combined with --json or --details")
     return status.run(args, ctx)
 
 
@@ -160,10 +165,15 @@ def build_parser() -> argparse.ArgumentParser:
     adv_status.add_argument(
         "--quiet",
         action="store_true",
-        help="warn on drift or unfinished operations without failing the hook",
+        help="print one warning line at most, and do not fail on drift",
     )
-    status.set_defaults(func=_cmd_status)
-
+    adv_status.add_argument(
+        "--tool", action="append", metavar="TOOL", help="show only this tool (repeatable)"
+    )
+    adv_status.add_argument(
+        "--details", action="store_true", help="show each item with its paths and masked diff"
+    )
+    status.set_defaults(func=_cmd_status, usage_error=status.error)
 
     undo = sub.add_parser(
         "undo",

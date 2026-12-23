@@ -153,13 +153,16 @@ def is_dir_symlink(path: Path) -> bool:
     return os.path.isdir(text)
 
 
+def resolved(path: str | Path) -> str:
+    """The place `path` names, with links followed, in the form `same_target` compares."""
+    return os.path.normcase(os.path.realpath(_strip_win_prefix(str(path))))
+
+
 def same_target(a: str | Path, b: str | Path) -> bool:
     """True when two link targets name the same place (case, `..`, drive prefix, symlinks)."""
     a, b = _strip_win_prefix(str(a)), _strip_win_prefix(str(b))
     norm = lambda p: os.path.normcase(os.path.normpath(os.path.abspath(p)))  # noqa: E731
-    if norm(a) == norm(b):
-        return True
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    return norm(a) == norm(b) or resolved(a) == resolved(b)
 
 
 def native_link_kind() -> str:
