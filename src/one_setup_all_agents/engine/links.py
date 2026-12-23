@@ -12,6 +12,8 @@ Rules (docs/decisions/0007, 0009, 0010):
   folder and anything unowned are never touched. A marked copy that was edited after it was made
   is also refused (its content would be lost).
 - `Link(target=None)` removes the link; it needs `releases` and every released item owned.
+- A `Link` with `transfer` moves only the ownership (docs/decisions/0027): the entry must satisfy
+  every tool that still wants it, and is never written.
 
 This module decides and acts; `apply.py` does the journal around it. Nothing here is called by
 an adapter.
@@ -20,20 +22,24 @@ an adapter.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from ..model import ItemRef, Link
+from ..model import ItemRef, Link, WantedLink
 from . import backup, fsops
-from .errors import LinkError
+from .errors import BackupError, LinkError
 
 
 def _triple(ref: ItemRef) -> tuple[str, str, str]:
     return (ref.tool, ref.kind.value, ref.key)
 
 
-def expected_after(op: Link) -> dict:
-    """The state the link path should have once `op` ran (the fallback is decided at run time)."""
+def expected_after(op: Link, current: dict | None = None) -> dict:
+    """The state the link path should have once `op` ran (the fallback is decided at run time).
+
+    `current` is the state now, which a transfer keeps."""
+    if op.transfer and current is not None:
+        return dict(current)
     if op.target is None:
         return {"state": "absent"}
     return {
@@ -41,6 +47,104 @@ def expected_after(op: Link) -> dict:
         "kind": fsops.native_link_kind(),
         "target": os.path.abspath(op.target),
     }
+
+
+# -- entries that several tools use (docs/decisions/0027) -----------------------------------------
+
+
+def unreadable(path: Path) -> str | None:
+    """Why it cannot be told what is at `path`. None when it can, also when nothing is there."""
+    try:
+        os.lstat(fsops.os_path(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError) as exc:
+        return f"it cannot be read ({type(exc).__name__})"
+    return None
+
+
+def unmet(path: Path, target: Path) -> str | None:
+    """Why the entry at `path` does not give a tool the skill folder `target`; None when it does.
+
+    A link must lead to `target`. A marked copy must name `target` as its source, and both its own
+    content and the content of `target` must still be what its marker says.
+    """
+    try:
+        state = unreadable(path) or fsops.link_kind(path)
+        if state == "absent":
+            return "it is gone"
+        if not os.path.isdir(fsops.os_path(target)):
+            return "the shared skill folder it needs is missing"
+        if state in ("symlink", "junction"):
+            return None if fsops.same_target(path, target) else "it leads to another folder"
+        if state != "dir":
+            return "it is a file" if state == "file" else state
+        marker = fsops.read_marker(path)
+        if marker is None:
+            return "it is not a copy that all-agents made"
+        source = marker["source"]
+        if not os.path.isabs(source) or not fsops.same_target(source, target):
+            return "it is a copy of another folder"
+        if fsops.tree_hash(path) != marker["tree_sha256"]:
+            return "it is a copy that was edited"
+        if fsops.tree_hash(target) != marker["tree_sha256"]:
+            return "it is a copy of an older version of the skill"
+    except (BackupError, OSError) as exc:
+        return f"it cannot be compared with the shared skill folder ({type(exc).__name__})"
+    return None
+
+
+def remaining(op: Link) -> list[WantedLink]:
+    """The wishes for the entry that stay when `op` has run."""
+    return [want for want in op.consumers if want.ref not in op.releases]
+
+
+def by_place(wants: Iterable[WantedLink]) -> dict[str, list[WantedLink]]:
+    """The wishes by the entry they are about (`fsops.entry_key`)."""
+    places: dict[str, list[WantedLink]] = {}
+    for want in wants:
+        places.setdefault(fsops.entry_key(want.link), []).append(want)
+    return places
+
+
+def _wishes(wants: Iterable[WantedLink]) -> set[tuple[ItemRef, str]]:
+    return {(want.ref, fsops.resolved(want.target)) for want in wants}
+
+
+def check_shared(
+    op: Link, owned: set[tuple[str, str, str]], now: dict[str, list[WantedLink]] | None
+) -> None:
+    """Refuse `op` (LinkError) when it is no longer right for every tool that uses the entry, or
+    when what it removes could not be put back. Called under the lock, before anything is written.
+
+    `now` holds the wishes of all tools at this moment (`by_place`), or None if nobody asked again.
+    """
+    place = fsops.entry_key(op.link)
+    if any(fsops.entry_key(want.link) != place for want in op.consumers):
+        raise LinkError(f"{op.link} is no longer the same place for every tool that uses it")
+    if now is not None and _wishes(now.get(place, ())) != _wishes(op.consumers):
+        raise LinkError(f"the tools that want {op.link} are not the same any more")
+    if op.transfer:
+        _check_transfer(op, owned)
+        return
+    problem = fsops.recreate_problem(Path(op.link))
+    if problem:
+        raise LinkError(f"{op.link} could not be put back by an undo: {problem}")
+
+
+def _check_transfer(op: Link, owned: set[tuple[str, str, str]]) -> None:
+    if not op.releases or not {_triple(r) for r in op.releases} <= owned:
+        raise LinkError(f"the ledger does not record {op.link} as owned any more")
+    wants = remaining(op)
+    if not wants:
+        raise LinkError(f"no tool is left that wants {op.link}")
+    for want in wants:
+        problem = unmet(Path(op.link), want.target)
+        if problem:
+            raise LinkError(f"{op.link} is not as {want.ref.tool} needs it: {problem}")
+
+
+# -- one op --------------------------------------------------------------------------------------
 
 
 def _require_owned(op: Link, owned: set[tuple[str, str, str]], what: str) -> None:
@@ -59,6 +163,9 @@ def _require_owned(op: Link, owned: set[tuple[str, str, str]], what: str) -> Non
 
 def check(op: Link, current: dict, owned: set[tuple[str, str, str]]) -> None:
     """Refuse the op (LinkError) unless it may act on what is at the link path now."""
+    if op.transfer:
+        _check_transfer(op, owned)
+        return
     state = current["state"]
     if state == "file":
         raise LinkError(f"{op.link} is a regular file; refusing to replace it with a link")
@@ -81,6 +188,8 @@ def execute(op: Link, current: dict, on_expected: Callable[[dict], None]) -> Non
     `on_expected(state)` is called before the copy fallback starts, with the state that the copy
     will have, so the journal knows what to expect (write-ahead).
     """
+    if op.transfer:
+        return  # only the ledger changes
     link = Path(op.link)
     state = current["state"]
     if op.target is None:

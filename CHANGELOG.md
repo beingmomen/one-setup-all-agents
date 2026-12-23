@@ -18,11 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `status` exits 2 only when `sync` would change an item's content, an item is blocked, a file cannot be read, or an operation is unfinished. A change of only the ownership record no longer causes exit 2 (#15).
 - `status` treats an installed tool that `config.toml` does not list as disabled, as `sync` already did (#15).
+- When one tool withdraws a skill link that another tool still wants, the preview says who releases and who keeps it, or takes it over, and that nothing changes on disk (#16).
+- `sync` reports a conflict, and writes nothing at that path, when tools want different folders for one skill link (before, the first tool won), when a tool withdraws a shared link that is not as another tool needs it, when the link or copy cannot be read, and when `undo` could not make a link again (a Windows symlink without the right to create symlinks) (#16).
+- `sync` stops before it writes anything if a shared link, or the set of tools that want it, changed after the preview (#16).
 - `status --quiet` names `sync` only when `sync` can fix the drift; for a file that cannot be read, a conflict or a missing CLI it points to `status --details`. It cannot be combined with `--json` or `--details` (#15).
 - `sync` names the items (masked) and the direction in the description of an MCP or skills manifest edit for OpenCode, Antigravity and Codex (#15).
 - Document the Python module workaround for Windows 11 Smart App Control blocking the CLI launchers (#21).
 
 ### Fixed
+- `sync --tool` no longer removes a skill link that another enabled tool still uses, for example the folder that Codex and OpenCode share. This also holds when the skills folder of one tool is itself a link to the folder of another (#16).
+- A shared skill that was copied instead of linked is no longer replaced by a link when one tool withdraws it, and a copy that is out of date no longer counts as what the other tool wants (#16).
+- `undo` of an ownership change of a shared skill link leaves the link alone. Before, it was refused when the link had changed since, and `--force` rewrote it (#16).
 - Windows: `undo` restores a skill link (junction) whose target folder no longer exists, also for folder names with `&`, `%` or `^` and for link paths longer than 260 characters (#27).
 - `undo`: if an entry cannot be restored, for example because its backup is damaged or missing, the entry that is there now is kept or put back. If the process is killed half way, the next `undo` continues (#27).
 - Linux and macOS: `undo` can restore a skill link whose target folder no longer exists (#27).

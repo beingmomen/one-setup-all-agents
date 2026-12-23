@@ -344,6 +344,9 @@ class Link:
 
     `target=None` removes the link. It must be a link, junction or marked copy that the ledger
     records as owned; this is how a skill that left the source is withdrawn.
+
+    An adapter leaves `transfer` and `consumers` alone: the engine sets them when it merges the
+    ops of all tools (docs/decisions/0027). Neither is written to the journal.
     """
 
     link: Path
@@ -352,6 +355,10 @@ class Link:
     allow_copy_fallback: bool = False
     claims: tuple[ItemRef, ...] = ()
     releases: tuple[ItemRef, ...] = ()
+    #: Only the ownership moves. The entry already is as `target` says and is never written.
+    transfer: bool = False
+    #: Every wish for this entry when the plan was made. Checked again before anything runs.
+    consumers: tuple[WantedLink, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)

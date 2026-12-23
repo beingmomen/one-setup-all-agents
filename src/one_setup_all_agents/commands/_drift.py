@@ -18,8 +18,8 @@ from ..drift import report
 from ..drift.classify import classify, classify_kind, conflict_ref, kind_record
 from ..drift.model import Item, Record, State
 from ..engine import fsops
+from ..engine.fsops import entry_key
 from ..engine.plan import DesiredState
-from ..engine.plan import _norm as link_key
 from ..model import (
     INSTRUCTIONS_KEY,
     UNKNOWN,
@@ -124,7 +124,7 @@ def _planned_keys(plan: Plan, tool: str, kind: Kind, folder: Path | None) -> set
     for op in plan.executable:
         refs.update(op.claims, op.releases)
         if kind is Kind.SKILLS and folder is not None and isinstance(op, Link):
-            if link_key(op.link.parent) == link_key(folder):
+            if entry_key(op.link) == entry_key(folder / op.link.name):
                 keys.add(op.link.name)
     return keys | {ref.key for ref in refs if (ref.tool, ref.kind) == (tool, kind)}
 
@@ -155,7 +155,7 @@ def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
         place = None
         if kind is Kind.SKILLS and "\0" not in key:
             entry = present[key].path if key in present else folder and folder / key
-            place = entry and link_key(entry)
+            place = entry and entry_key(entry)
         items.append(
             Item(
                 ref=ItemRef(adapter.id, kind, key),
@@ -211,7 +211,9 @@ def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Deta
             entry = paths.skills_dir / key
             if local is None and fsops.link_kind(entry) != "absent":
                 local = SkillRef(key, entry)  # the reader skips a link that leads nowhere
-            in_folder = local is not None and link_key(local.path.parent) == link_key(entry.parent)
+            in_folder = local is not None and entry_key(local.path) == entry_key(
+                entry.parent / local.path.name
+            )
             if in_folder and ops and not any(isinstance(op, Link) for op in ops):
                 local = None  # the change is elsewhere (a manifest): this entry stays as it is
         if isinstance(local, SkillRef):

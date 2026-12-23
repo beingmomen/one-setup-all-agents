@@ -12,7 +12,7 @@ from . import backup, journal, revert
 from .apply import recover_locked
 from .errors import RevertError
 from .lock import engine_lock
-from .revert import drifted_paths
+from .revert import drifted_paths, left_path_alone
 from .runcli import Runner, default_runner
 
 
@@ -126,7 +126,7 @@ def undo(
         path_states: list[tuple[dict, Path | None, dict | None]] = []
         for entry in pending:
             entry_type = entry.get("type")
-            if entry_type in ("edit_file", "link"):
+            if entry_type in ("edit_file", "link") and not left_path_alone(entry):
                 p = Path(entry.get("real_path") or entry.get("path"))
                 current_state = backup.describe(p)
                 path_states.append((entry, p, current_state))

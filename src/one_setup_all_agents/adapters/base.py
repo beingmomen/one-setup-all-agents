@@ -215,9 +215,11 @@ class ToolAdapter(ABC):
         """The skill links this adapter wants to exist for `desired`, op or no op. Read-only.
 
         The engine uses it to keep a link that one tool withdraws while another tool still wants
-        it, in a folder two tools share (docs/decisions/0012). The default fits every adapter that
-        links one folder per skill into `paths().skills_dir` (`plan_skill_links`); an adapter that
-        places skills another way overrides it, or returns `[]` to say it shares nothing.
+        it, in a folder two tools share (docs/decisions/0012, 0027). A skill whose source folder is
+        missing is listed too: the engine must not remove its link either. The default fits every
+        adapter that links one folder per skill into `paths().skills_dir` (`plan_skill_links`); an
+        adapter that places skills another way overrides it, or returns `[]` to say it shares
+        nothing.
         """
         directory = self.paths(env, scope).skills_dir
         if Kind.SKILLS not in self.capabilities or directory is None:
@@ -232,7 +234,6 @@ class ToolAdapter(ABC):
             if skill.name
             and skill.name not in (".", "..")
             and not any(sep in skill.name for sep in "/\\")
-            and Path(skill.path).is_dir()
         ]
 
     # -- optional kinds (later releases) -----------------------------------

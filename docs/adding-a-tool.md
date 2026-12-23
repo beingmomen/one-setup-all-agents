@@ -61,7 +61,7 @@ An adapter that does not override `raw_member` still works: `status` reports it 
 - `plan_instructions(env, scope, desired, owned)`: Abstract method. Compares `desired` instructions against the current state and returns `Op` objects. If the file exists and is unowned, return a `Conflict`.
 - `plan_mcp(env, scope, desired, owned)`: Abstract method. Compares desired MCP servers against current servers, updating only owned entries. Returns `Op` objects (e.g. `EditFile` or `RunCli`).
 - `plan_skills(env, scope, desired, owned)`: Abstract method. Compares desired skills against current skills and returns `Link` ops linking or unlinking skill directories.
-- `wanted_links(env, scope, desired)`: Returns `WantedLink` descriptors for skill links this adapter desires, preventing premature deletion when multiple tools share a common directory.
+- `wanted_links(env, scope, desired)`: Returns a `WantedLink` for every skill link this adapter wants, whether or not it plans an op for it, also when the source folder is missing. `sync` asks every enabled and installed tool, also one that `--tool` does not select, and never removes a link in a shared folder that one of them still wants. Leave `Link.transfer` and `Link.consumers` alone: the engine sets them.
 - `plan_hooks(env, scope, desired, owned)`: Hook planning for future releases. Default returns an `Unsupported` op.
 - `plan_permissions(env, scope, desired, owned)`: Permission planning for future releases. Default returns an `Unsupported` op.
 - `plan_memory(env, scope, desired, owned)`: Memory planning for future releases. Default returns an `Unsupported` op.

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import shlex
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -41,8 +41,7 @@ from ..model import (
     Unsupported,
     WantedLink,
 )
-from . import backup, fsops, journal
-from .errors import BackupError
+from . import fsops, journal, links
 
 
 @dataclass(frozen=True)
@@ -72,6 +71,12 @@ KIND_ORDER = (
     Kind.MEMORY,
 )
 _CORE_KINDS = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
+
+
+def _state_for(desired: DesiredState | Mapping[str, DesiredState], tool: str) -> DesiredState:
+    if isinstance(desired, Mapping):
+        return desired.get(tool, DesiredState())
+    return desired
 
 
 def _plan_kind(
@@ -168,26 +173,28 @@ def build_plan(
     *,
     scope: Scope = Scope.GLOBAL,
     kinds: Iterable[Kind] | None = None,
+    consumers: Iterable[ToolAdapter] | None = None,
 ) -> Plan:
     """Ask each adapter to plan `desired` and merge the results into one `Plan`.
 
     `desired` is one `DesiredState` for every adapter, or a mapping of adapter id to its own
     (an adapter missing from the mapping gets nothing planned for the core kinds). `kinds`
     limits the kinds asked (default: all, in `KIND_ORDER`). Ops are ordered adapter by adapter,
-    kind by kind. Identical links from several adapters are merged (`merge_links`).
+    kind by kind. Links to one entry from several adapters are merged (`merge_links`).
+
+    `consumers` are all enabled and installed tools (default: `adapters`), also those that are not
+    selected for writing, and `desired` covers them too. Nothing is planned for them; they only
+    protect the skill links they want (docs/decisions/0027).
 
     Pure: reads the ledger and the tools' current state, writes nothing. A second call right
     after a successful apply returns an empty plan when there are no conflicts (idempotence is
     part of the adapter contract).
     """
     wanted = tuple(kinds) if kinds is not None else KIND_ORDER
+    adapters = list(adapters)
     ops: list[Op] = []
-    wanted_links: dict[str, list[WantedLink]] = {}
     for adapter in adapters:
-        if isinstance(desired, Mapping):
-            state = desired.get(adapter.id, DesiredState())
-        else:
-            state = desired
+        state = _state_for(desired, adapter.id)
         for kind in KIND_ORDER:
             if kind not in wanted:
                 continue
@@ -198,136 +205,156 @@ def build_plan(
             if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in planned_ops):
                 planned_ops = _hold_back(planned_ops, adapter.id, kind)
             ops.extend(planned_ops)
-            if kind is Kind.SKILLS:
-                for want in adapter.wanted_links(env, scope, state.skills):
-                    wanted_links.setdefault(_norm(want.link), []).append(want)
-    return Plan(merge_links(ops, wanted_links))
+    if Kind.SKILLS not in wanted:
+        return Plan(ops)
+    everyone = adapters if consumers is None else consumers
+    wants = link_consumers(env, everyone, desired, scope=scope)
+    return Plan(merge_links(ops, wants, journal.owned_items(env.state_dir)))
 
 
-# -- merging identical links across adapters (docs/decisions/0007) ------------------------------
+# -- links that several tools use (docs/decisions/0007, 0012, 0027) ------------------------------
 
 
-def _norm(path) -> str:
-    """The key under which two spellings of one link path are the same place on disk."""
-    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+def link_consumers(
+    env: Env,
+    adapters: Iterable[ToolAdapter],
+    desired: DesiredState | Mapping[str, DesiredState],
+    *,
+    scope: Scope = Scope.GLOBAL,
+) -> list[WantedLink]:
+    """Every skill link that `adapters` want to exist, whether or not they plan an op for it."""
+    wants: list[WantedLink] = []
+    for adapter in adapters:
+        skills = _state_for(desired, adapter.id).skills
+        if skills is not None:
+            wants += adapter.wanted_links(env, scope, skills)
+    return wants
 
 
 def _union(a: tuple[ItemRef, ...], b: tuple[ItemRef, ...]) -> tuple[ItemRef, ...]:
     return a + tuple(r for r in b if r not in a)
 
 
-def _first_ref(op: Link) -> ItemRef | None:
-    return next(iter(op.claims + op.releases), None)
+def _tools(refs: Iterable[ItemRef]) -> str:
+    return ", ".join(sorted({ref.tool for ref in refs}))
 
 
-def _in_wanted_state(link: Path, target: Path) -> bool:
-    """Is `link` a link (or an unedited marked copy) that already gives what `target` wants?"""
-    try:
-        current = backup.describe(link)
-    except (BackupError, OSError):
-        return False
-    if current["state"] == "dir_link":
-        return fsops.same_target(current["target"], target)
-    if current["state"] == "copy_tree":
-        return current["tree_sha256"] == current["marker"]["tree_sha256"] and fsops.same_target(
-            current["marker"]["source"], target
-        )
-    return False
+def _blocked(refs: Iterable[ItemRef], path: Path, reason: str) -> list[Op]:
+    """One `Conflict` per item, so that nothing is written at `path`."""
+    items = list(dict.fromkeys(refs))
+    if not items:  # an op without claims and releases must not disappear silently
+        items = [ItemRef("engine", Kind.SKILLS, os.path.basename(str(path)))]
+    return [Conflict(ref.tool, ref.kind, ref.key, reason, path) for ref in items]
 
 
-def _keep_if_still_wanted(removal: Link, wanting: Sequence[WantedLink]) -> Link:
-    """A removal of a link that another tool still wants, as it is, becomes a release-only op.
+def _transfer(removal: Link, owned: Collection[tuple[str, str, str]]) -> list[Op]:
+    """A withdrawal of an entry that other tools still want: only the ownership moves.
 
-    The op is a `Link` to the target the other tool wants; the path is already in that state, so
-    the engine changes nothing on disk (docs/decisions/0010, "already as wanted") but journals the
-    op, which moves the ownership: the withdrawing tool's `releases` and the remaining tools'
-    `claims` (docs/decisions/0012). Nothing changes when no other tool wants the path, or the path
-    is not in the state it wants (that tool then plans its own relink, which `merge_links` keeps).
+    Until the engine has ledger-only operations (0027, part 16c) the carrier is a `Link` that the
+    engine never writes. If the entry is not as every remaining tool needs it, the withdrawal is a
+    `Conflict`: it neither removes nor repairs the entry.
     """
-    leaving = {ref.tool for ref in removal.releases}
-    keepers = [
-        w
-        for w in wanting
-        if w.ref.tool not in leaving
-        and _norm(w.link) == _norm(removal.link)
-        and _in_wanted_state(removal.link, w.target)
+    wants = links.remaining(removal)
+    stay = tuple(dict.fromkeys(want.ref for want in wants))
+    problem = links.unmet(removal.link, wants[0].target)  # they all want the same folder
+    if problem:
+        reason = f"not withdrawn: {_tools(stay)} still uses this entry, but {problem}"
+        return _blocked(removal.releases, removal.link, reason)
+    keep = [ref for ref in stay if (ref.tool, ref.kind.value, ref.key) in owned]
+    take = [ref for ref in stay if ref not in keep]
+    moves = [f"{_tools(removal.releases)} releases"]
+    moves += [f"{_tools(keep)} keeps"] if keep else []
+    moves += [f"{_tools(take)} takes over"] if take else []
+    return [
+        replace(
+            removal,
+            target=wants[0].target,
+            description=f"keep the shared link, only the ownership changes: {', '.join(moves)} "
+            f"({removal.description})",
+            allow_copy_fallback=False,
+            claims=stay,
+            transfer=True,
+        )
     ]
-    if not keepers:
-        return removal
-    tools = ", ".join(sorted({w.ref.tool for w in keepers}))
-    return Link(
-        link=removal.link,
-        target=keepers[0].target,
-        description=f"keep the shared link, still wanted by {tools} ({removal.description})",
-        allow_copy_fallback=all(w.allow_copy_fallback for w in keepers),
-        claims=tuple(dict.fromkeys(w.ref for w in keepers)),
-        releases=removal.releases,
-    )
+
+
+def _at_one_place(
+    planned: Sequence[Link | Conflict],
+    wants: Sequence[WantedLink],
+    owned: Collection[tuple[str, str, str]],
+) -> list[Op]:
+    """The ops for one entry on disk, from what the tools planned and what all tools want there."""
+    ops = [op for op in planned if isinstance(op, Link)]
+    conflicts = [op for op in planned if isinstance(op, Conflict)]
+    path = planned[0].link if isinstance(planned[0], Link) else planned[0].path
+    claims: tuple[ItemRef, ...] = ()
+    releases: tuple[ItemRef, ...] = ()
+    for op in ops:
+        claims, releases = _union(claims, op.claims), _union(releases, op.releases)
+    stay = [want for want in wants if want.ref not in releases]
+    makes = [op for op in ops if op.target is not None]
+    targets = [op.target for op in makes] + [want.target for want in stay]
+    if any(not fsops.same_target(targets[0], target) for target in targets[1:]):
+        asking = [*claims, *(want.ref for want in stay)]
+        reported = [c.subject or ItemRef(c.tool, c.kind, c.key) for c in conflicts]
+        reason = f"{_tools(asking)} want different folders at this path; nothing is written there"
+        return _blocked([*asking, *releases, *reported], path, reason)
+    if not ops:
+        return conflicts
+    op = replace((makes or ops)[0], claims=claims, releases=releases, consumers=tuple(wants))
+    if not makes and stay:
+        return _transfer(op, owned) + conflicts
+    problem = links.unreadable(path)
+    if problem is None:
+        problem = fsops.recreate_problem(path)
+        problem = problem and f"an undo could not put this entry back: {problem}"
+    if problem:
+        return _blocked((*claims, *releases), path, f"{problem}; left alone") + conflicts
+    if makes:
+        allowed = [m.allow_copy_fallback for m in makes] + [w.allow_copy_fallback for w in stay]
+        leaving = f" ({_tools(releases)} releases it)" if releases else ""
+        op = replace(op, allow_copy_fallback=all(allowed), description=f"{op.description}{leaving}")
+    return [op, *conflicts]
 
 
 def merge_links(
-    ops: list[Op], wanted_links: Mapping[str, Sequence[WantedLink]] | None = None
+    ops: Sequence[Op],
+    consumers: Iterable[WantedLink] = (),
+    owned: Collection[tuple[str, str, str]] = frozenset(),
 ) -> list[Op]:
-    """Collapse `Link` ops that name the same link path, so a shared folder is linked once.
+    """Turn the `Link` ops for one entry on disk into one op that is right for every tool.
 
-    - Same target (or both removals): one op, claims and releases of all adapters joined, so the
-      ledger records every tool as an owner. `allow_copy_fallback` stays on only if all allow it.
-    - One removes, one links: the link is kept (another tool still wants it); the removal's
-      `releases` are added to the kept op so the withdrawing tool stops owning the item.
-    - Different targets: the first stays, the later one becomes a `Conflict` and is not run.
-    - `wanted_links` (normalized link path -> what the adapters want there, op or no op): a removal
-      that is left over after merging is dropped when another tool still wants that path and the
-      path is already as that tool wants it. The removal's `releases` stay (the withdrawing tool
-      stops owning the item) and the other tools claim it (`_keep_if_still_wanted`). This is the
-      case the first rule cannot see: the other tool plans nothing because nothing is to be done.
+    Entries are matched by `fsops.entry_key`, so a parent folder that is a link is no second place.
+    `consumers` are the links that all enabled and installed tools want, also tools that are not
+    selected for writing (`link_consumers`); `owned` is only used to word the preview.
+
+    - All remove, and nobody wants the entry: one removal with the releases of all.
+    - All that want it want the same folder: one op that makes it, with the claims and releases of
+      the planning tools. `allow_copy_fallback` stays on only if every tool allows it.
+    - Some remove, and the rest have nothing to do: only the ownership moves (`_transfer`).
+    - Different folders, an entry that cannot be read, a withdrawal while the entry is not as
+      another tool needs it, or a link that could not be put back: a `Conflict` for the items, and
+      nothing is written.
     """
-    out: list[Op] = []
-    at: dict[str, int] = {}
+    places: dict[str, list[Link | Conflict]] = {}
+    keys: list[str | None] = []
     for op in ops:
-        if not isinstance(op, Link):
+        path = None
+        if isinstance(op, Link):
+            path = op.link
+        elif isinstance(op, Conflict) and op.kind is Kind.SKILLS:
+            path = op.path
+        key = None if path is None else fsops.entry_key(path)
+        keys.append(key)
+        if key is not None:
+            places.setdefault(key, []).append(op)
+    wanted = links.by_place(consumers) if places else {}
+    out: list[Op] = []
+    for op, key in zip(ops, keys, strict=True):
+        if key is None:
             out.append(op)
-            continue
-        key = _norm(op.link)
-        if key not in at:
-            at[key] = len(out)
-            out.append(op)
-            continue
-        first = out[at[key]]
-        first_removes, this_removes = first.target is None, op.target is None
-        if (first_removes and this_removes) or (
-            not first_removes and not this_removes and fsops.same_target(first.target, op.target)
-        ):
-            out[at[key]] = replace(
-                first,
-                claims=_union(first.claims, op.claims),
-                releases=_union(first.releases, op.releases),
-                allow_copy_fallback=first.allow_copy_fallback and op.allow_copy_fallback,
-            )
-            continue
-        if first_removes != this_removes:
-            keep, removal = (op, first) if first_removes else (first, op)
-            out[at[key]] = replace(keep, releases=_union(keep.releases, removal.releases))
-            continue
-        ref = _first_ref(op)
-        out.append(
-            Conflict(
-                tool=ref.tool if ref else "engine",
-                kind=ref.kind if ref else Kind.SKILLS,
-                key=ref.key if ref else os.path.basename(str(op.link)),
-                reason=(
-                    "two tools want different targets for the same link path; "
-                    "the first one is kept and this one is left alone"
-                ),
-                path=op.link,
-            )
-        )
-    if wanted_links:
-        out = [
-            _keep_if_still_wanted(op, wanted_links.get(_norm(op.link), ()))
-            if isinstance(op, Link) and op.target is None
-            else op
-            for op in out
-        ]
+        elif key in places:  # the first op for this entry: settle all of them here
+            out += _at_one_place(places.pop(key), wanted.get(key, ()), owned)
     return out
 
 
@@ -346,6 +373,8 @@ def _describe(op: Op, number: int) -> str:
     if isinstance(op, Link):
         if op.target is None:
             return f"{number}. remove link {op.link}: {op.description}"
+        if op.transfer:
+            return f"{number}. no change on disk at {op.link}: {op.description}"
         fallback = " (copy if linking fails)" if op.allow_copy_fallback else ""
         return f"{number}. link {op.link} -> {op.target}{fallback}: {op.description}"
     if isinstance(op, RunCli):
