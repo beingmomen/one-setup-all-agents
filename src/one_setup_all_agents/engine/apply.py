@@ -40,7 +40,7 @@ from .errors import (
 )
 from .lock import engine_lock
 from .plan import runcli_has_secret, secret_conflict_reason
-from .revert import revert_entries, revert_locked
+from .revert import revert_entries, revert_locked, settle_interrupted
 from .runcli import Runner, default_runner
 
 
@@ -302,7 +302,7 @@ def apply_plan(
     if ops:
         _validate(ops)
     runner = run_cli or default_runner(env)
-    with engine_lock(env.state_dir, timeout=lock_timeout):
+    with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         unfinished = journal.find_unfinished(env.state_dir)
         if unfinished:
             raise OpenOperationError(unfinished)
@@ -434,6 +434,7 @@ def recover_locked(
         op = journal.load(env.state_dir, op_id)
         if op.kind == "undo" and op.undoes:
             target_op = journal.load(env.state_dir, op.undoes)
+            settle_interrupted(target_op)
             if target_op.status == journal.UNDONE or _all_entries_reverted(env, target_op):
                 if target_op.status != journal.UNDONE:
                     target_op.set_status(journal.UNDONE, reverted_at=journal.now_iso())

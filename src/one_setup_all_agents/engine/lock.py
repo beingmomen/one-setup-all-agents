@@ -26,12 +26,12 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import fsops
+from . import journal
 from .errors import EngineLockedError
 
 LOCK_NAME = "lock"
@@ -97,14 +97,21 @@ def _write_holder(fd: int) -> None:
 
 
 @contextmanager
-def engine_lock(state_dir: Path, *, timeout: float = 0.0) -> Iterator[None]:
+def engine_lock(
+    state_dir: Path, *, timeout: float = 0.0, warn: Callable[[str], None] | None = None
+) -> Iterator[None]:
     """Hold the engine lock for the duration of the `with` block.
 
     Raises `EngineLockedError` if another run holds it and it does not free up within `timeout`
     seconds (default: do not wait). Not re-entrant: take it once, at the top of a run.
+
+    This is also where a run makes the state directory private, before anything is written to
+    it: `StateDirError` if that is impossible, and a call to `warn` if it is only unsupported.
     """
     state_dir = Path(state_dir)
-    fsops.ensure_private_dir(state_dir)
+    notice = journal.ensure_state_dir(state_dir)
+    if notice and warn:
+        warn(notice)
     path = state_dir / LOCK_NAME
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
     try:

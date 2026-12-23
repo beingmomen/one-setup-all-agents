@@ -75,7 +75,8 @@ def _replace(tmp: Path, target: Path) -> None:
             time.sleep(REPLACE_BACKOFF * attempt)
 
 
-def _fsync_dir(directory: Path) -> None:
+def fsync_dir(directory: Path) -> None:
+    """Make a rename in `directory` durable (POSIX; there is nothing to do on Windows)."""
     if sys.platform.startswith("win"):
         return
     try:
@@ -141,4 +142,4 @@ def atomic_write(
         except OSError:
             pass
         raise
-    _fsync_dir(target.parent)
+    fsync_dir(target.parent)

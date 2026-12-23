@@ -3,9 +3,9 @@
 Every write of file CONTENT goes through `engine/atomic.py` (docs/decisions/0006). Three things
 have no atomic-write equivalent and live here and nowhere else:
 
-- directory creation and removal (including the private `0700` state directories of 0002)
+- directory creation and removal (including the private state directories of 0002 and 0036)
 - links: a Windows directory junction (no administrator rights), a symlink elsewhere, and their
-  removal (docs/decisions/0007, 0010)
+  removal (docs/decisions/0007, 0010, 0035)
 - copied trees: the copy-plus-marker fallback of 0007, with a tree hash and a marker file
 
 Nothing in here decides policy (ownership, what may be replaced): `links.py` and `apply.py` do.
@@ -13,18 +13,20 @@ Nothing in here decides policy (ownership, what may be replaced): `links.py` and
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
-import subprocess
+import stat
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from .._core.fsutil import is_junction
-from .atomic import atomic_write
+from .atomic import atomic_write, fsync_dir
 from .errors import BackupError
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -42,37 +44,70 @@ MAX_TREE_FILES = 5000
 
 _TMP_PREFIX = ".all-agents-tmp-"
 
+#: From this length a Windows path is used in its extended form (the limit for a folder is 248).
+_LONG_PATH = 240
+
+
+# -- paths -------------------------------------------------------------------------------------
+
+
+def _extended(path: str | Path) -> str:
+    r"""The `\\?\` form of a Windows path, which has no 260-character limit."""
+    text = os.path.abspath(path)
+    if text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
+def os_path(path: str | Path) -> str:
+    """`path` as text for an OS call. On Windows a long path is given in its extended form."""
+    text = str(path)
+    if IS_WINDOWS and len(os.path.abspath(text)) >= _LONG_PATH:
+        return _extended(text)
+    return text
+
 
 # -- directories -------------------------------------------------------------------------------
 
 
-def ensure_private_dir(path: Path) -> None:
-    """Create `path` (and parents) and, on POSIX, make it `0700` (docs/decisions/0002)."""
+def ensure_private_dir(path: Path, *, own: Callable[[str], bool] | None = None) -> str | None:
+    """Create `path` (and parents) and make it private to the user.
+
+    POSIX: mode `0700` (docs/decisions/0002). Windows: a protected ACL (docs/decisions/0036),
+    which also closes what is already in the folder; `own` limits that to the direct children
+    whose name it accepts. Returns a warning when Windows cannot protect the folder, else None.
+    """
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    if not IS_WINDOWS:
-        os.chmod(path, 0o700)
+    if IS_WINDOWS:
+        from . import winacl  # Windows only
+
+        return winacl.make_private(str(path), own)
+    os.chmod(path, 0o700)
+    return None
 
 
 def missing_ancestors(path: Path) -> list[Path]:
     """The folders above `path` that do not exist yet, deepest first."""
     missing = []
     for parent in Path(path).parents:
-        if parent.exists():
+        if os.path.exists(os_path(parent)):
             break
         missing.append(parent)
     return missing
 
 
 def make_dirs(directory: Path) -> None:
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(os_path(directory), exist_ok=True)
 
 
 def remove_empty_dirs(dirs: list[Path]) -> None:
     """Remove each folder if it is empty (deepest first); a folder with content is left alone."""
     for directory in dirs:
         try:
-            os.rmdir(directory)
+            os.rmdir(os_path(directory))
         except OSError:
             pass
 
@@ -82,7 +117,7 @@ def remove_empty_dirs(dirs: list[Path]) -> None:
 
 def link_kind(path: Path) -> str:
     """'absent', 'symlink', 'junction', 'dir' (a real folder), 'file' or 'other'."""
-    text = str(path)
+    text = os_path(path)
     if os.path.islink(text):
         return "symlink"
     if is_junction(text):
@@ -106,7 +141,16 @@ def _strip_win_prefix(text: str) -> str:
 
 def read_link(path: Path) -> str:
     """Where a symlink or junction points, as stored (the Windows `\\\\?\\` prefix is removed)."""
-    return _strip_win_prefix(os.readlink(str(path)))
+    return _strip_win_prefix(os.readlink(os_path(path)))
+
+
+def is_dir_symlink(path: Path) -> bool:
+    """True for a symlink to a folder. On Windows the link itself says so, target or no target;
+    elsewhere only an existing target can tell."""
+    text = os_path(path)
+    if IS_WINDOWS:
+        return bool(os.lstat(text).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+    return os.path.isdir(text)
 
 
 def same_target(a: str | Path, b: str | Path) -> bool:
@@ -126,39 +170,24 @@ def native_link_kind() -> str:
 # -- link creation and removal -----------------------------------------------------------------
 
 
-def create_junction_mklink(link: Path, target: Path) -> None:
-    """Windows only: `mklink /J` through cmd.exe (argv list, no shell string)."""
-    comspec = os.environ.get("COMSPEC", "cmd.exe")
-    done = subprocess.run(
-        [comspec, "/c", "mklink", "/J", str(link), str(target)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-    )
-    if done.returncode != 0:
-        raise OSError(f"mklink /J failed with exit code {done.returncode}")
-
-
-def create_junction(link: Path, target: Path) -> None:
+def create_junction(link: Path, target: str | Path) -> None:
     """Create a Windows directory junction `link` -> `target`. No administrator rights needed.
 
-    `_winapi.CreateJunction` is the method (docs/decisions/0010): in-process, no quoting, no
-    subprocess. It is not documented in the standard library, so if this interpreter lacks it
-    the same junction is made with `mklink /J`.
+    The target does not have to exist (docs/decisions/0035): only a restore may rely on that. A
+    new link is made with `create_dir_link`, which insists on an existing folder.
     """
-    try:
-        import _winapi
+    if not IS_WINDOWS:
+        raise OSError("junctions exist on Windows only")
+    from . import junction
 
-        create = _winapi.CreateJunction
-    except (ImportError, AttributeError):
-        create_junction_mklink(link, target)
-        return
-    create(str(target), str(link))
+    junction.create(_extended(link), _strip_win_prefix(str(target)))
 
 
 def create_dir_link(link: Path, target: Path) -> None:
     """Make `link` a directory link to the existing folder `target` (junction or symlink)."""
     link, target = Path(os.path.abspath(link)), Path(os.path.abspath(target))
+    if not os.path.isdir(os_path(target)):
+        raise FileNotFoundError(errno.ENOENT, "the link target is not a folder", str(target))
     if IS_WINDOWS:
         create_junction(link, target)
     else:
@@ -167,19 +196,19 @@ def create_dir_link(link: Path, target: Path) -> None:
 
 def create_symlink(link: Path, target: str, *, directory: bool) -> None:
     """Re-create a symlink exactly as it was recorded (`target` is used verbatim)."""
-    os.symlink(target, str(link), target_is_directory=directory)
+    os.symlink(target, os_path(link), target_is_directory=directory)
 
 
 def remove_link(path: Path) -> None:
     """Remove a symlink or junction itself, never the folder it points at."""
     kind = link_kind(path)
     if kind == "junction":
-        os.rmdir(path)
+        os.rmdir(os_path(path))
     elif kind == "symlink":
-        if IS_WINDOWS and os.path.isdir(path):
-            os.rmdir(path)  # a directory symlink is removed like a folder on Windows
+        if IS_WINDOWS and is_dir_symlink(path):
+            os.rmdir(os_path(path))  # a directory symlink is removed like a folder on Windows
         else:
-            os.unlink(path)
+            os.unlink(os_path(path))
     else:
         raise BackupError(f"{path} is not a link; refusing to remove it")
 
@@ -254,9 +283,12 @@ def apply_tree_modes(root: Path, modes: dict[str, int]) -> None:
 def copy_tree(src: Path, dest: Path, *, private: bool = False) -> None:
     """Copy a folder to a path that does not exist. `private`: folders 0700, files 0600 on POSIX.
 
+    On Windows a private copy gets its ACL by inheritance from the folder it is made in. Mode
+    0700 is not used there: newer Python versions turn it into an ACL for the *owner* of the
+    folder, which is not the user when an elevated process made it (docs/decisions/0036).
     A link inside the source is refused (see `tree_hash`).
     """
-    os.mkdir(dest, 0o700 if private else 0o777)
+    os.mkdir(dest, 0o700 if private and not IS_WINDOWS else 0o777)
     with os.scandir(src) as scan:
         entries = sorted(scan, key=lambda e: e.name)
     for entry in entries:
@@ -287,22 +319,56 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path, onerror=_rmtree_onerror)
 
 
-def rename_dir(src: Path, dest: Path) -> None:
-    """Rename a folder to a path that does not exist, with the short Windows retry of 0006."""
+def rename_entry(src: Path, dest: Path, *, replace: bool = False) -> None:
+    """Rename a file, folder or link, with the short Windows retry of 0006.
+
+    `dest` must not exist, unless `replace` is set: then a file (or, on POSIX, a link) that is
+    there is replaced in one step.
+    """
+    rename = os.replace if replace else os.rename
     attempts = 5 if IS_WINDOWS else 1
     for attempt in range(1, attempts + 1):
         try:
-            os.rename(src, dest)
-            return
+            rename(os_path(src), os_path(dest))
+            break
         except PermissionError:
             if attempt == attempts:
                 raise
             time.sleep(0.05 * attempt)
+    fsync_dir(Path(dest).parent)
 
 
 def temp_sibling(path: Path) -> Path:
     """A not-yet-existing path next to `path`, so a rename into place stays on one filesystem."""
     return Path(path).with_name(f"{_TMP_PREFIX}{Path(path).name}-{uuid.uuid4().hex[:8]}")
+
+
+def swap_siblings(path: Path, op_id: str) -> tuple[Path, Path]:
+    """The two names next to `path` that a restore for operation `op_id` uses: (staged, aside).
+
+    `staged` holds a new entry that is being built, or an old one that is being dropped: it can
+    always be deleted. `aside` holds the whole entry that was at `path`. The names depend only on
+    the operation and the path, so a later run finds what a killed one left.
+    """
+    name = Path(path).name
+    key = hashlib.sha256(os.fsencode(f"{op_id}/{name}")).hexdigest()[:12]
+    base = f"{_TMP_PREFIX}{name[:40]}-{key}"
+    return Path(path).with_name(f"{base}.new"), Path(path).with_name(f"{base}.old")
+
+
+def remove_entry(path: Path) -> None:
+    """Remove whatever is at `path`, one of the engine's own temporary names; nothing is fine."""
+    kind = link_kind(path)
+    if kind == "absent":
+        return
+    if kind in ("symlink", "junction"):
+        remove_link(path)
+    elif kind == "dir":
+        remove_tree(Path(os_path(path)))
+    else:
+        if IS_WINDOWS:
+            os.chmod(os_path(path), 0o600)  # a read-only file cannot be removed on Windows
+        os.unlink(os_path(path))
 
 
 def marker_bytes(source: Path, digest: str) -> bytes:
@@ -340,22 +406,9 @@ def make_marked_copy(src: Path, dest: Path) -> str:
         if tree_hash(tmp) != digest:
             raise BackupError(f"{src} changed while it was being copied")
         atomic_write(tmp / MARKER_NAME, marker_bytes(Path(src), digest))
-        rename_dir(tmp, dest)
+        rename_entry(tmp, dest)
     except BaseException:
         if os.path.lexists(tmp):
             remove_tree(tmp)
         raise
     return digest
-
-
-def restore_tree(payload: Path, dest: Path, modes: dict[str, int]) -> None:
-    """Rebuild a copied folder at the absent path `dest` from a backup payload folder."""
-    tmp = temp_sibling(dest)
-    try:
-        copy_tree(payload, tmp)
-        apply_tree_modes(tmp, modes)
-        rename_dir(tmp, dest)
-    except BaseException:
-        if os.path.lexists(tmp):
-            remove_tree(tmp)
-        raise

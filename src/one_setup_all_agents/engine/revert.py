@@ -11,6 +11,8 @@ Behavior:
   still to be reverted is compared with the state the journal recorded. If any path differs
   (the tool or the user changed it since), NOTHING is changed, the paths are reported, and
   `RevertError` is raised.
+- A restore that a killed process left half done is settled first (0035), so the preflight sees
+  the path as it was before or after it.
 - A verified `RunCli` entry is reversed by running its inverse. A planned or failed CLI
   entry requires manual inspection because the tool may have changed its configuration.
 - Each entry is marked `reverted` in the journal as soon as it is put back, so an interrupted
@@ -73,6 +75,20 @@ def drifted_paths(entries: list[dict]) -> list[Path]:
         if not any(backup.states_match(current, state) for state in _allowed_states(entry)):
             drifted.append(path)
     return drifted
+
+
+def settle_interrupted(op: journal.Operation) -> None:
+    """Clear up after a revert of `op` that was killed while it replaced a path (0035).
+
+    Raises `RevertError`, with nothing lost, when a path has a new entry since then.
+    """
+    for entry in sorted(op.entries, key=lambda e: e["seq"], reverse=True):
+        if entry.get("reverted") or entry["type"] not in _PATH_TYPES or not entry.get("before"):
+            continue
+        try:
+            backup.settle(op.id, _entry_path(entry), entry["before"])
+        except (BackupError, OSError) as exc:
+            raise RevertError(f"operation {op.id}: {mask_text(str(exc))}", op_id=op.id) from exc
 
 
 def _unverified_cli(entry: dict) -> bool:
@@ -167,6 +183,7 @@ def revert_entries(
         op.data["pending_revert"] = True
         op.save()
         raise _inspection_required(ambiguous_entry, report, recovery_id or op.id)
+    settle_interrupted(op)
     # Acknowledging an ambiguous step must not override safety checks on earlier entries.
     manual_recovery = any(_ambiguous_cli(e) for e in op.entries)
     if not force or manual_recovery:

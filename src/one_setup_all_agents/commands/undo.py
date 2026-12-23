@@ -14,9 +14,11 @@ from ..engine.errors import (
     EngineLockedError,
     OpenOperationError,
     RevertError,
+    StateDirError,
     recovery_command,
 )
 from ..ui import say, warn
+from ._state import protect_existing_state
 
 
 def _has_journal(state_dir: Path) -> bool:
@@ -47,6 +49,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         if getattr(args, "list", False):
             say(ctx, "No undoable operations.")
         else:
+            if not protect_existing_state(ctx):
+                return 1
             say(ctx, "Nothing to undo.")
         return 0
 
@@ -80,6 +84,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             force=getattr(args, "force", False),
             recover_id=recover_id,
             run_cli=ctx.run_cli,
+            warn=lambda m: warn(ctx, m),
         )
     except BackupError as exc:
         msg = mask_home(str(exc), ctx.env)
@@ -107,7 +112,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         else:
             warn(ctx, f"revert failed: {msg}")
         return 1
-    except EngineLockedError as exc:
+    except (EngineLockedError, StateDirError) as exc:
         warn(ctx, str(exc))
         return 1
     except OpenOperationError as exc:

@@ -12,6 +12,7 @@ plan into effects, and records every effect so that `undo` can reverse it:
     links.py    execute a `Link` op: junction, symlink, copy fallback, owned removal
     runcli.py   run a `RunCli` op through an injectable runner
     fsops.py    the non-atomic file-system operations (folders, links, copied trees), in one place
+    winacl.py   private permissions for the state directory (imported on Windows only)
     lock.py     one engine run at a time per state directory
     errors.py   the engine's exceptions
     undo.py     the user-facing `undo` command (reverses operations using the journal)

@@ -25,6 +25,7 @@ from ..engine.errors import (
     EngineLockedError,
     OpenOperationError,
     PlanError,
+    StateDirError,
 )
 from ..engine.plan import build_plan
 from ..importer import ImportProposal, propose, source_ops
@@ -32,6 +33,7 @@ from ..model import Detection, EditFile, ItemRef, Link, Plan
 from ..reader import read_all
 from ..snapshot import snapshot_ops
 from ..ui import confirm, say, warn
+from ._state import is_real_run, protect_existing_state
 
 
 def _proposals_differ(p1: ImportProposal, p2: ImportProposal) -> bool:
@@ -107,6 +109,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     # 1. detect_all: if no tool is installed, exit 0
     detections = detect_all(ctx.env, probe=ctx.probe)
     if not any(d.installed for d in detections):
+        if is_real_run(args, ctx) and not protect_existing_state(ctx):
+            return 1
         say(ctx, "No supported tool was found. Nothing to import.")
         return 0
 
@@ -247,6 +251,13 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             valid_tool_ids=installed_tool_ids,
         )
 
+    shown: set[str] = set()
+
+    def _warn_once(msg: str) -> None:  # the retry below runs the engine a second time
+        if msg not in shown:
+            shown.add(msg)
+            warn(ctx, msg)
+
     def _prepare_and_apply(proposal_to_use: ImportProposal) -> tuple[str, ImportProposal]:
         curr_src_ops = source_ops(ctx.env, proposal_to_use, installed_tool_ids)
         _validate_source_ops(curr_src_ops)
@@ -264,7 +275,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             adopt=tuple(proposal_to_use.adopt),
             run_cli=ctx.run_cli,
             pinned=True,
-            warn=lambda msg: warn(ctx, msg),
+            warn=_warn_once,
         )
         return curr_op_id, proposal_to_use
 
@@ -299,6 +310,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                 raise
     except EngineLockedError as exc:
         warn(ctx, f"engine is locked: {exc}")
+        return 1
+    except StateDirError as exc:
+        warn(ctx, str(exc))
         return 1
     except OpenOperationError as exc:
         warn(ctx, exc.recovery_hint())
