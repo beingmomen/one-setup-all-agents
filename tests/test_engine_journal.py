@@ -24,7 +24,7 @@ class JournalTests(EngineCase):
         self.assertTrue((self.state / "ops" / op.id / "journal.json").is_file())
         doc = json.loads((self.state / "ops" / op.id / "journal.json").read_text("utf-8"))
         self.assertEqual(doc["format"], "one-setup-all-agents/journal")
-        self.assertEqual(doc["version"], 1)
+        self.assertEqual(doc["version"], 2)
         self.assertEqual((doc["id"], doc["label"], doc["status"]), (op.id, "first", "open"))
         self.assertEqual(doc["entries"], [])
         self.assertEqual(doc["created"], "2026-11-06T10:15:00Z")
@@ -33,7 +33,7 @@ class JournalTests(EngineCase):
         op = journal.begin(self.state, "first", now=CLOCK)
         ledger = json.loads((self.state / "ledger.json").read_text("utf-8"))
         self.assertEqual(ledger["format"], "one-setup-all-agents/ledger")
-        self.assertEqual(ledger["version"], 1)
+        self.assertEqual(ledger["version"], 2)
         self.assertEqual(ledger["owned"], {})
         self.assertEqual(
             ledger["operations"],

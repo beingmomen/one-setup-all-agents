@@ -21,6 +21,17 @@ class PlanError(EngineError):
     """The plan cannot be executed as given (checked before anything is touched)."""
 
 
+class PlaceError(PlanError):
+    """Ops of one plan meet in one place on disk, or it cannot be told where one of them writes.
+
+    `ops` are the ones in question.
+    """
+
+    def __init__(self, message: str, ops: Sequence[object]) -> None:
+        self.ops = tuple(ops)
+        super().__init__(message)
+
+
 class BackupError(EngineError):
     """A path is in a state the engine cannot capture or restore (for example a real folder)."""
 
@@ -33,8 +44,27 @@ class VerificationError(EngineError):
     """After an op ran, the path or the command result did not match the expected state."""
 
 
+class NotLaunchedError(EngineError):
+    """A runner did not start the command: no process was created, so nothing can have changed.
+
+    Any other failure of a runner (a nonzero exit, also 127, a timeout, another exception) leaves
+    the outcome unknown.
+    """
+
+
 class JournalError(EngineError):
     """The journal or ledger on disk is missing, unreadable or not in the known format."""
+
+    def advice(self) -> str:
+        """The problem and what the user can do about it."""
+        return f"{self}; restore from backup or reinitialise"
+
+
+class NewerFormatError(JournalError):
+    """A newer version wrote the state directory. The state is fine, so it must not be repaired."""
+
+    def advice(self) -> str:
+        return str(self)
 
 
 def recovery_command(op_id: str, *, force: bool = False) -> str:
@@ -69,7 +99,8 @@ class RevertError(EngineError):
     `drifted` lists the paths whose current state differs from what the journal recorded; when it
     is set nothing was changed. `partial` is True when some entries were already put back; the
     journal keeps track, and calling the revert again continues where it stopped.
-    `inspection_required` means an ambiguous CLI step still needs manual acknowledgement.
+    `inspection_required` means a CLI step still needs manual acknowledgement. `resume` is the
+    command that continues, when it is not the recovery of `recovery_id` or `op_id`.
     """
 
     def __init__(
@@ -82,6 +113,7 @@ class RevertError(EngineError):
         manual_recovery: bool = False,
         inspection_required: bool = False,
         recovery_id: str | None = None,
+        resume: str | None = None,
     ) -> None:
         self.op_id = op_id
         self.drifted = list(drifted)
@@ -89,6 +121,7 @@ class RevertError(EngineError):
         self.manual_recovery = manual_recovery
         self.inspection_required = inspection_required
         self.recovery_id = recovery_id
+        self.resume = resume
         super().__init__(message)
 
 

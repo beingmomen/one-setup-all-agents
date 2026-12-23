@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .adapters.base import ToolAdapter
+from .engine.fsops import entry_key
 from .model import Detection, EditFile, Env, Scope
 
 
@@ -23,7 +24,7 @@ def snapshot_ops(
     """
     ops: list[EditFile] = []
     messages: list[str] = []
-    seen_paths: set[Path] = set()
+    seen: set[str] = set()  # by the file itself: two tools can share one through a link
 
     for detection in detections:
         if not detection.installed:
@@ -32,10 +33,11 @@ def snapshot_ops(
         if adapter is None:
             continue
         for path in adapter.snapshot_files(env, Scope.GLOBAL):
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
             try:
+                key = entry_key(os.path.realpath(path))
+                if key in seen:
+                    continue
+                seen.add(key)
                 if not os.path.lexists(path):
                     continue
                 if os.path.islink(path):

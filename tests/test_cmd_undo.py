@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import POSIX, EngineCase, FakeRunner
+from format1_support import Format1
 from one_setup_all_agents.adapters import all_adapters
 from one_setup_all_agents.cli import main
 from one_setup_all_agents.config_source import INSTRUCTIONS_NAME, SOURCE_CONFIG_NAME
@@ -19,7 +20,9 @@ from one_setup_all_agents.engine import journal
 from one_setup_all_agents.engine import undo as undo_mod
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.lock import engine_lock
-from one_setup_all_agents.model import EditFile, ItemRef, Kind, Plan, RunCli, Scope
+from one_setup_all_agents.model import EditFile, ItemRef, Kind, Plan, Scope
+
+OBSERVER = "one_setup_all_agents.commands.undo.cli_observer"
 
 
 class CmdUndoTests(EngineCase):
@@ -382,14 +385,18 @@ class CmdUndoTests(EngineCase):
         # 1. Apply a plan with RunCli and EditFile
         test_file = self.home / "cli_test.txt"
         self.write(test_file, b"original-content\n")
+        ref = ItemRef("claude", Kind.INSTRUCTIONS, "instructions")
+        tool = self.tool()
+        self.enterContext(patch(OBSERVER, return_value=tool.observer))
 
         plan = Plan(
             ops=[
-                RunCli(
-                    argv=("test-tool", "apply"),
-                    inverse_argv=("test-tool", "unapply"),
-                    description="test runcli",
-                    claims=(ItemRef("claude", Kind.INSTRUCTIONS, "instructions"),),
+                tool.step(
+                    ["test-tool", "apply"],
+                    ["test-tool", "unapply"],
+                    "test runcli",
+                    item=ref,
+                    claims=(ref,),
                 ),
                 EditFile(
                     path=test_file,
@@ -400,20 +407,23 @@ class CmdUndoTests(EngineCase):
                 ),
             ]
         )
-        op_id = apply_plan(self.env, plan, label="test-run", run_cli=self.runner)
+        op_id = apply_plan(
+            self.env, plan, label="test-run", run_cli=tool, observer=tool.observer
+        )
         self.assertIsNotNone(op_id)
         self.assertEqual(test_file.read_bytes(), b"applied-content\n")
 
         # 2. Undo with failing inverse command -> exit 1
-        self.runner.fail_on.append(["test-tool", "unapply"])
-        ctx1, out1, err1 = self._ctx()
+        tool.fail_on.append(["test-tool", "unapply"])
+        ctx1, out1, err1 = self._ctx(runner=tool)
         code1 = main(["undo"], context=ctx1)
         self.assertEqual(code1, 1)
 
-        # 3. Fix the runner and run undo again -> succeeds, bytes equal original
-        self.runner.fail_on.clear()
-        ctx2, out2, err2 = self._ctx()
-        code2 = main(["undo"], context=ctx2)
+        # 3. Put the item back by hand and acknowledge it -> succeeds, bytes equal original
+        tool.fail_on.clear()
+        tool.put(ref, None)
+        ctx2, out2, err2 = self._ctx(runner=tool)
+        code2 = main(["undo", "--force"], context=ctx2)
         self.assertEqual(code2, 0, f"undo retry failed: {err2.getvalue()}")
         self.assertEqual(test_file.read_bytes(), b"original-content\n")
 
@@ -556,7 +566,7 @@ class CmdUndoTests(EngineCase):
 
         import one_setup_all_agents.engine.revert as revert_mod
 
-        def failing_revert(env, op, runner, *, force=False, recovery_id=None):
+        def failing_revert(env, op, runner, **_options):
             raise RuntimeError("simulated undo crash before revert")
 
         with patch.object(revert_mod, "revert_locked", side_effect=failing_revert):
@@ -586,34 +596,17 @@ class CmdUndoTests(EngineCase):
         self.assertIn("init", out_l.getvalue())
 
     def test_permanently_failing_inverse_run_cli(self):
+        """`--force` goes on past a failing inverse only for a format-1 operation, as before."""
         (self.env.config_dir / SOURCE_CONFIG_NAME).write_text("version = 1\n", encoding="utf-8")
         test_file = self.home / "cli_failing_test.txt"
         self.write(test_file, b"initial-content\n")
 
-        plan = Plan(
-            ops=[
-                RunCli(
-                    argv=("tool-cmd", "apply"),
-                    inverse_argv=("tool-cmd", "unapply"),
-                    description="important cli action",
-                ),
-                EditFile(
-                    path=test_file,
-                    transform=lambda _: b"modified-content\n",
-                    expect_sha256=hashlib.sha256(b"initial-content\n").hexdigest(),
-                    description="file edit action",
-                ),
-            ]
-        )
+        old = Format1(self.env)
+        old.cli(["tool-cmd", "apply"], ["tool-cmd", "unapply"], "important cli action")
+        old.edit(test_file, b"modified-content\n")
+        op_id = old.write()
         always_failing_runner = FakeRunner(fail_always=True)
-        self.runner.fail_on.append(["tool-cmd", "unapply"])
-        op_id = apply_plan(self.env, plan, label="cli-op", run_cli=self.runner)
-        self.assertIsNotNone(op_id)
         self.assertEqual(test_file.read_bytes(), b"modified-content\n")
-
-        ctx1, out1, err1 = self._ctx(runner=always_failing_runner)
-        code1 = main(["undo"], context=ctx1)
-        self.assertEqual(code1, 1)
 
         ctx2, out2, err2 = self._ctx(runner=always_failing_runner)
         code2 = main(["undo", "--force"], context=ctx2)

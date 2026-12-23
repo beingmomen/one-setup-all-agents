@@ -18,6 +18,7 @@ from ..engine.errors import (
     recovery_command,
 )
 from ..ui import say, warn
+from ._cli import cli_observer
 from ._state import protect_existing_state
 
 
@@ -58,7 +59,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         try:
             undoable = journal.list_undoable(ctx.env.state_dir)
         except journal.JournalError as exc:
-            warn(ctx, f"{exc}; restore from backup or reinitialise")
+            warn(ctx, exc.advice())
             return 1
         if not undoable:
             say(ctx, "No undoable operations.")
@@ -85,6 +86,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             recover_id=recover_id,
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
+            observer=cli_observer(ctx.env),
         )
     except BackupError as exc:
         msg = mask_home(str(exc), ctx.env)
@@ -94,7 +96,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         msg = mask_home(str(exc), ctx.env)
         if getattr(exc, "drifted", None):
             if exc.manual_recovery:
-                command = recovery_command(
+                command = exc.resume or recovery_command(
                     exc.recovery_id or exc.op_id, force=exc.inspection_required,
                 )
                 hint = "Restore the drifted paths. "
@@ -119,7 +121,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, exc.recovery_hint())
         return 1
     except journal.JournalError as exc:
-        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        warn(ctx, exc.advice())
         return 1
 
     if result is not None and result.warnings:

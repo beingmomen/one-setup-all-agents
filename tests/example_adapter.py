@@ -23,7 +23,15 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from contract_applier import is_link, link_target
+from one_setup_all_agents.adapters._common import (
+    entry_view,
+    json_bytes,
+    linked_skill_view,
+    stored_item,
+    whole_file_view,
+)
 from one_setup_all_agents.adapters.base import ToolAdapter
+from one_setup_all_agents.engine.clistep import fingerprint
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
     Conflict,
@@ -281,7 +289,8 @@ class ExampleCliAdapter(ExampleAdapter):
                 continue
             ref = ItemRef(self.id, Kind.MCP, name)
             if existing is not None:  # not atomic: remove, then add (ADR 0005 open point)
-                ops.append(self._remove(name, existing, f"replace MCP server {name} (remove)"))
+                step = self._remove(path, name, existing, f"replace MCP server {name} (remove)")
+                ops.append(step)
             add = [CLI_NAME, "mcp", "add", name, json.dumps(entry, sort_keys=True)]
             ops.append(
                 RunCli(
@@ -289,12 +298,17 @@ class ExampleCliAdapter(ExampleAdapter):
                     inverse_argv=[CLI_NAME, "mcp", "remove", name],
                     description=f"add MCP server {name}",
                     claims=(ref,),
+                    subject=ref,
+                    storage=path,
+                    before=fingerprint(None),
+                    wanted=server,
                 )
             )
         for name in sorted(owned - desired.keys()):
             if name in current:
                 ops.append(
                     self._remove(
+                        path,
                         name,
                         current[name],
                         f"remove MCP server {name}",
@@ -303,26 +317,45 @@ class ExampleCliAdapter(ExampleAdapter):
                 )
         return ops
 
-    @staticmethod
-    def _remove(name: str, existing: dict, description: str, releases=()) -> RunCli:
+    def _remove(
+        self, path: Path, name: str, existing: dict, description: str, releases=()
+    ) -> RunCli:
         return RunCli(
             argv=[CLI_NAME, "mcp", "remove", name],
             inverse_argv=[CLI_NAME, "mcp", "add", name, json.dumps(existing, sort_keys=True)],
             description=description,
             releases=releases,
+            subject=ItemRef(self.id, Kind.MCP, name),
+            storage=path,
+            before=fingerprint(json_bytes(existing)),
         )
+
+    # -- one item: what the engine needs to check a CLI step ----------------------------------
+
+    def raw_member(self, env, scope, kind, key):
+        return stored_item(self.paths(env, scope), kind, key, self._raw_servers)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        if kind is Kind.INSTRUCTIONS:
+            return whole_file_view(member, desired)
+        if kind is Kind.SKILLS:
+            return linked_skill_view(member, desired, self.paths(env, scope).skills_dir / key)
+        fresh = None if desired is None else self._encode(desired)
+        return entry_view("example-cli/mcp/1", member, fresh, lambda entry: entry)
 
 
 class FakeExampleCli:
     """In-process stand-in for `example-cli mcp add|remove`. It never starts a process.
 
     Keeps `<home>/.example/cli-mcp.json` in canonical form (sorted keys) and deletes the file when
-    the last server is removed, so that an add followed by its inverse leaves the home as it was.
+    the last server is removed, with the folder if this fake made it, so that an add followed by its
+    inverse leaves the home as it was.
     """
 
     def __init__(self, home: Path) -> None:
         self.path = Path(home) / ROOT_NAME / "cli-mcp.json"
         self.calls: list[list[str]] = []
+        self.made_folder = False
 
     def __call__(self, argv: Sequence[str]) -> int:
         argv = list(argv)
@@ -343,10 +376,13 @@ class FakeExampleCli:
         else:
             return 2
         if servers or len(doc) > 1:
+            self.made_folder = self.made_folder or not self.path.parent.exists()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_bytes(canonical_json(doc).encode("utf-8"))
         elif self.path.is_file():
             self.path.unlink()
+            if self.made_folder and not any(self.path.parent.iterdir()):
+                self.path.parent.rmdir()
         return 0
 
 

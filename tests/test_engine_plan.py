@@ -7,6 +7,7 @@ from pathlib import Path
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import EngineCase, can_make_dir_link
 from example_adapter import ExampleAdapter, ExampleCliAdapter, FakeExampleCli
+from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.engine import journal
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.plan import (
@@ -144,7 +145,8 @@ class BuildPlanTests(PlanCase):
         cli = FakeExampleCli(self.env.home)
         plan = build_plan(self.env, [adapter], DesiredState(mcp={"demo-server": SERVER}))
         self.assertTrue(any(isinstance(op, RunCli) for op in plan.ops))
-        apply_plan(self.env, plan, label="x", run_cli=cli)
+        observer = cli_observer(self.env, lambda _tool: adapter)
+        apply_plan(self.env, plan, label="x", run_cli=cli, observer=observer)
         self.assertEqual(len(cli.calls), 1)
         self.assertTrue(
             build_plan(self.env, [adapter], DesiredState(mcp={"demo-server": SERVER})).is_empty

@@ -8,7 +8,8 @@ to prove it is never read.
 `FakeClaudeCli` is an in-process stand-in for `claude mcp add-json|remove -s user`. It never
 starts a program. It keeps the `mcpServers` names sorted, so that an update followed by its undo
 (which re-adds the old entry at the end) gives back the exact bytes; the real CLI does not promise
-that order, which is why the real undo is "the same servers", not "the same bytes".
+that order, which is why the real undo is "the same servers", not "the same bytes". It drops and
+rewrites the fields of an entry as the real CLI does (`stored_entry`).
 """
 
 from __future__ import annotations
@@ -41,6 +42,30 @@ def seed_claude_home(env: Env) -> None:
     (skill / "SKILL.md").write_text("---\nname: user-skill\n---\nThe user's skill.\n", "utf-8")
 
 
+def stored_entry(entry: dict) -> dict | None:
+    """What `claude mcp add-json ... -s user` of Claude Code 2.1.357 stores for `entry` (None: it
+    refuses), as observed with the real CLI. Written apart from the table of the adapter on purpose.
+    """
+    entry = dict(entry)
+    if "request_timeout_ms" in entry:
+        entry["timeout"] = entry.pop("request_timeout_ms")
+    if entry.get("type") == "streamable-http":
+        entry["type"] = "http"
+    if entry.get("type") in ("http", "sse"):
+        if "url" not in entry or entry.get("headers", {}) is None:
+            return None
+        keep = ["type", "url", "headers", "timeout", "alwaysLoad", "headersHelper", "oauth"]
+        if "oauth" in entry:
+            known = ("clientId", "callbackPort")
+            entry["oauth"] = {k: v for k, v in entry["oauth"].items() if k in known}
+    elif "command" in entry and entry.get("type", "stdio") == "stdio":
+        keep = ["type", "command", "args", "env", "timeout", "alwaysLoad"]
+        entry.setdefault("args", [])
+    else:
+        return None
+    return {k: v for k, v in entry.items() if k in keep}
+
+
 class FakeClaudeCli:
     """Stand-in for `claude mcp add-json <name> <json> -s user` and `claude mcp remove <name> -s user`.
 
@@ -67,9 +92,12 @@ class FakeClaudeCli:
             if name in servers:
                 return 1
             try:
-                servers[name] = json.loads(argv[4])
+                stored = stored_entry(json.loads(argv[4]))
             except ValueError:
                 return 1
+            if stored is None:
+                return 1
+            servers[name] = stored
         elif verb == "remove" and len(argv) == 6:
             if name not in servers:
                 return 1

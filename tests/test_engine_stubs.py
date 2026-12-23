@@ -27,9 +27,9 @@ class EngineContractTests(unittest.TestCase):
 
     def test_journal_format_constants(self):
         self.assertEqual(journal.JOURNAL_FORMAT, "one-setup-all-agents/journal")
-        self.assertEqual(journal.JOURNAL_VERSION, 1)
+        self.assertEqual(journal.JOURNAL_VERSION, 2)
         self.assertEqual(journal.LEDGER_FORMAT, "one-setup-all-agents/ledger")
-        self.assertEqual(journal.LEDGER_VERSION, 1)
+        self.assertEqual(journal.LEDGER_VERSION, 2)
         self.assertEqual(journal.STATUSES, ("open", "done", "failed", "undone"))
 
 

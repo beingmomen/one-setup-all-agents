@@ -181,6 +181,17 @@ Claude Code rewrites `~/.claude.json` from running sessions, so `all-agents` nev
 - Update an owned server: `remove` followed by `add-json`
 - Remove: `claude mcp remove <name> -s user` (inverse: `claude mcp add-json <name> '<old json>' -s user`)
 
+`all-agents` reads the one server right before and right after each command. If it is not as the preview showed, the command does not run. `undo` runs an inverse only while the server is still exactly as `sync` left it and `~/.claude.json` is still in the same place; `--force` does not change that.
+
+The CLI drops or rewrites some fields when it stores an entry, without an error. `all-agents` changes or removes an owned server only if the CLI can store its current entry again unchanged. Otherwise `sync` and `status` report a conflict that names the field, and nothing is written for that server. These fields are kept (checked with Claude Code 2.1.357):
+
+| Server | Fields that stay |
+| --- | --- |
+| stdio | `type`, `command`, `args`, `env`, `timeout`, `alwaysLoad` |
+| http, sse | `type`, `url`, `headers`, `timeout`, `alwaysLoad`, `headersHelper`, `oauth` with only `clientId` and `callbackPort` |
+
+Any other field is a conflict, for example `cwd`, `disabled` or `description`, and so are the type `streamable-http` and a field that only a newer Claude Code knows. Change or remove such a server by hand with `claude mcp remove <name> -s user`. A stdio entry without `args` is a conflict too, because the CLI adds an empty list: add `"args": []` to the entry. A server that needs no change is never a conflict because of its fields.
+
 The JSON payload passed for the two example servers (resulting entries under `"mcpServers"` in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set to an absolute path):
 
 ```json
@@ -459,11 +470,11 @@ With OpenCode already in sync and Claude Code, Codex, and Antigravity detected, 
 ```text
 Plan: 4 change(s), 0 conflict(s), 1 unsupported
 To run:
-  1. create file ~/.gemini/config/mcp_config.json [sensitive]: update the MCP servers: add demo-local
-  2. run claude mcp add-json demo-local '{"args": ["-y", "@example/mcp-server"], "command": "npx", "env": {"EXAMPLE_API_KEY": "${EXAMPLE_API_KEY}", "LOG_LEVEL": "info"}, "type": "stdio"}' -s user: add MCP server demo-local to Claude Code
+  1. run claude mcp add-json demo-local '{"args": ["-y", "@example/mcp-server"], "command": "npx", "env": {"EXAMPLE_API_KEY": "${EXAMPLE_API_KEY}", "LOG_LEVEL": "info"}, "type": "stdio"}' -s user: add MCP server demo-local to Claude Code
      inverse: claude mcp remove demo-local -s user
-  3. run claude mcp add-json demo-remote '{"headers": {"Authorization": "Bearer ${EXAMPLE_TOKEN}"}, "type": "http", "url": "https://example.test/mcp"}' -s user: add MCP server demo-remote to Claude Code
+  2. run claude mcp add-json demo-remote '{"headers": {"Authorization": "Bearer ${EXAMPLE_TOKEN}"}, "type": "http", "url": "https://example.test/mcp"}' -s user: add MCP server demo-remote to Claude Code
      inverse: claude mcp remove demo-remote -s user
+  3. create file ~/.gemini/config/mcp_config.json [sensitive]: update the MCP servers: add demo-local
   4. create file ~/.codex/config.toml [sensitive]: update the MCP servers: add demo-local, demo-remote
 Not supported by the tool (shown so the gap is visible):
   - agy mcp: demo-local: env_vars not stored (relies on agy passing its own environment to the server; unverified); demo-remote: not written, agy has no way to reference an environment variable in a header, and a header value must never be written as a literal
@@ -473,6 +484,7 @@ Dry run: nothing was written.
 Notice that:
 
 - OpenCode needs no changes because `init` adopted its existing matching entries.
+- Tool commands come first, then shared source files, then the files and links of the tools. A command that fails therefore leaves every file as it was.
 - Claude Code plans two `claude mcp add-json ... -s user` commands, each with its exact `remove` inverse.
 - Codex and Antigravity each plan one atomic file edit marked `[sensitive]`.
 - Antigravity's limits (`env_vars` on `demo-local` and `headers` on `demo-remote`) are shown upfront under `Not supported by the tool`.

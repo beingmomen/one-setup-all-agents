@@ -41,7 +41,7 @@ from ..model import (
     Unsupported,
     WantedLink,
 )
-from . import fsops, journal, links
+from . import fsops, journal, links, preflight
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ def _refused_runcli(ops: Sequence[Op], i: int, tool: str, kind: Kind) -> tuple[t
     """The Conflict for a held-back command. A command without a claim (the remove half of a
     replacement) is keyed by the next command that has one, so a server gets one conflict."""
     op = ops[i]
-    ref = next(iter(op.claims + op.releases), None)
+    ref = next(iter(op.claims + op.releases), op.subject)
     for later in ops[i + 1 :]:
         if ref is not None:
             break
@@ -179,8 +179,10 @@ def build_plan(
 
     `desired` is one `DesiredState` for every adapter, or a mapping of adapter id to its own
     (an adapter missing from the mapping gets nothing planned for the core kinds). `kinds`
-    limits the kinds asked (default: all, in `KIND_ORDER`). Ops are ordered adapter by adapter,
-    kind by kind. Links to one entry from several adapters are merged (`merge_links`).
+    limits the kinds asked (default: all, in `KIND_ORDER`). Links to one entry from several
+    adapters are merged (`merge_links`). The ops are in the order they run (`preflight.ordered`):
+    CLI steps first, and within one phase adapter by adapter, kind by kind. Two ops that meet in one
+    place are only refused by `preflight.finalize`, which `sync` and `apply_plan` call.
 
     `consumers` are all enabled and installed tools (default: `adapters`), also those that are not
     selected for writing, and `desired` covers them too. Nothing is planned for them; they only
@@ -192,6 +194,7 @@ def build_plan(
     """
     wanted = tuple(kinds) if kinds is not None else KIND_ORDER
     adapters = list(adapters)
+    ledger = frozenset(journal.owned_items(env.state_dir))  # read once: the whole plan fits it
     ops: list[Op] = []
     for adapter in adapters:
         state = _state_for(desired, adapter.id)
@@ -200,16 +203,15 @@ def build_plan(
                 continue
             if kind in _CORE_KINDS and getattr(state, kind.value) is None:
                 continue
-            owned = journal.owned_for(env.state_dir, adapter.id, kind.value)
+            owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
             planned_ops = _plan_kind(adapter, env, scope, kind, state, owned)
             if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in planned_ops):
                 planned_ops = _hold_back(planned_ops, adapter.id, kind)
             ops.extend(planned_ops)
-    if Kind.SKILLS not in wanted:
-        return Plan(ops)
-    everyone = adapters if consumers is None else consumers
-    wants = link_consumers(env, everyone, desired, scope=scope)
-    return Plan(merge_links(ops, wants, journal.owned_items(env.state_dir)))
+    if Kind.SKILLS in wanted:
+        everyone = adapters if consumers is None else consumers
+        ops = merge_links(ops, link_consumers(env, everyone, desired, scope=scope), ledger)
+    return Plan(preflight.ordered(env, ops), owned=ledger)
 
 
 # -- links that several tools use (docs/decisions/0007, 0012, 0027) ------------------------------

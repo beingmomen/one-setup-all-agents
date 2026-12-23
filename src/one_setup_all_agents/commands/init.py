@@ -283,7 +283,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     try:
         try:
             op_id, final_proposal = _prepare_and_apply(proposal)
-        except (BackupError, ApplyError) as exc:
+        except (BackupError, ApplyError, PlanError) as exc:
             if isinstance(exc, BackupError) or "changed since it was planned" in str(exc):
                 warn(ctx, "a file changed while planning; retrying snapshot once...")
                 curr_readings = read_all(ctx.env, ADAPTERS, detections)
@@ -320,7 +320,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except SourceError as exc:
         warn(ctx, f"proposed source is invalid: {exc}")
         return 1
-    except (ApplyError, PlanError, EngineError, BackupError) as exc:
+    except PlanError as exc:
+        warn(ctx, str(exc))
+        return 1
+    except (ApplyError, EngineError, BackupError) as exc:
         warn(ctx, f"engine reverted changes: {exc}")
         return 1
 

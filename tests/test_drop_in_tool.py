@@ -29,6 +29,7 @@ from codex_support import seed_codex_home
 from demo_tool_adapter import ROOT_NAME, DemoToolAdapter, seed_demo_tool_home
 from one_setup_all_agents import adapters
 from one_setup_all_agents.adapters import all_adapters, get_adapter
+from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.plan import DesiredState, build_plan
 from one_setup_all_agents.engine.revert import revert_operation
@@ -139,10 +140,14 @@ class DropInHome:
         return {k: v for k, v in snap.items() if not self.in_demo_folder(k)}
 
     def apply(self, plan) -> str | None:
-        return apply_plan(self.env, plan, label="drop-in", run_cli=self.cli)
+        return apply_plan(
+            self.env, plan, label="drop-in", run_cli=self.cli, observer=cli_observer(self.env)
+        )
 
     def revert(self, op_id: str) -> None:
-        revert_operation(self.env, op_id, run_cli=self.cli)
+        revert_operation(
+            self.env, op_id, run_cli=self.cli, observer=cli_observer(self.env)
+        )
 
 
 # -- tests ------------------------------------------------------------------------------------------

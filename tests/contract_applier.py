@@ -28,6 +28,8 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from one_setup_all_agents._core.fsutil import is_junction
+from one_setup_all_agents.adapters import ToolAdapter, get_adapter
+from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.revert import revert_operation
 from one_setup_all_agents.model import Env, Plan
@@ -57,18 +59,26 @@ def sha256_of(data: bytes) -> str:
 class EngineApplier:
     """Applies a plan with the real engine; the receipt is the id of the journal operation."""
 
-    def __init__(self, env: Env, run_cli: RunCliFake | None = None) -> None:
+    def __init__(
+        self, env: Env, run_cli: RunCliFake | None = None, adapter: ToolAdapter | None = None
+    ) -> None:
         self.env = env
         self.run_cli = run_cli
+        find = get_adapter if adapter is None else lambda _tool: adapter
+        self.observer = cli_observer(env, find)
 
     def apply(self, plan: Plan) -> str | None:
         """Run the plan. Returns the operation id, or None if the plan had nothing to execute."""
-        return apply_plan(self.env, plan, label="contract", run_cli=self._runner())
+        return apply_plan(
+            self.env, plan, label="contract", run_cli=self._runner(), observer=self.observer
+        )
 
     def undo(self, receipt: str | None) -> None:
         """Put back everything the operation changed (a no-op for a plan with nothing to run)."""
         if receipt is not None:
-            revert_operation(self.env, receipt, run_cli=self._runner())
+            revert_operation(
+                self.env, receipt, run_cli=self._runner(), observer=self.observer
+            )
 
     def _runner(self) -> RunCliFake:
         # A plan with RunCli ops and no fake CLI must fail loudly, never run a real program.
@@ -79,6 +89,8 @@ def _no_cli(argv: Sequence[str]) -> int:
     raise AssertionError(f"the plan runs {list(argv)[:3]} but the fixture provides no fake CLI")
 
 
-def make_applier(env: Env, run_cli: RunCliFake | None = None) -> EngineApplier:
+def make_applier(
+    env: Env, run_cli: RunCliFake | None = None, adapter: ToolAdapter | None = None
+) -> EngineApplier:
     """Return the object the contract suite applies and undoes plans with: the real engine."""
-    return EngineApplier(env, run_cli)
+    return EngineApplier(env, run_cli, adapter)

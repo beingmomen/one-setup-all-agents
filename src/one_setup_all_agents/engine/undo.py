@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.mask import mask_text
 from ..model import Env
-from . import backup, journal, revert
+from . import backup, clistep, journal, revert
 from .apply import recover_locked
 from .errors import RevertError
 from .lock import engine_lock
@@ -32,6 +32,14 @@ class UndoResult:
     acknowledged_cli: list[tuple[str, int, str]] = field(default_factory=list)
 
 
+def _acknowledged(target: journal.Operation) -> list[tuple[str, int, str]]:
+    return [
+        (target.id, e["seq"], "inverse" if e["revert_acknowledged"] == "inverse" else "forward")
+        for e in target.entries
+        if e.get("revert_acknowledged")
+    ]
+
+
 def _recovered_result(state_dir: Path, recovered: list[str]) -> UndoResult:
     interrupted_undo = None
     target_of_undo = None
@@ -48,10 +56,7 @@ def _recovered_result(state_dir: Path, recovered: list[str]) -> UndoResult:
         if target.id in seen_targets:
             continue
         seen_targets.add(target.id)
-        acknowledged_cli.extend(
-            (target.id, e["seq"], "inverse" if e["revert_acknowledged"] == "inverse" else "forward")
-            for e in target.entries if e.get("revert_acknowledged")
-        )
+        acknowledged_cli.extend(_acknowledged(target))
         skipped_cli.extend({"description": d} for d in target.data.get("skipped_entries", ()))
 
     reverted_entries = [
@@ -81,19 +86,25 @@ def undo(
     run_cli: Runner | None = None,
     lock_timeout: float = 0.0,
     warn: Callable[[str], None] | None = None,
+    observer: clistep.CliObserver | None = None,
 ) -> UndoResult | None:
     """Reverse the most recent undoable operation (status `done` and kind != `undo`).
 
     If an operation is unfinished, only recovery is performed. If `recover_id` is supplied,
     it must identify an unfinished operation. When `force` is False, drift in any
     affected path refuses the revert with `RevertError`. When `force` is True, safety copies
-    of current path states are recorded in the undo operation's journal. `warn` receives a
-    warning about the state directory itself (`engine_lock`), before anything is reverted.
+    of current path states are recorded in the undo operation's journal. `observer` reads the items
+    of the CLI steps: without it, or when an item is not as its step left it, no inverse command
+    runs, also when `force` is True (`revert.check_cli`). `warn` receives a warning about the state
+    directory itself (`engine_lock`) or about CLI steps that cannot be checked, before anything is
+    reverted.
     """
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         # (a) Recover unfinished operations
-        recovered = recover_locked(env, runner, force=force, recover_id=recover_id)
+        recovered = recover_locked(
+            env, runner, force=force, recover_id=recover_id, observer=observer, warn=warn
+        )
 
         if recovered:
             return _recovered_result(env.state_dir, recovered)
@@ -107,9 +118,11 @@ def undo(
         target_id = undoable[0]["id"]
         target_op = journal.load(env.state_dir, target_id)
 
-        # (d) Preflight drift check unless force=True
+        # (d) Preflight: the items of the CLI steps, then the paths. `force` overrides drift of a
+        # path only when no step is acknowledged as put back by hand (docs/decisions/0022).
+        by_hand = revert.check_cli(target_op, observer, force=force)
         pending = [e for e in target_op.entries if not e.get("reverted")]
-        if not force:
+        if not force or by_hand:
             drifted = drifted_paths(pending)
             if drifted:
                 names = ", ".join(str(p) for p in drifted)
@@ -118,6 +131,9 @@ def undo(
                     f"nothing was reverted: {names}",
                     op_id=target_op.id,
                     drifted=drifted,
+                    manual_recovery=bool(by_hand),
+                    inspection_required=bool(by_hand),
+                    resume="all-agents undo --force" if by_hand else None,
                 )
 
         # Validate and describe every path BEFORE journal.begin
@@ -169,7 +185,13 @@ def undo(
                 target_op.data["pending_revert"] = True
                 target_op.save()
             report = revert.revert_locked(
-                env, target_op, runner, force=force, recovery_id=undo_op.id,
+                env,
+                target_op,
+                runner,
+                force=force,
+                recovery_id=undo_op.id,
+                observer=observer,
+                warn=warn,
             )
             undo_op.set_status(journal.DONE)
             undo_op.data["pending_revert"] = False
@@ -213,4 +235,5 @@ def undo(
             reverted_descriptions=reverted_descriptions,
             warnings=list(prune_warnings),
             skipped_cli=report.skipped_cli,
+            acknowledged_cli=_acknowledged(target_op),
         )

@@ -17,6 +17,7 @@ from one_setup_all_agents.drift.model import item_id
 from one_setup_all_agents.engine import fsops
 from one_setup_all_agents.model import (
     UNKNOWN,
+    Conflict,
     EditFile,
     HeaderRef,
     ItemRef,
@@ -51,11 +52,15 @@ class ItemCase(StatusCase):
                 self.assertEqual(self.cli(op.argv), 0)
         return json.loads(self.raw(tool, Kind.MCP, server.name))
 
-    def touched(self, tool: str, desired: McpServer, owned: bool = True) -> bool:
+    def touched(self, tool: str, desired: McpServer) -> bool:
+        """Does the plan want to change this owned entry? A conflict says that it may not."""
         ops = adapters.get_adapter(tool).plan_mcp(
-            self.env, G, {desired.name: desired}, frozenset({desired.name} if owned else ())
+            self.env, G, {desired.name: desired}, frozenset({desired.name})
         )
-        return any(getattr(op, "claims", ()) or getattr(op, "releases", ()) for op in ops)
+        return any(
+            isinstance(op, Conflict) or getattr(op, "claims", ()) or getattr(op, "releases", ())
+            for op in ops
+        )
 
 
 class McpViewTests(ItemCase):

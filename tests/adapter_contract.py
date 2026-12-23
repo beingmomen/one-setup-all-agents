@@ -23,7 +23,8 @@ What it checks, per capability the adapter declares:
 - an existing, unowned destination is a `Conflict`, never an overwrite
 - every path an adapter names stays under the `Env` it was given
 - every kind outside `capabilities` plans as `Unsupported`; none is silently dropped
-- every `RunCli` has a non-empty `inverse_argv`
+- every `RunCli` has a non-empty `inverse_argv` and names its item and storage; the engine reads the
+  item before and after every command, so a wrong `before` or `wanted` fails the apply
 - ops claim exactly the items they create (that is how the ledger learns about them)
 
 - for an adapter that overrides `raw_member` (every built-in one must): two equal sides of
@@ -52,6 +53,7 @@ import contract_applier
 from contract_applier import is_link, link_target, sha256_of
 from one_setup_all_agents.adapters.base import ToolAdapter
 from one_setup_all_agents.engine import journal
+from one_setup_all_agents.engine.errors import RevertError
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
     EditFile,
@@ -141,7 +143,7 @@ class Harness:
         if seed:
             case.seed_home(self.env)
         self.cli = case.make_cli(self.env)
-        self.applier = contract_applier.make_applier(self.env, self.cli)
+        self.applier = contract_applier.make_applier(self.env, self.cli, self.adapter)
         self.plans: list[Plan] = []  # every plan made, for the checks over all ops
         # (applier receipt, snapshot of the home before, ledger `owned` before)
         self.receipts: list[tuple[str | None, dict, dict]] = []
@@ -293,7 +295,10 @@ class Harness:
     def undo_last(self) -> dict:
         """Undo the latest sync with the engine; return the snapshot taken before it."""
         receipt, before, _owned_before = self.receipts.pop()
-        self.applier.undo(receipt)
+        try:
+            self.applier.undo(receipt)
+        except RevertError as exc:  # the engine reads the item back after every inverse command
+            self.case.fail(f"undo did not restore the item of a tool command: {exc}")
         return before
 
     def all_ops(self) -> list:
@@ -786,6 +791,8 @@ class AdapterContract:
             if isinstance(op, RunCli):
                 self.assertTrue(list(op.argv), "RunCli with no argv")
                 self.assertTrue(list(op.inverse_argv), f"RunCli {list(op.argv)} has no inverse")
+                self.assertIsNotNone(op.subject, f"RunCli {list(op.argv)} names no item")
+                self.assertIsNotNone(op.storage, f"RunCli {list(op.argv)} names no storage")
                 self.assertNotEqual(list(op.argv), list(op.inverse_argv))
                 self.assertTrue(all(isinstance(x, str) for x in op.argv))
                 self.assertTrue(all(isinstance(x, str) for x in op.inverse_argv))

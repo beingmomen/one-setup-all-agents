@@ -18,6 +18,7 @@ import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import FakeRunner, make_env
 from one_setup_all_agents.adapters import all_adapters
 from one_setup_all_agents.cli import main
+from one_setup_all_agents.commands import init as init_module
 from one_setup_all_agents.config_source import SOURCE_CONFIG_NAME, load_source
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import journal
@@ -69,6 +70,26 @@ class CmdInitTests(unittest.TestCase):
             label="Example Tool",
             binary=Path("/bin/example-tool"),
         )
+
+    def test_a_file_that_changes_while_planning_gets_a_second_snapshot(self):
+        file = self.home / ".codex" / "config.toml"
+        file.parent.mkdir()
+        file.write_bytes(b"# one\n")
+        real, runs = init_module.snapshot_ops, []
+
+        def changes_once(*args):
+            found = real(*args)
+            runs.append(found)
+            if len(runs) == 1:
+                file.write_bytes(b"# two\n")
+            return found
+
+        with patch.object(init_module, "snapshot_ops", changes_once):
+            self.assertEqual(main(["init", "--yes"], context=self._ctx()), 0, self.err.getvalue())
+        self.assertIn("retrying snapshot once", self.err.getvalue())
+        self.assertEqual((len(runs), file.read_bytes()), (2, b"# two\n"))
+        (op,) = journal.list_operations(self.env.state_dir)
+        self.assertEqual(op["status"], journal.DONE, "the stale plan opened no operation")
 
     def test_no_tool_installed_exits_zero_and_writes_nothing(self):
         ctx = self._ctx()

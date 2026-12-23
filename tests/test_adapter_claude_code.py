@@ -22,18 +22,23 @@ from claude_support import (
     canonical_bytes,
     make_fake_binary,
     seed_claude_home,
+    stored_entry,
 )
 from one_setup_all_agents.adapters import get_adapter
 from one_setup_all_agents.adapters.claude_code import (
     BIN_ENV,
     ClaudeCodeAdapter,
     ConfigUnreadable,
+    _not_stored,
+    _not_stored_reason,
     decode_server,
     encode_server,
     find_cli,
 )
+from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.engine.errors import ApplyError
+from one_setup_all_agents.engine.undo import undo
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
     STATUS_CONFIG_ONLY,
@@ -472,7 +477,7 @@ class McpPlanTests(Base):
     def test_updating_an_owned_entry_is_remove_then_add_and_keeps_keys_we_do_not_own(self):
         self.sync_mcp({"demo-server": self.stdio()})
         doc = self.doc()
-        doc["mcpServers"]["demo-server"]["oauth"] = {"scopes": "read"}
+        doc["mcpServers"]["demo-server"]["timeout"] = 5000
         doc["mcpServers"]["demo-server"]["env"] = {"STALE": "1"}
         self.write_state(doc)
         ops = self.plan_mcp({"demo-server": self.stdio(args=("--new",))})
@@ -482,7 +487,7 @@ class McpPlanTests(Base):
         self.assertEqual([r.key for r in add.claims], ["demo-server"])
         self.assertEqual(json.loads(remove.inverse_argv[4]), doc["mcpServers"]["demo-server"])
         new = self.entry_of(add)
-        self.assertEqual(new["oauth"], {"scopes": "read"})  # not ours: kept
+        self.assertEqual(new["timeout"], 5000)  # not ours: kept
         self.assertEqual(new["args"], ["--new"])
         self.assertNotIn("env", new)  # ours and no longer wanted
         self.applier.apply(Plan(ops))
@@ -500,7 +505,9 @@ class McpPlanTests(Base):
         self.assertFalse(self.state_file.exists())
         from one_setup_all_agents.engine.apply import recover_operation
 
-        recover_operation(self.env, run_cli=self.cli, force=True)
+        recover_operation(
+            self.env, run_cli=self.cli, force=True, observer=cli_observer(self.env)
+        )
         self.assertEqual(self.state_file.read_bytes(), before)
         self.assertEqual(self.owned(Kind.MCP), {"demo-server"})
 
@@ -1036,7 +1043,7 @@ class SecretInOwnedEntryTests(Base):
 
     def test_a_clean_json_value_is_not_taken_for_a_secret(self):
         clean = '{"url":"https://demo.example.test:3000","pkg":"@scope/demo-server"}'
-        self.own({"command": "demo-cmd"})
+        self.own({"command": "demo-cmd", "args": []})
         desired = {
             "demo-server": self.stdio(args=("--config", clean), env=(("APP_CONFIG", clean),))
         }
@@ -1058,7 +1065,7 @@ class SecretInOwnedEntryTests(Base):
         self.assertTrue(all(name not in op.description for op in self.clis(ops)))
 
     def test_a_new_entry_with_a_secret_changes_nothing_and_keeps_the_server(self):
-        self.own({"command": "demo-cmd"})
+        self.own({"command": "demo-cmd", "args": []})
         desired = {"demo-server": self.stdio(args=('{"api_key":"demo-value"}',))}
         ops = self.plan_mcp(desired)
         self.assertEqual([type(o) for o in ops], [Conflict])
@@ -1098,25 +1105,176 @@ class SecretInOwnedEntryTests(Base):
                     self.assertNotIn(key, render_plan(Plan(ops)))
 
     def test_references_are_names_not_secrets_and_still_allowed(self):
-        entry = {
+        remote = {
             "type": "http",
             "url": "https://x.example.test/mcp",
             "headers": {"Authorization": "Bearer ${API_TOKEN}", "X-Key": "${KEY}"},
-            "oauth": {"clientSecret": "${CLIENT_SECRET}"},
+        }
+        local = {
+            "command": "demo-cmd",
+            "args": [],
             "env": {"API_TOKEN": "${API_TOKEN}", "MODE": "test"},
         }
-        self.own(entry)
-        replace = self.plan_mcp({"demo-server": self.stdio(args=("--new",))})
-        self.assertEqual([op.argv[2] for op in replace], ["remove", "add-json"])
-        remove = self.plan_mcp({})
-        self.assertEqual([op.argv[2] for op in remove], ["remove"])
-        self.assertEqual(json.loads(remove[0].inverse_argv[4]), entry)
+        for entry in (remote, local):
+            with self.subTest(entry=entry):
+                self.setUp()
+                self.own(entry)
+                replace = self.plan_mcp({"demo-server": self.stdio(args=("--new",))})
+                self.assertEqual([op.argv[2] for op in replace], ["remove", "add-json"])
+                remove = self.plan_mcp({})
+                self.assertEqual([op.argv[2] for op in remove], ["remove"])
+                self.assertEqual(json.loads(remove[0].inverse_argv[4]), entry)
+
+    def test_a_reference_in_a_field_that_the_cli_drops_is_refused_for_that_field(self):
+        url = "https://x.example.test/mcp"
+        self.own({"type": "http", "url": url, "oauth": {"clientSecret": "${CLIENT_SECRET}"}})
+        (conflict,) = self.plan_mcp({})
+        self.assertIn("does not store oauth.clientSecret", conflict.reason)
 
     def test_an_unowned_entry_with_a_secret_is_a_conflict_for_its_own_reason(self):
         seed_claude_home(self.env)  # user-local holds a fake literal token
         ops = self.plan_mcp({"user-local": self.stdio("user-local", command="other")})
         self.assertEqual([type(o) for o in ops], [Conflict])
         self.assertIn("not created by all-agents", ops[0].reason)
+
+
+class StoredEntryTests(Base):
+    """`claude mcp add-json` drops or rewrites some fields, so an entry that has them could not be
+    put back. `FakeClaudeCli` does the same, from a list of its own."""
+
+    URL = "https://x.example.test/mcp"
+    LOCAL = {"command": "demo-cmd", "args": ["-y"]}
+    HTTP = {"type": "http", "url": URL}
+    KEPT = {
+        "no type": LOCAL,
+        "every field of a local server": {
+            "type": "stdio", **LOCAL, "env": {}, "timeout": 5000, "alwaysLoad": True,
+        },
+        "every field of a remote server": {
+            **HTTP, "headers": {}, "timeout": 5000, "alwaysLoad": False,
+            "headersHelper": "demo-helper", "oauth": {"clientId": "demo", "callbackPort": 8123},
+        },
+        "sse": {"type": "sse", "url": URL, "headers": {"X-Demo": "${DEMO}"}, "oauth": {}},
+    }
+    REWRITTEN = {
+        "cwd": ({**LOCAL, "cwd": "demo-value"}, "cwd"),
+        "disabled": ({**LOCAL, "disabled": True}, "disabled"),
+        "description": ({**LOCAL, "description": "demo-value"}, "description"),
+        "alwaysAllow": ({**LOCAL, "alwaysAllow": ["demo-value"]}, "alwaysAllow"),
+        "a field of a later version": ({**HTTP, "brandNew": "demo-value"}, "brandNew"),
+        "headers of a local server": ({**LOCAL, "headers": {}}, "headers"),
+        "oauth of a local server": ({**LOCAL, "oauth": {"clientId": "demo-value"}}, "oauth"),
+        "env of a remote server": ({**HTTP, "env": {}}, "env"),
+        "request_timeout_ms": ({**LOCAL, "request_timeout_ms": 5000}, "request_timeout_ms"),
+        "an oauth field": ({**HTTP, "oauth": {"clientId": "a", "scopes": "b"}}, "oauth.scopes"),
+        "streamable-http": ({"type": "streamable-http", "url": URL}, "type"),
+        "a url without a type": ({"url": URL}, "type"),
+        "a remote server without a url": ({"type": "http"}, "url"),
+        "a local server without a command": ({"type": "stdio", "args": []}, "command"),
+    }
+
+    def own(self, entry):
+        self.sync_mcp({"demo-server": self.stdio(args=("--first",))})
+        self.write_state({"mcpServers": {"demo-server": entry}})
+
+    def assert_refused(self, *says):
+        before, calls = self.state_file.read_bytes(), len(self.cli.calls)
+        for desired in ({}, {"demo-server": self.stdio(args=("--new",))}):
+            plan = Plan(self.plan_mcp(desired))
+            self.assertEqual([type(op) for op in plan.ops], [Conflict])
+            for text in says:
+                self.assertIn(text, plan.ops[0].reason)
+            self.assertNotIn("demo-value", plan.ops[0].reason)
+            self.applier.apply(plan)
+        self.assertEqual((self.state_file.read_bytes(), len(self.cli.calls)), (before, calls))
+
+    def test_an_entry_that_the_cli_rewrites_is_neither_removed_nor_replaced(self):
+        for case, (entry, field) in self.REWRITTEN.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.assertNotEqual(stored_entry(entry), entry, "the CLI keeps this one")
+                self.own(entry)
+                self.assert_refused(
+                    f"does not store {field} as it is", "`claude mcp remove demo-server -s user`"
+                )
+
+    def test_missing_args_name_the_repair_and_the_repair_works(self):
+        entry = {"command": "demo-cmd"}
+        self.assertEqual(stored_entry(entry), {**entry, "args": []})
+        self.own(entry)
+        self.assert_refused('add `"args": []` to the entry')
+        self.write_state({"mcpServers": {"demo-server": {**entry, "args": []}}})
+        self.assertEqual([type(op) for op in self.plan_mcp({})], [RunCli])
+
+    def test_an_odd_value_in_a_known_field_is_refused(self):
+        """Not observed with the real CLI: refused because nothing says it would be kept."""
+        for field, entry in (
+            ("timeout", {**self.LOCAL, "timeout": True}),
+            ("alwaysLoad", {**self.LOCAL, "alwaysLoad": "yes"}),
+            ("args", {"command": "demo-cmd", "args": [1]}),
+            ("args", {"command": "demo-cmd", "args": None}),
+            ("oauth", {**self.HTTP, "oauth": None}),
+            ("oauth.callbackPort", {**self.HTTP, "oauth": {"callbackPort": "8123"}}),
+            ("type", {"type": None, **self.LOCAL}),
+        ):
+            with self.subTest(entry=entry):
+                self.setUp()
+                self.own(entry)
+                self.assert_refused(f"does not store {field} as it is")
+
+    def test_an_entry_that_the_cli_keeps_survives_a_removal_and_its_undo(self):
+        for case, entry in self.KEPT.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.assertEqual(stored_entry(entry), entry)
+                self.own(entry)
+                self.sync_mcp({})
+                self.assertNotIn("demo-server", self.servers() if self.state_file.exists() else {})
+                undo(self.env, run_cli=self.cli, observer=cli_observer(self.env))
+                self.assertEqual(self.servers(), {"demo-server": entry})
+
+    def test_a_replacement_and_its_undo_keep_the_fields_of_the_tool(self):
+        remote = McpServer(name="demo-server", url=self.URL + "/new")
+        for case, entry in self.KEPT.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.own(entry)
+                new = remote if "url" in entry else self.stdio(args=("--new",))
+                self.sync_mcp({"demo-server": new})
+                stored = self.servers()["demo-server"]
+                for field in ("timeout", "alwaysLoad", "headersHelper", "oauth"):
+                    self.assertEqual(stored.get(field), entry.get(field))
+                undo(self.env, run_cli=self.cli, observer=cli_observer(self.env))
+                self.assertEqual(self.servers(), {"demo-server": entry})
+
+    def test_a_field_that_has_no_place_in_the_new_transport_stops_the_replacement(self):
+        self.own({**self.HTTP, "timeout": 5000, "headersHelper": "demo-value"})
+        (conflict,) = self.plan_mcp({"demo-server": self.stdio()})
+        self.assertIn("does not store headersHelper", conflict.reason)
+        self.assertNotIn("demo-value", conflict.reason)
+        self.assertEqual([type(op) for op in self.plan_mcp({})], [RunCli])  # a removal is fine
+        self.own({**self.HTTP, "timeout": 5000})
+        self.sync_mcp({"demo-server": self.stdio()})
+        self.assertEqual(self.servers()["demo-server"]["timeout"], 5000)
+
+    def test_a_name_that_looks_like_a_secret_is_masked_in_the_refusal(self):
+        secret = "ghp_" + "b2" * 12
+        self.write_state({"mcpServers": {secret: {**self.LOCAL, "disabled": True}}})
+        (conflict,) = self.plan_mcp({}, owned=(secret,))
+        self.assertIn("`claude mcp remove *** -s user`", conflict.reason)
+        # A plan refuses such a field name earlier, as a secret; the reason masks it all the same.
+        for shown, entry in (
+            ("***", {**self.LOCAL, secret: True}),
+            ("oauth.***", {**self.HTTP, "oauth": {secret: 1}}),
+        ):
+            with self.subTest(shown=shown):
+                reason = _not_stored_reason("demo-server", _not_stored(entry), entry)
+                self.assertIn(f"does not store {shown} as it is", reason)
+                self.assertNotIn(secret, reason)
+
+    def test_an_entry_that_needs_no_change_has_no_conflict(self):
+        self.own({"command": "demo-cmd", "cwd": "demo-value"})
+        self.assertEqual(self.plan_mcp({"demo-server": self.stdio()}), [])
 
 
 class SkillTests(Base):
@@ -1231,7 +1389,7 @@ class NotesAndFixtureTests(unittest.TestCase):
             "CLAUDE_CONFIG_DIR",
             "relocation of .claude.json verified on Windows",
             ".cmd",
-            "RunCli has no drift check",
+            "changed after the preview",
             "unverified",
         ):
             self.assertIn(word, text)

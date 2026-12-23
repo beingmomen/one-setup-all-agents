@@ -356,18 +356,18 @@ class ChangedAfterThePreviewTests(SharedCase):
     def test_a_transfer_that_somebody_else_already_made(self):
         self.withdraw("codex")
         self.refused(
-            lambda: self.disown("codex", Kind.SKILLS), *CODEX_ONLY, says="as owned any more"
+            lambda: self.disown("codex", Kind.SKILLS), *CODEX_ONLY, says="the ledger changed for an item of codex"
         )
 
     def test_a_removal_of_a_link_that_a_tool_wants_again(self):
         self.withdraw("codex", "opencode")
-        self.refused(lambda: self.withdraw("codex"), says="are not the same any more")
+        self.refused(lambda: self.withdraw("codex"), says="the set of tools changed")
         self.withdraw("codex", "opencode")
-        self.refused(lambda: self.withdraw("opencode"), says="are not the same any more")
+        self.refused(lambda: self.withdraw("opencode"), says="the set of tools changed")
 
     def test_a_removal_after_another_tool_was_enabled(self):
         self.withdraw("codex", off=("opencode",))
-        self.refused(lambda: self.withdraw("codex"), says="are not the same any more")
+        self.refused(lambda: self.withdraw("codex"), says="the set of tools changed")
 
     def test_a_shared_config_that_no_longer_loads(self):
         self.withdraw("codex")
@@ -487,9 +487,8 @@ class UndoTests(SharedCase):
         self.assertEqual(snapshot(self.env.home), before)
         self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
 
-    def test_the_journal_has_no_new_field(self):
-        """0.1.2 must read it, and 16a adds no field (docs/decisions/0027). `effect` is not new:
-        0.1.2 leaves the path of such an entry alone too."""
+    def test_the_journal_of_a_transfer_has_the_same_fields_as_a_link(self):
+        """Only `effect` comes on top, which says that the path was left alone."""
         first = journal.load(self.env.state_dir, self.operations()[-1])
         self.transfer()
         op = journal.load(self.env.state_dir, self.operations()[0])

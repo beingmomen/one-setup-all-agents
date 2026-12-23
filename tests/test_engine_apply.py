@@ -6,6 +6,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -19,6 +20,7 @@ from one_setup_all_agents.engine.apply import apply_plan, recover_operation
 from one_setup_all_agents.engine.errors import (
     ApplyError,
     EngineLockedError,
+    NotLaunchedError,
     OpenOperationError,
     PlanError,
     RevertError,
@@ -56,10 +58,18 @@ class ApplyCase(EngineCase):
         return EditFile(path, lambda old, d=data: d, expect, f"write {path.name}", **kw)
 
     def apply(self, *ops, runner=None, label="test"):
-        return apply_plan(self.env, Plan(list(ops)), label=label, run_cli=runner or FakeRunner())
+        runner = runner or FakeRunner()
+        observer = getattr(runner, "observer", None)
+        return apply_plan(
+            self.env, Plan(list(ops)), label=label, run_cli=runner, observer=observer
+        )
 
     def revert(self, op_id, runner=None, force=False):
-        return revert_operation(self.env, op_id, force=force, run_cli=runner or FakeRunner())
+        runner = runner or FakeRunner()
+        observer = getattr(runner, "observer", None)
+        return revert_operation(
+            self.env, op_id, force=force, run_cli=runner, observer=observer
+        )
 
     def entries(self, op_id):
         return journal.load(self.state, op_id).entries
@@ -285,12 +295,12 @@ class AutomaticRevertTests(ApplyCase):
             raise OSError("disk went away")
 
         failing = EditFile(self.home / "boom", fail, None, "edit boom")
-        runner = FakeRunner()
+        runner = self.tool()
         ops = [
             self.edit(existing, b'{"keep": false}\n', claims=(MCP,)),
             self.edit(script, b"#!/bin/sh\necho changed\n"),
             self.edit(self.home / "new" / "deep" / "c.txt", b"new file", sensitive=True),
-            RunCli(["tool", "add", "ok"], ["tool", "remove", "ok"], "add ok", claims=(INSTR,)),
+            runner.step(["tool", "add", "ok"], ["tool", "remove", "ok"], "add ok"),
         ]
         if can_link:
             ops.append(
@@ -320,19 +330,20 @@ class AutomaticRevertTests(ApplyCase):
         ledger = journal.read_ledger(self.state)
         self.assertEqual(ledger["owned"], {"example": {"mcp": ["old-server"]}})
 
-    def test_an_expect_sha256_mismatch_aborts_and_reverts_the_earlier_edits(self):
+    def test_an_expect_sha256_mismatch_aborts_before_any_edit(self):
         first = self.write(self.home / "first.txt", b"one")
         second = self.write(self.home / "second.txt", b"two")
         stale = self.edit(second, b"changed", expect=sha(b"what the plan saw"))
         before = self.listing()
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.edit(first, b"1"), stale)
         self.assertIn("changed since it was planned", str(ctx.exception))
         self.assertEqual(self.listing(), before)
+        self.assertEqual(journal.list_operations(self.state), [], "no operation was opened")
 
     def test_a_file_that_must_not_exist_but_does_aborts(self):
         path = self.write(self.home / "a.txt", b"already here")
-        with self.assertRaises(ApplyError):
+        with self.assertRaises(PlanError):
             self.apply(EditFile(path, lambda old: b"x", None, "create a.txt"))
         self.assertEqual(path.read_bytes(), b"already here")
 
@@ -388,14 +399,17 @@ class AutomaticRevertTests(ApplyCase):
     def test_the_ledger_is_not_changed_by_a_failed_run(self):
         journal.set_owned(self.state, "example", "mcp", ["old"])
         path = self.write(self.home / "a.txt", b"x")
+        old = ItemRef("example", Kind.MCP, "old")
+        runner = self.tool(fail_on=[["t", "x"]])
         with self.assertRaises(ApplyError):
             self.apply(
-                self.edit(
-                    path, b"y", claims=(MCP,), releases=(ItemRef("example", Kind.MCP, "old"),)
-                ),
-                RunCli(["t", "x"], ["t", "y"], "boom"),
-                runner=FakeRunner(fail_on=[["t", "x"]]),
+                runner.step(["t", "ok"], ["t", "un"], "ok", item=MCP, claims=(MCP,)),
+                runner.step(["t", "x"], ["t", "y"], "boom", item=old, old="old", new=None,
+                            releases=(old,)),
+                self.edit(path, b"y", claims=(INSTR,)),
+                runner=runner,
             )
+        self.assertEqual(path.read_bytes(), b"x")
         self.assertEqual(journal.owned(self.state), {"example": {"mcp": ["old"]}})
 
     def test_an_interrupt_is_reverted_and_then_let_through(self):
@@ -447,11 +461,12 @@ class AutomaticRevertTests(ApplyCase):
 
     def test_no_secret_reaches_an_error_message_or_the_output(self):
         secret = "FAKE-ARG-SECRET-bbb222"
-        failing = RunCli(["tool", "add"], ["tool", "remove"], f"add with token={secret}")
+        runner = self.tool(fail_on=[["tool", "add"]])
+        failing = runner.step(["tool", "add"], ["tool", "remove"], f"add with token={secret}")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             with self.assertRaises(ApplyError) as ctx:
-                self.apply(failing, runner=FakeRunner(fail_on=[failing.argv]))
+                self.apply(failing, runner=runner)
         self.assertNotIn(secret, str(ctx.exception))
         self.assertNotIn(secret, str(ctx.exception.__cause__))
         self.assertNotIn(secret, out.getvalue() + err.getvalue())
@@ -478,10 +493,9 @@ class LockInteractionTests(ApplyCase):
         self.assertEqual(path.read_bytes(), b"changed")
 
     def test_the_lock_is_released_after_a_failed_run(self):
+        runner = self.tool(fail_on=[["t", "x"]])
         with self.assertRaises(ApplyError):
-            self.apply(
-                RunCli(["t", "x"], ["t", "y"], "boom"), runner=FakeRunner(fail_on=[["t", "x"]])
-            )
+            self.apply(runner.step(["t", "x"], ["t", "y"], "boom"), runner=runner)
         with self.assertRaises(OpenOperationError):
             self.apply(self.edit(self.home / "a.txt", b"x"))
 
@@ -655,21 +669,21 @@ class RunCliTests(ApplyCase):
         path = self.write(self.home / "a.txt", previous)
         argv = ["tool", "mcp", "demo-server", '{"z":1,"a":2}']
         inverse = ["tool", "mcp", "demo-server", ' { "y": 1, "a": 2 } ']
-        runner = FakeRunner()
-        op_id = self.apply(
-            self.edit(path, b"new file\n"), RunCli(argv, inverse, "change demo server"), runner=runner
-        )
+        runner = self.tool()
+        step = runner.step(argv, inverse, "change demo server", old="old")
+        op_id = self.apply(self.edit(path, b"new file\n"), step, runner=runner)
         self.assertNotIn(b"demo-legacy-value", journal.journal_path(self.state, op_id).read_bytes())
         self.revert(op_id, runner=runner)
         self.assertEqual(runner.calls, [argv, inverse])
         self.assertEqual(path.read_bytes(), previous)
 
     def test_the_command_runs_through_the_runner_and_its_inverse_runs_on_revert(self):
-        runner = FakeRunner()
-        op = RunCli(
+        runner = self.tool()
+        op = runner.step(
             ["tool", "mcp", "add", "demo-server"],
             ["tool", "mcp", "remove", "demo-server"],
             "add demo-server",
+            item=MCP,
             claims=(MCP,),
         )
         op_id = self.apply(op, runner=runner)
@@ -684,48 +698,53 @@ class RunCliTests(ApplyCase):
         self.assertEqual(journal.owned(self.state), {})
 
     def test_inverses_run_newest_first(self):
-        runner = FakeRunner()
-        ops = [RunCli(["t", str(i)], ["t", f"un{i}"], f"step {i}") for i in range(3)]
+        runner = self.tool()
+        ops = [runner.step(["t", str(i)], ["t", f"un{i}"], f"step {i}") for i in range(3)]
         op_id = self.apply(*ops, runner=runner)
         runner.calls.clear()
         self.revert(op_id, runner=runner)
         self.assertEqual(runner.calls, [["t", "un2"], ["t", "un1"], ["t", "un0"]])
 
     def test_a_non_zero_exit_is_a_failed_verification(self):
-        runner = FakeRunner(fail_on=[["t", "x"]])
+        runner = self.tool(fail_on=[["t", "x"]])
         with self.assertRaises(ApplyError) as ctx:
-            self.apply(RunCli(["t", "x"], ["t", "y"], "x"), runner=runner)
+            self.apply(runner.step(["t", "x"], ["t", "y"], "x"), runner=runner)
         self.assertIn("exited with code 1", str(ctx.exception.__cause__))
         self.assertEqual(runner.calls, [["t", "x"]], "a failed command is not inverted")
 
     def test_a_runner_that_raises_leaves_the_entry_pending(self):
-        runner = FakeRunner(raise_on=["x"])
+        runner = self.tool(raise_on=["x"])
         with self.assertRaises(ApplyError) as ctx:
-            self.apply(RunCli(["t", "x"], ["t", "y"], "x"), runner=runner)
+            self.apply(runner.step(["t", "x"], ["t", "y"], "x"), runner=runner)
         self.assertFalse(ctx.exception.reverted)
         self.assertEqual(runner.calls, [["t", "x"]])
 
     def test_recover_remove_then_add_where_the_add_fails_restores_the_old_entry(self):
-        remove = RunCli(
+        runner = self.tool(fail_on=[["tool", "add", "demo-server", "NEW"]])
+        remove = runner.step(
             ["tool", "remove", "demo-server"],
             ["tool", "add", "demo-server", "OLD"],
             "remove old entry",
+            item=MCP,
+            old="OLD",
+            new=None,
             releases=(MCP,),
         )
-        add = RunCli(
+        add = runner.step(
             ["tool", "add", "demo-server", "NEW"],
             ["tool", "remove", "demo-server"],
             "add new entry",
+            item=MCP,
+            new="NEW",
             claims=(MCP,),
         )
         journal.set_owned(self.state, "example", "mcp", ["demo-server"])
-        runner = FakeRunner(fail_on=[["tool", "add", "demo-server", "NEW"]])
         with self.assertRaises(ApplyError) as ctx:
             self.apply(remove, add, runner=runner)
         self.assertFalse(ctx.exception.reverted)
         with self.assertRaises(RevertError):
-            recover_operation(self.env, run_cli=runner)
-        recover_operation(self.env, run_cli=runner, force=True)
+            recover_operation(self.env, run_cli=runner, observer=runner.observer)
+        recover_operation(self.env, run_cli=runner, force=True, observer=runner.observer)
         self.assertEqual(
             runner.calls,
             [
@@ -738,34 +757,39 @@ class RunCliTests(ApplyCase):
         self.assertEqual(journal.owned_for(self.state, "example", "mcp"), {"demo-server"})
 
     def test_a_planned_command_after_a_crash_requires_acknowledgement(self):
-        op = RunCli(["t", "x"], ["t", "undo-x"], "x")
-        runner = FakeRunner(fail_on=[["t", "undo-x"]])
+        runner = self.tool()
+        op = runner.step(["t", "x"], ["t", "undo-x"], "x")
         with self.process_dies():
-            self.apply(op, runner=mock.Mock(side_effect=Crash))
+            self.apply(op, runner=mock.Mock(side_effect=Crash, observer=runner.observer))
         (op_id,) = journal.find_unfinished(self.state)
         self.assertEqual(self.entries(op_id)[0]["status"], "planned")
         with self.assertRaises(RevertError):
-            recover_operation(self.env, run_cli=runner)
+            recover_operation(self.env, run_cli=runner, observer=runner.observer)
         self.assertFalse(self.entries(op_id)[0].get("reverted"))
-        recover_operation(self.env, run_cli=runner, force=True)
+        recover_operation(self.env, run_cli=runner, force=True, observer=runner.observer)
         self.assertEqual(runner.calls, [])
         self.assertIn("manual recovery acknowledged", self.entries(op_id)[0]["revert_note"])
 
-    def test_an_inverse_that_fails_for_a_done_command_stops_the_revert_and_resumes_later(self):
-        runner = FakeRunner()
+    def test_an_inverse_that_fails_for_a_done_command_waits_for_manual_recovery(self):
+        runner = self.tool()
         file_ = self.write(self.home / "a.txt", b"old")
         op_id = self.apply(
             self.edit(file_, b"new"),
-            RunCli(["t", "x"], ["t", "undo-x"], "x"),
+            runner.step(["t", "x"], ["t", "undo-x"], "x", item=MCP),
             runner=runner,
         )
-        failing = FakeRunner(fail_on=[["t", "undo-x"]])
+        runner.fail_on.append(["t", "undo-x"])
         with self.assertRaises(RevertError) as ctx:
-            self.revert(op_id, runner=failing)
+            self.revert(op_id, runner=runner)
         self.assertIn("exited with code 1", str(ctx.exception))
-        self.assertEqual(file_.read_bytes(), b"new")  # newest first: the CLI came first, it failed
-        self.revert(op_id, runner=FakeRunner())
-        self.assertEqual(file_.read_bytes(), b"old")
+        self.assertEqual(file_.read_bytes(), b"old")  # newest first: the file came last
+        runner.fail_on.clear()
+        for force in (False, True):  # the outcome is unknown, so the inverse never runs again
+            with self.assertRaises(RevertError):
+                self.revert(op_id, runner=runner, force=force)
+        runner.put(MCP, None)  # the person puts the item back
+        self.revert(op_id, runner=runner, force=True)
+        self.assertEqual(runner.calls, [["t", "x"], ["t", "undo-x"]])
         self.assertEqual(journal.load(self.state, op_id).status, "undone")
 
     def test_the_default_runner_uses_an_argv_list_and_never_a_shell(self):
@@ -781,10 +805,15 @@ class RunCliTests(ApplyCase):
         self.assertIs(kwargs["shell"], False)
         self.assertTrue(kwargs["capture_output"])
 
-    def test_the_default_runner_reports_a_missing_program_as_127(self):
+    def test_the_default_runner_tells_a_missing_program_from_a_command_that_ran(self):
         from one_setup_all_agents.engine import runcli
 
-        self.assertEqual(runcli.default_runner()(["definitely-not-a-real-program-xyz"]), 127)
+        runner = runcli.default_runner()
+        with self.assertRaisesRegex(NotLaunchedError, "definitely-not-a-real-program-xyz was not"):
+            runner(["definitely-not-a-real-program-xyz", "--token", "FAKE-LITERAL-zq81"])
+        self.assertEqual(runner([sys.executable, "-S", "-c", "import os; os._exit(127)"]), 127)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runcli.default_runner(timeout=0.5)([sys.executable, "-S", "-c", "import time; time.sleep(30)"])
 
     def test_no_test_in_this_module_starts_a_real_tool(self):
         # the default runner is only reached when `run_cli` is None; every call above passes one
@@ -855,10 +884,13 @@ class AdoptionCarrierTests(ApplyCase):
         self.assertNotIn((SKILL.tool, SKILL.kind.value, SKILL.key), owned)
 
     def test_failing_op_in_plan_reverts_adoption_too(self):
+        def broken(_old):
+            raise ValueError("cannot make the new text")
+
         with self.assertRaises(ApplyError):
             apply_plan(
                 self.env,
-                Plan([self.edit(self.home / "fail.txt", b"new", expect="wrong_hash")]),
+                Plan([EditFile(self.home / "fail.txt", broken, None, "write fail.txt")]),
                 label="test_fail",
                 adopt=(MCP,),
                 run_cli=FakeRunner(),
