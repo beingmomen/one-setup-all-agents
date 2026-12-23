@@ -27,3 +27,4 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0021](0021-mcp-source-and-adapter-alignment.md) | MCP source and adapter alignment | Proposed |
 | [0022](0022-interrupted-cli-recovery.md) | Report unfinished operations and require inspection of unverified CLI steps | Accepted |
 | [0023](0023-structured-secret-masking.md) | Derive secret detection and masking from the same analysis | Accepted |
+| [0035](0035-junctions-and-safe-restore.md) | Junctions without a target, and a restore that never loses the current entry | Accepted |

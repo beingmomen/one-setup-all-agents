@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Document the Python module workaround for Windows 11 Smart App Control blocking the CLI launchers (#21).
 
+### Fixed
+- Windows: `undo` restores a skill link (junction) whose target folder no longer exists, also for folder names with `&`, `%` or `^` and for link paths longer than 260 characters (#27).
+- `undo`: if an entry cannot be restored, for example because its backup is damaged or missing, the entry that is there now is kept or put back. If the process is killed half way, the next `undo` continues (#27).
+- Linux and macOS: `undo` can restore a skill link whose target folder no longer exists (#27).
+
 ## [0.1.2] - 2026-12-02
 
 ### Fixed

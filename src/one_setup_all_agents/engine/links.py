@@ -62,7 +62,7 @@ def check(op: Link, current: dict, owned: set[tuple[str, str, str]]) -> None:
     state = current["state"]
     if state == "file":
         raise LinkError(f"{op.link} is a regular file; refusing to replace it with a link")
-    if op.target is not None and not os.path.isdir(op.target):
+    if op.target is not None and not os.path.isdir(fsops.os_path(op.target)):
         raise LinkError(f"link target {op.target} is not an existing folder")
     if state == "absent":
         return

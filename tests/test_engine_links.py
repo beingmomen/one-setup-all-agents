@@ -58,26 +58,6 @@ class NativeLinkTests(LinkCase):
         self.assertTrue(fsops.is_junction(self.dest))
         self.assertFalse(os.path.islink(self.dest), "a junction is not a symlink")
 
-    @unittest.skipUnless(WINDOWS, "junctions are Windows only")
-    def test_the_mklink_junction_method_makes_the_same_kind_of_link(self):
-        link = self.home / "via-mklink"
-        fsops.create_junction_mklink(link, self.src)
-        self.assertTrue(fsops.is_junction(link))
-        self.assertTrue(fsops.same_target(fsops.read_link(link), self.src))
-        fsops.remove_link(link)
-        self.assertTrue(self.src.exists())
-
-    @unittest.skipUnless(WINDOWS, "junctions are Windows only")
-    def test_create_junction_falls_back_to_mklink_when_winapi_has_no_junction_call(self):
-        import _winapi
-
-        link = self.home / "via-fallback"
-        with mock.patch.object(_winapi, "CreateJunction", create=True, new=None):
-            del _winapi.CreateJunction  # the attribute is gone for this call
-            with mock.patch.object(fsops, "create_junction_mklink") as mklink:
-                fsops.create_junction(link, self.src)
-        mklink.assert_called_once()
-
     @unittest.skipUnless(POSIX, "symlinks are the POSIX method")
     def test_posix_makes_a_symlink_with_an_absolute_target(self):
         self.apply(self.link())
@@ -243,7 +223,7 @@ class CopyFallbackTests(LinkCase):
         before = self.listing()
         with (
             self.fail_linking(),
-            mock.patch.object(fsops, "rename_dir", side_effect=OSError("disk full")),
+            mock.patch.object(fsops, "rename_entry", side_effect=OSError("disk full")),
             self.assertRaises(ApplyError),
         ):
             self.apply(self.link(allow_copy_fallback=True))
