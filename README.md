@@ -115,6 +115,8 @@ Codex (codex): differs
 
 `status` exits `2` when `sync` would change something, an item is blocked, a tool's file cannot be read, or an operation is unfinished. Items that exist only in one tool and block nothing do not count: with nothing else to report, it exits `0`. It exits `1` on an error.
 
+An installed tool without a `[tools.<id>]` table in `config.toml`, for example one installed after `init`, is shown as `disabled` with a warning, and `sync` skips it. To include it, add the table with `enabled = true`.
+
 ### 4. Reverse any change if needed
 
 Undo the last operation with exact byte or CLI inversion from the journal:

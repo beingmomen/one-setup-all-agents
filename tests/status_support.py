@@ -28,7 +28,7 @@ from one_setup_all_agents.config_source import (
 )
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.detect import ProbeResult
-from one_setup_all_agents.engine import journal
+from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.model import INSTRUCTIONS_KEY, Env, Kind, Scope
 
 TOOLS = ("agy", "claude", "codex", "opencode")
@@ -70,6 +70,14 @@ class StatusCase(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "SKILL.md").write_text(f"---\nname: {folder.name}\n---\nDemo.\n", "utf-8")
         return folder
+
+    def link_to_nowhere(self, link: Path) -> None:
+        """A directory link (a junction on Windows) whose target folder is gone."""
+        target = self.root / "gone-target"
+        target.mkdir()
+        link.parent.mkdir(parents=True, exist_ok=True)
+        fsops.create_dir_link(link, target)
+        target.rmdir()
 
     # -- the tools -----------------------------------------------------------------------------
 

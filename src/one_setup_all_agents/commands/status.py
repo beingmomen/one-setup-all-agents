@@ -406,6 +406,11 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warnings = (
             [mask_text(mask_home(w, ctx.env)) for w in d.warnings] if d and d.warnings else []
         )
+        if is_installed and a.id not in source_config.tools:
+            warnings.append(
+                f"installed but not listed in {SOURCE_CONFIG_NAME}, so `sync` skips it; "
+                f"to include it, add [tools.{a.id}] with enabled = true"
+            )
 
         tools_data.append(
             {

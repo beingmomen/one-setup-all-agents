@@ -48,12 +48,13 @@ Every adapter inherits from `ToolAdapter` (in `src/one_setup_all_agents/adapters
 
 ### Item Methods (optional)
 
-`status` uses these two methods to report every item on its own row (`docs/decisions/0024-drift-model-and-status.md`). Both are read-only, and their bytes stay inside the program: they are compared, never shown.
+`status` uses these three methods to report every item on its own row (`docs/decisions/0024-drift-model-and-status.md`, `docs/decisions/0037-stored-item-keys.md`). All are read-only, and the bytes they return stay inside the program: they are compared, never shown.
 
 - `raw_member(env, scope, kind, key)`: Returns one stored item exactly as the tool holds it, including an entry that `read_mcp` or `read_skills` skips. Return `None` only when the item is proven absent, and `UNKNOWN` when it cannot be inspected (a file that does not parse, no permission). For a skill, return a cheap description of the entry (its kind and target), not its content. Defaults to `UNKNOWN`.
+- `raw_keys(env, scope, kind)`: Returns the keys of all stored items of one kind as a `frozenset`, including those that `read_mcp` or `read_skills` skips (an entry without a command or URL, a skill link whose target is missing). It must hold every key that the readers return, and `raw_member` must not return `None` for a key in it. Leave out what is no item, such as a plain file in the skills folder. Return `UNKNOWN` when the items cannot be listed. Defaults to `UNKNOWN`: `status` then does not list the items that your readers skip, unless the shared config or the ledger names them.
 - `owned_view(env, scope, kind, key, *, member, desired)`: Returns an `OwnedView(basis, local, desired)`: both sides of one item, projected on the fields your adapter owns. `member` is the result of `raw_member`, and `desired` is the neutral value of this item or `None`. Equal sides promise that the plan holds no operation that changes the item's content, so use the same comparison rule as your `plan_*` methods. Change `basis` whenever the rule or its set of fields changes. The default compares instructions byte for byte and claims nothing about MCP servers and skills.
 
-An adapter that does not override `raw_member` still works: `status` reports it per kind, from its plan and its reader problems. `adapters/_common.py` has helpers for the usual layouts (`stored_item`, `whole_file_view`, `entry_view`, `linked_skill_view`). The contract suite runs its per-item checks only when `raw_member` is overridden; every built-in adapter must override both methods.
+An adapter that does not override `raw_member` still works: `status` reports it per kind, from its plan and its reader problems. `adapters/_common.py` has helpers for the usual layouts (`stored_item`, `stored_keys`, `whole_file_view`, `entry_view`, `linked_skill_view`). The contract suite runs its per-item checks only when `raw_member` is overridden, and the check on the keys only when `raw_keys` is overridden too; every built-in adapter must override all three methods.
 
 ### Planning Methods
 

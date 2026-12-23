@@ -28,6 +28,8 @@ What it checks, per capability the adapter declares:
 
 - for an adapter that overrides `raw_member` (every built-in one must): two equal sides of
   `owned_view` need no op that changes the item, and what a plan wrote reads back as the wanted side
+- for an adapter that overrides `raw_keys` (every built-in one must): it names every item that the
+  readers return, and `raw_member` proves none of the named items absent
 - the ledger's `owned` table follows the ops: claims add, releases remove, and an undo puts it back
 
 The ops are applied by `contract_applier.make_applier`, which is the REAL engine (`engine/`):
@@ -671,6 +673,32 @@ class AdapterContract:
             self.assertIsInstance(h.member(*item), bytes, f"{item} is in the tool")
         h.views(d)
         self.assertEqual(h.snap(), before, "observing an item changed the home")
+
+    def test_raw_keys_names_every_stored_item(self):
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                h = self.item_harness(seed)
+                if type(h.adapter).raw_keys is ToolAdapter.raw_keys:
+                    self.skipTest("the adapter does not override raw_keys")
+                self.assert_keys_are_complete(h)
+                h.sync(h.desired())
+                before = h.snap()
+                self.assert_keys_are_complete(h)
+                self.assertEqual(h.snap(), before, "listing the items changed the home")
+
+    def assert_keys_are_complete(self, h: Harness) -> None:
+        a, scope = h.adapter, Scope.GLOBAL
+        read = {
+            Kind.INSTRUCTIONS: {INSTRUCTIONS_KEY} if a.read_instructions(h.env, scope) else set(),
+            Kind.MCP: set(a.read_mcp(h.env, scope)),
+            Kind.SKILLS: {skill.name for skill in a.read_skills(h.env, scope)},
+        }
+        for kind in self.caps(h) & set(CORE_KINDS):
+            keys = a.raw_keys(h.env, scope, kind)
+            self.assertIsInstance(keys, frozenset, kind.value)
+            self.assertEqual(read[kind] - keys, set(), "raw_keys misses items the reader returns")
+            for key in keys:
+                self.assertIsNotNone(h.member(kind, key), f"raw_keys names an absent item: {key}")
 
     def test_unowned_existing_destination_is_a_conflict_not_an_overwrite(self):
         for seed in (False, True):

@@ -25,7 +25,8 @@ docs/decisions/0009-adapter-interface-v1.md:
   information (for example, a field its config format has no place for).
 
 Required: `detect`, `paths`, `read_*`, `plan_instructions`, `plan_mcp`, `plan_skills`.
-Optional, for a `status` per item: `raw_member` and `owned_view` (docs/decisions/0024).
+Optional, for a `status` per item: `raw_member` and `owned_view` (docs/decisions/0024), and
+`raw_keys` (docs/decisions/0037).
 Optional (hooks, permissions, memory): the defaults below return an `Unsupported`
 op so the plan shows the gap as lossy instead of silently skipping it.
 
@@ -139,6 +140,18 @@ class ToolAdapter(ABC):
 
         Default: `UNKNOWN`. `status` then reports the tool per kind, from its plan and its reader
         problems, instead of per item (docs/decisions/0024).
+        """
+        return UNKNOWN
+
+    def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
+        """The keys of all stored items of one kind, also of those that `read_*` skips. Read-only.
+
+        It holds every key that `read_*` returns, and `raw_member` never returns `None` for a key
+        in it. What the tool itself would not take for an item (a plain file in the skills folder)
+        is not in it. `UNKNOWN` when the place that holds the items cannot be inspected.
+
+        Default: `UNKNOWN`. `status` then knows only the items that the readers, the shared config,
+        the ledger or the plan name (docs/decisions/0037).
         """
         return UNKNOWN
 

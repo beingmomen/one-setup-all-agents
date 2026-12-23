@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `status` reports every item on its own: what `sync` would add, update or remove, what is blocked and why, and what exists only in one tool. A conflict no longer hides the other changes of its kind (#15).
 - `status --details` shows the paths, blockers, recommendation and a masked diff of each item, also with `--json`. `status --tool TOOL` (repeatable) limits the output to some tools; unfinished operations are always shown (#15).
 - `status --json` adds `changes`, with one record per item (`id`, `tool`, `kind`, `name`, `state`, `owned`, `origin`, `sync_action`, `recommendation`, `blockers`, `details`). It is always present; the schema number and the existing fields stay as they were (#15).
-- Adapters: the optional methods `raw_member` and `owned_view`. An adapter without them is still reported per kind (#15).
+- `status` also lists stored entries that all-agents cannot import: an MCP entry without a command or URL, a skill link whose target is missing, and an Antigravity skills manifest entry whose folder is missing (#15).
+- `status` warns about an installed tool that `config.toml` does not list, and says how to include it (#15).
+- Adapters: the optional methods `raw_member`, `raw_keys` and `owned_view`. An adapter without `raw_member` is still reported per kind (#15).
 
 ### Changed
 - `status` exits 2 only when `sync` would change an item's content, an item is blocked, a file cannot be read, or an operation is unfinished. A change of only the ownership record no longer causes exit 2 (#15).

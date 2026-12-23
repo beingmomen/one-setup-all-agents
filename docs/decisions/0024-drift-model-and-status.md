@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Updated on the enumeration of stored items by [0037](0037-stored-item-keys.md).
+
 This updates the `status` command of [0018](0018-commands-sync-status-undo.md) and adds two
 optional read methods to the adapter interface of [0009](0009-adapter-interface-v1.md), without
 changing its existing rules. It is implemented by #15.

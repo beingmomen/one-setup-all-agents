@@ -22,6 +22,7 @@ from ..engine.plan import DesiredState
 from ..engine.plan import _norm as link_key
 from ..model import (
     INSTRUCTIONS_KEY,
+    UNKNOWN,
     Env,
     ItemRef,
     Kind,
@@ -137,6 +138,13 @@ def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
     if kind is Kind.INSTRUCTIONS:
         keys.add(INSTRUCTIONS_KEY)
     keys.update(_unseen(present, keys) if kind is Kind.SKILLS else present)
+    stored = adapter.raw_keys(env, Scope.GLOBAL, kind)
+    if stored is not UNKNOWN:  # also what the reader skips
+        for key in sorted(stored - present.keys()):
+            if kind is Kind.SKILLS and folder is not None:
+                keys |= _unseen({key: SkillRef(key, folder / key)}, keys)
+            else:
+                keys.add(key)
     excluded = tool.excluded.get(kind, ())
     items = []
     for key in sorted(keys):

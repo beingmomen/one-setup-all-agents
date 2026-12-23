@@ -1,4 +1,5 @@
-"""`raw_member`, `owned_view` and the edit descriptions of the real adapters (docs/decisions/0024).
+"""`raw_member`, `raw_keys`, `owned_view` and the edit descriptions of the real adapters
+(docs/decisions/0024, 0037).
 
 The one-way rule itself is in the contract suite; here are the cases its fixtures do not reach.
 """
@@ -11,6 +12,7 @@ from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from one_setup_all_agents import adapters
+from one_setup_all_agents.adapters.claude_code import RESERVED_SKILL_DIRS
 from one_setup_all_agents.drift.model import item_id
 from one_setup_all_agents.engine import fsops
 from one_setup_all_agents.model import (
@@ -270,6 +272,81 @@ class SkillViewTests(ItemCase):
     def test_a_broken_manifest_proves_nothing(self):
         (self.env.home / ".gemini" / "config" / "skills.json").write_text("{broken", "utf-8")
         self.assertIs(self.raw("agy", Kind.SKILLS, "one"), UNKNOWN)
+
+
+class StoredKeysTests(ItemCase):
+    """`raw_keys` against the neutral readers: what it adds, and what it must not add."""
+
+    def keys(self, tool: str, kind: Kind):
+        return adapters.get_adapter(tool).raw_keys(self.env, G, kind)
+
+    def added(self, tool: str) -> set[str]:
+        """The skills that only `raw_keys` names."""
+        read = {skill.name for skill in adapters.get_adapter(tool).read_skills(self.env, G)}
+        keys = self.keys(tool, Kind.SKILLS)
+        self.assertLessEqual(read, keys)
+        return keys - read
+
+    def test_an_empty_home_has_no_keys_and_an_unreadable_one_has_unknown_keys(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                for kind in (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS):
+                    self.assertEqual(self.keys(tool, kind), frozenset())
+                self.break_mcp(tool)
+                self.assertIs(self.keys(tool, Kind.MCP), UNKNOWN)
+                self.paths(tool).instructions.mkdir(parents=True)
+                self.assertIs(self.keys(tool, Kind.INSTRUCTIONS), UNKNOWN)
+        self.manifest("{broken")
+        self.assertIs(self.keys("agy", Kind.SKILLS), UNKNOWN)
+
+    def test_a_skills_folder_adds_only_links_without_a_target(self):
+        bare = self.root / "bare"
+        bare.mkdir()
+        for tool in ("agy", "claude", "codex"):  # codex and opencode read the same folder
+            folder = self.paths(tool).skills_dir
+            self.link_to_nowhere(folder / "gone")
+            fsops.create_dir_link(folder / "live-link", bare)
+            (folder / "plain-folder").mkdir()
+            (folder / "notes.txt").write_text("x", "utf-8")
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                self.assertEqual(self.added(tool), {"gone"})
+
+    def test_a_live_link_to_a_file_is_no_skill(self):
+        folder = self.paths("claude").skills_dir
+        folder.mkdir(parents=True)
+        (self.root / "file").write_text("x", "utf-8")
+        try:
+            os.symlink(self.root / "file", folder / "file-link")
+        except OSError:
+            self.skipTest("symlinks are not available here")
+        self.assertEqual(self.keys("claude", Kind.SKILLS), frozenset())
+
+    def test_names_that_the_tool_reserves_are_no_skills(self):
+        folder = self.paths("claude").skills_dir
+        for name in RESERVED_SKILL_DIRS:
+            self.link_to_nowhere(folder / name)
+        self.assertEqual(self.added("claude"), set())
+
+    def manifest(self, text: str) -> None:
+        (self.env.home / ".gemini" / "config" / "skills.json").write_text(text, "utf-8")
+
+    def test_a_manifest_adds_only_entries_without_a_folder(self):
+        bare = self.root / "bare"
+        bare.mkdir()
+        (self.root / "file").write_text("x", "utf-8")
+        entries = [
+            {"path": (self.root / "gone").as_posix()},
+            {"path": "relative/also-gone/", "include_only": ["x"]},
+            {"path": bare.as_posix()},
+            {"path": (self.root / "file").as_posix()},
+            {"path": "nowhere/a\0b"},
+            {"path": "nowhere/.."},
+            {"path": 5},
+            "text",
+        ]
+        self.manifest(json.dumps({"entries": entries}))
+        self.assertEqual(self.added("agy"), {"gone", "also-gone"})
 
 
 class DescriptionTests(ItemCase):

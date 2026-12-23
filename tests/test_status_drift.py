@@ -1,4 +1,4 @@
-"""`all-agents status` per item, on the four real tools (docs/decisions/0024).
+"""`all-agents status` per item, on the four real tools (docs/decisions/0024, 0037).
 
 Every `status` these tests run is checked against the one exit rule
 (`StatusCase.assert_exit_is_explained`).
@@ -16,7 +16,14 @@ import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 import mask_corpus
 from demo_tool_adapter import DemoToolAdapter
 from one_setup_all_agents import adapters
-from one_setup_all_agents.config_source import SOURCE_CONFIG_NAME
+from one_setup_all_agents.adapters.base import ToolAdapter
+from one_setup_all_agents.adapters.codex import CodexAdapter
+from one_setup_all_agents.config_source import (
+    SOURCE_CONFIG_NAME,
+    ToolSettings,
+    render_source_config,
+)
+from one_setup_all_agents.drift import report
 from one_setup_all_agents.drift.model import item_id
 from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.model import EditFile, ItemRef, Kind, Plan, RunCli, Scope
@@ -142,6 +149,100 @@ class LocalOnlyTests(StatusCase):
                 self.assertEqual(
                     found, {(t, "instructions", "instructions"): row for t in TOOLS}
                 )
+
+
+class SkippedItemTests(StatusCase):
+    """Stored items that the neutral reader skips and that nothing else names."""
+
+    MINE = ("local_only", False, "none", "none")
+    SKIPPED = {"enabled": False, "note": "stored-text"}  # no command and no address
+    FOLDERS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.source()
+        self.sync()
+
+    def manifest(self, *paths: str) -> None:
+        document = {"entries": [{"path": path} for path in paths]}
+        (self.env.home / ".gemini/config/skills.json").write_text(json.dumps(document), "utf-8")
+
+    def assert_only(self, expected: set[tuple]) -> None:
+        code, data = self.status()
+        rows = {tuple(r[f] for f in NAMES): brief(r) for r in data["changes"]}
+        self.assertEqual((code, rows), (0, dict.fromkeys(expected, self.MINE)))
+        self.assertEqual(len(data["changes"]), len(expected), "two rows for one item")
+        self.assertEqual(self.run_command("status", "--quiet"), (0, "", ""))
+
+    def test_a_server_entry(self):
+        for tool in TOOLS:
+            self.write_servers(tool, {"hidden": self.SKIPPED})
+        self.assert_only({(tool, "mcp", "hidden") for tool in TOOLS})
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                row = self.rows("--details", "--tool", tool)[(tool, "mcp", "hidden")]
+                self.assertIn(f"-{report.UNSHOWN_ENTRY}", row["details"]["diff"])
+                self.assertNotIn("stored-text", json.dumps(row))
+                text = self.run_command("status", "--details", "--tool", tool)[1]
+                self.assertIn("hidden: local only, not owned by all-agents", text)
+                self.assertNotIn("stored-text", text)
+
+    def test_a_skill_link_without_a_target(self):
+        for folder in self.FOLDERS:
+            self.link_to_nowhere(self.env.home / folder / "gone")
+        self.assert_only({(tool, "skills", "gone") for tool in TOOLS})
+
+    def test_a_manifest_entry_without_a_folder(self):
+        self.manifest((self.root / "gone").as_posix())
+        self.assert_only({("agy", "skills", "gone")})
+        row = self.rows("--details")[("agy", "skills", "gone")]
+        self.assertIn(f"-{report.UNSHOWN_ENTRY}", row["details"]["diff"])
+
+    def test_files_and_reserved_folders_are_no_skills(self):
+        for folder in self.FOLDERS:
+            (self.env.home / folder).mkdir(parents=True, exist_ok=True)
+            (self.env.home / folder / "notes.txt").write_text("x", "utf-8")
+        self.link_to_nowhere(self.env.home / ".claude/skills/.trash")
+        self.skill(self.env.home / ".claude/skills/synced")
+        self.assert_only(set())
+
+    def test_one_that_the_shared_config_leaves_out_has_no_row(self):
+        for tool in TOOLS:
+            self.write_servers(tool, {"hidden": self.SKIPPED})
+        for folder in self.FOLDERS:
+            self.link_to_nowhere(self.env.home / folder / "gone")
+        for tool in TOOLS:
+            others = [t for t in TOOLS if t != tool]
+            with self.subTest(tool=tool):
+                self.source(
+                    servers={"hidden": {"command": "c", "tools": others}},
+                    skills=("gone",),
+                    exclude={tool: ["gone"]},
+                    off=others,
+                )
+                self.assertEqual(self.rows("--tool", tool), {})
+
+    def test_a_kind_that_cannot_be_read_has_only_its_own_row(self):
+        self.link_to_nowhere(self.env.home / ".gemini/config/skills/gone")
+        (self.env.home / ".gemini/config/skills.json").write_text("{broken", "utf-8")
+        _code, data = self.status()
+        (row,) = data["changes"]
+        self.assertEqual((row["tool"], row["kind"], row["name"]), ("agy", "skills", None))
+
+    def test_an_adapter_that_cannot_list_its_items_shows_what_the_reader_returns(self):
+        self.write_servers("codex", {"hidden": self.SKIPPED, "mine": {"command": "c"}})
+        with mock.patch.object(CodexAdapter, "raw_keys", ToolAdapter.raw_keys):
+            self.assert_only({("codex", "mcp", "mine")})
+
+    @unittest.skipUnless(os.path.normcase("A") == "a", "needs a file system that ignores case")
+    def test_a_name_in_another_case_is_one_skill(self):
+        for folder in self.FOLDERS:
+            self.link_to_nowhere(self.env.home / folder / "demo")
+        self.manifest((self.root / "Demo").as_posix())
+        rows = self.rows()
+        self.assertEqual(sorted(key[0] for key in rows), sorted(TOOLS))
+        self.source(skills=("Demo",))
+        self.assertEqual({key[1:] for key in self.rows()}, {("skills", "Demo")})
 
 
 class ExcludedTests(StatusCase):
@@ -294,6 +395,47 @@ class FullPlanTests(StatusCase):
         self.assertEqual(states["agy"], "not installed")
         self.sync()
         self.assertEqual(self.rows(), {})  # and sync did the rest
+
+
+class UnlistedToolTests(StatusCase):
+    """An installed tool without a table in config.toml, against one that is switched off."""
+
+    def unlist(self, *tools: str) -> None:
+        listed = {tool: ToolSettings() for tool in TOOLS if tool not in tools}
+        text = render_source_config(listed)
+        (self.env.config_dir / SOURCE_CONFIG_NAME).write_text(text, "utf-8")
+
+    def tool(self, tool: str) -> tuple[dict, int, list]:
+        code, data = self.status("--tool", tool)
+        (shown,) = data["tools"]
+        return shown, code, data["changes"]
+
+    def test_it_is_disabled_and_a_warning_says_how_to_include_it(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                self.source(off=(tool,))
+                explicit, *result = self.tool(tool)
+                self.assertEqual((explicit["state"], explicit["warnings"]), ("disabled", []))
+                self.unlist(tool)
+                unlisted, *same_result = self.tool(tool)
+                (warning,) = unlisted.pop("warnings")
+                self.assertIn("not listed in config.toml", warning)
+                self.assertIn(f"[tools.{tool}] with enabled = true", warning)
+                del explicit["warnings"]
+                self.assertEqual((unlisted, same_result), (explicit, result))
+                self.assertEqual(result, [0, []])
+                code, out, _err = self.run_command("status", "--tool", tool)
+                self.assertEqual(code, 0)
+                self.assertIn(f"  warning: {warning}\n", out)
+                self.assertEqual(self.run_command("status", "--quiet", "--tool", tool), (0, "", ""))
+
+    def test_a_tool_that_is_listed_or_not_installed_gives_no_warning(self):
+        self.source()
+        self.assertEqual({w for t in TOOLS for w in self.tool(t)[0]["warnings"]}, set())
+        shutil.rmtree(self.env.home / ".gemini")
+        self.unlist("agy")
+        shown, *_ = self.tool("agy")
+        self.assertEqual((shown["state"], shown["warnings"]), ("not installed", []))
 
 
 class BlockedTests(StatusCase):
@@ -584,6 +726,23 @@ class MaskingTests(StatusCase):
         for folder in (".agents/skills", ".claude/skills", ".gemini/config/skills"):
             self.skill(self.env.home / folder / self.TOKEN)
             self.skill(self.env.home / folder / self.OPAQUE)
+        self.assert_hidden(self.TOKEN, self.PLAIN, self.OPAQUE)
+
+    def test_a_credential_like_name_of_an_entry_the_reader_skips(self):
+        self.source()
+        for tool in TOOLS:
+            self.write_servers(tool, {self.TOKEN: {"note": self.PLAIN}, self.OPAQUE: {"note": "x"}})
+        for folder in (".agents/skills", ".claude/skills", ".gemini/config/skills"):
+            self.link_to_nowhere(self.env.home / folder / self.TOKEN)
+            self.link_to_nowhere(self.env.home / folder / self.OPAQUE)
+        document = {"entries": [{"path": f"nowhere/{self.TOKEN}x"}]}
+        (self.env.home / ".gemini/config/skills.json").write_text(json.dumps(document), "utf-8")
+        _code, data = self.status()
+        names = [(r["tool"], r["kind"]) for r in data["changes"] if r["name"] == "***"]
+        self.assertEqual({(t, k): names.count((t, k)) for t, k in names}, {
+            **{(tool, kind): 2 for tool in TOOLS for kind in ("mcp", "skills")},
+            ("agy", "skills"): 3,
+        })
         self.assert_hidden(self.TOKEN, self.PLAIN, self.OPAQUE)
 
     def test_credentials_in_an_error(self):

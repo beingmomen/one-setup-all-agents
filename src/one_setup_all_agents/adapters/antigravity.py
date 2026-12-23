@@ -142,7 +142,9 @@ from ._common import (
     skill_problem,
     stored_bytes,
     stored_item,
+    stored_keys,
     stored_skill,
+    stored_skill_names,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -644,6 +646,28 @@ def _stored_skill(env: Env, name: str) -> bytes | None | Unknown:
     return json_bytes({"native": native and json.loads(native), "entries": entries})
 
 
+def _stored_skill_names(env: Env) -> frozenset[str] | Unknown:
+    """The skills in the folder agy reads by itself and in the manifest, plus the manifest entries
+    whose folder is missing, by the name `_stored_skill` finds them under."""
+    native = stored_skill_names(skills_dir(env))
+    path = skills_manifest(env)
+    if native is UNKNOWN or stored_bytes(path) is UNKNOWN:
+        return UNKNOWN
+    try:
+        manifest = load_manifest(path)
+        listed = {skill.name for skill in _listed_skills(manifest)}
+    except (OSError, ValueError):  # ManifestUnreadable is a ValueError
+        return UNKNOWN
+    missing = {
+        _folder_name(text)
+        for text in map(_entry_path, manifest.entries)
+        if text is not None and not os.path.exists(path.parent / text)
+    }
+    # a path like `..` or `skills/*` can have a last part that is no folder name
+    usable = {name for name in missing if isinstance(_stored_skill(env, name), bytes)}
+    return native | listed | usable
+
+
 def _holds_skill(folder: Path, name: str) -> bool:
     """Is `folder` a folder of skills (not a skill itself) with the skill `name` in it?"""
     return not (folder / "SKILL.md").is_file() and (folder / name / "SKILL.md").is_file()
@@ -813,6 +837,12 @@ class AntigravityAdapter(ToolAdapter):
             return _stored_skill(env, key)
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return _stored_skill_names(env)
+        paths = self.paths(env, scope)
+        return stored_keys(paths, kind, lambda path: load_config(path).members)
 
     def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
         if kind is Kind.MCP:

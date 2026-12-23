@@ -275,17 +275,24 @@ class CliWithWrongInverse(ExampleCliAdapter):
 
 
 class ObservesItems(ExampleAdapter):
-    """The example adapter with the two optional methods of docs/decisions/0024."""
+    """The example adapter with the optional methods of docs/decisions/0024 and 0037."""
+
+    def _items(self, env, scope, kind) -> dict:
+        if kind is Kind.INSTRUCTIONS:
+            found = self.read_instructions(env, scope)
+            return {} if found is None else {INSTRUCTIONS_KEY: found}
+        if kind is Kind.MCP:
+            return dict(self.read_mcp(env, scope))
+        return {s.name: s.path.resolve() for s in self.read_skills(env, scope)}
 
     def raw_member(self, env, scope, kind, key):
-        found = {
-            Kind.INSTRUCTIONS: lambda: {INSTRUCTIONS_KEY: self.read_instructions(env, scope)},
-            Kind.MCP: lambda: self.read_mcp(env, scope),
-            Kind.SKILLS: lambda: {s.name: s.path.resolve() for s in self.read_skills(env, scope)},
-        }[kind]().get(key)
+        found = self._items(env, scope, kind).get(key)
         if found is None:
             return None
         return (found.text if kind is Kind.INSTRUCTIONS else repr(found)).encode("utf-8")
+
+    def raw_keys(self, env, scope, kind):
+        return frozenset(self._items(env, scope, kind))
 
     def owned_view(self, env, scope, kind, key, *, member, desired):
         wanted = desired
@@ -319,6 +326,16 @@ class GuessesAbsence(ObservesItems):
     def raw_member(self, env, scope, kind, key):
         found = super().raw_member(env, scope, kind, key)
         return UNKNOWN if found is None else found
+
+
+class ForgetsAStoredItem(ObservesItems):
+    def raw_keys(self, env, scope, kind):
+        return frozenset(sorted(super().raw_keys(env, scope, kind))[1:])
+
+
+class NamesAnAbsentItem(ObservesItems):
+    def raw_keys(self, env, scope, kind):
+        return super().raw_keys(env, scope, kind) | {"not-there"}
 
 
 def probe(adapter_cls, test_name, *, cli=False):
@@ -427,6 +444,16 @@ class BrokenAdaptersAreCaught(unittest.TestCase):
     def test_absence_that_is_not_proven(self):
         self.assert_caught(
             GuessesAbsence, "test_raw_member_tells_presence_from_proven_absence", "proven absent"
+        )
+
+    def test_a_stored_item_that_is_not_listed(self):
+        self.assert_caught(
+            ForgetsAStoredItem, "test_raw_keys_names_every_stored_item", "misses items"
+        )
+
+    def test_a_listed_item_that_is_not_there(self):
+        self.assert_caught(
+            NamesAnAbsentItem, "test_raw_keys_names_every_stored_item", "names an absent item"
         )
 
     def test_run_cli_without_an_inverse(self):
@@ -578,9 +605,10 @@ class RegistryCoverageTests(unittest.TestCase):
             self.assertIn(f"Contract_{cls.__name__}", globals(), cls.id)
 
     def test_every_registered_adapter_reports_its_items_one_by_one(self):
-        """Without `raw_member` the per-item checks are skipped, so nobody may drop it silently."""
+        """Without these methods the checks on them are skipped, so nobody may drop one silently."""
         for cls in ADAPTERS:
             self.assertIsNot(cls.raw_member, ToolAdapter.raw_member, cls.id)
+            self.assertIsNot(cls.raw_keys, ToolAdapter.raw_keys, cls.id)
             self.assertIsNot(cls.owned_view, ToolAdapter.owned_view, cls.id)
 
     def test_every_registered_adapter_gets_the_full_suite(self):

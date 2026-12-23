@@ -252,16 +252,25 @@ def stored_bytes(path: Path | None) -> bytes | None | Unknown:
         return UNKNOWN
 
 
+def _stored_members(
+    path: Path | None, members: Callable[[Path], Mapping[str, object]]
+) -> Mapping[str, object] | Unknown:
+    """The object that `members` finds in the file at `path`; empty when there is no file."""
+    raw = stored_bytes(path)
+    if not isinstance(raw, bytes):
+        return {} if raw is None else UNKNOWN
+    try:
+        return members(path)
+    except (OSError, ValueError, RecursionError):  # ConfigUnreadable is a ValueError
+        return UNKNOWN
+
+
 def stored_member(
     path: Path | None, key: str, members: Callable[[Path], Mapping[str, object]]
 ) -> bytes | None | Unknown:
     """The member `key` of the object that `members` finds in the file at `path`."""
-    raw = stored_bytes(path)
-    if not isinstance(raw, bytes):
-        return raw
-    try:
-        found = members(path)
-    except (OSError, ValueError, RecursionError):  # ConfigUnreadable is a ValueError
+    found = _stored_members(path, members)
+    if found is UNKNOWN:
         return UNKNOWN
     return json_bytes(found[key]) if key in found else None
 
@@ -301,6 +310,51 @@ def stored_item(
         return stored_member(paths.mcp, key, members)
     if kind is Kind.SKILLS:
         return stored_skill(paths.skills_dir, key)
+    return UNKNOWN
+
+
+def _leads_nowhere(path: Path) -> bool:
+    """Is `path` a link whose target is missing?"""
+    return fsops.link_kind(path) in ("symlink", "junction") and not os.path.exists(
+        fsops.os_path(path)
+    )
+
+
+def stored_skill_names(
+    directory: Path | None, ignore: Collection[str] = ()
+) -> frozenset[str] | Unknown:
+    """The names `read_skill_dir` finds, plus the links it skips because their target is missing."""
+    if directory is None:
+        return UNKNOWN
+    try:
+        names = {skill.name for skill in read_skill_dir(directory, ignore)}
+        if directory.is_dir():
+            names.update(
+                child.name
+                for child in directory.iterdir()
+                if child.name not in ignore and _leads_nowhere(child)
+            )
+    except OSError:
+        return UNKNOWN
+    return frozenset(names)
+
+
+def stored_keys(
+    paths: Paths,
+    kind: Kind,
+    members: Callable[[Path], Mapping[str, object]],
+    ignore: Collection[str] = (),
+) -> frozenset[str] | Unknown:
+    """`ToolAdapter.raw_keys` for the same layout as `stored_item`. `ignore`: folder names in the
+    skills folder that the tool keeps for itself."""
+    if kind is Kind.INSTRUCTIONS:
+        raw = stored_bytes(paths.instructions)
+        return UNKNOWN if raw is UNKNOWN else frozenset(() if raw is None else (INSTRUCTIONS_KEY,))
+    if kind is Kind.MCP:
+        found = _stored_members(paths.mcp, members)
+        return UNKNOWN if found is UNKNOWN else frozenset(found)
+    if kind is Kind.SKILLS:
+        return stored_skill_names(paths.skills_dir, ignore)
     return UNKNOWN
 
 

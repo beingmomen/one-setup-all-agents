@@ -95,6 +95,7 @@ from ._common import (
     read_skill_dir,
     sha256_hex,
     stored_item,
+    stored_keys,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -762,6 +763,10 @@ class OpenCodeAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
+        paths = self.paths(env, scope)
+        return stored_keys(paths, kind, lambda path: load_config(path).members)
 
     def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
         if kind is Kind.MCP:

@@ -138,6 +138,7 @@ from ._common import (
     plan_whole_file_instructions,
     read_skill_dir,
     stored_item,
+    stored_keys,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -703,6 +704,10 @@ class ClaudeCodeAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
+        paths = self.paths(env, scope)
+        return stored_keys(paths, kind, lambda path: load_config(path).members, RESERVED_SKILL_DIRS)
 
     def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
         if kind is Kind.MCP:
