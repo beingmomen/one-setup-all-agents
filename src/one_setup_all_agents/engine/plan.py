@@ -120,7 +120,11 @@ def _refused_runcli(ops: Sequence[Op], i: int, tool: str, kind: Kind) -> tuple[t
     )
     identity = (ref.tool, ref.kind, ref.key) if ref else (tool, kind, op.description)
     conflict = Conflict(
-        tool=ref.tool if ref else tool, kind=ref.kind if ref else kind, key=item, reason=reason
+        tool=ref.tool if ref else tool,
+        kind=ref.kind if ref else kind,
+        key=item,
+        reason=reason,
+        subject=ref,
     )
     return identity, conflict
 
@@ -204,6 +208,7 @@ def build_plan(
 
 
 def _norm(path) -> str:
+    """The key under which two spellings of one link path are the same place on disk."""
     return os.path.normcase(os.path.normpath(os.path.abspath(path)))
 
 

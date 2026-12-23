@@ -106,6 +106,7 @@ from .._core.mask import env_value_looks_secret, looks_like_credential, mask_nam
 from ..model import (
     HEADER_SCHEME_PATTERN,
     INSTRUCTIONS_KEY,
+    UNKNOWN,
     Conflict,
     Detection,
     EditFile,
@@ -117,22 +118,31 @@ from ..model import (
     McpServer,
     Op,
     Owned,
+    OwnedView,
     Paths,
     Scope,
     SkillRef,
+    Unknown,
     Unsupported,
     VersionProbe,
     WantedLink,
 )
 from ._common import (
     decode_text,
+    describe_items,
     encode_text,
+    entry_view,
     find_binary,
+    json_bytes,
+    parse_jsonc,
     parse_version,
     plan_whole_file_instructions,
     read_skill_dir,
     sha256_hex,
     skill_problem,
+    stored_bytes,
+    stored_item,
+    stored_skill,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -220,8 +230,7 @@ def load_config(path: Path) -> _Config:
     if not raw.strip():
         return _Config(path, raw, {}, False)
     try:
-        text, _bom, _crlf = decode_text(raw)
-        doc = jsonc.loads(text)
+        doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ConfigUnreadable(f"cannot parse {path.name} as JSON with comments ({exc})") from exc
     if not isinstance(doc, dict):
@@ -520,8 +529,7 @@ def load_manifest(path: Path) -> _Manifest:
     if not raw.strip():
         return _Manifest(path, raw, [])
     try:
-        text, _bom, _crlf = decode_text(raw)
-        doc = jsonc.loads(text)
+        doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ManifestUnreadable(f"cannot parse {path.name} as JSON ({exc})") from exc
     if not isinstance(doc, dict):
@@ -613,6 +621,54 @@ def _listed_skills(manifest: _Manifest) -> list[SkillRef]:
                 if child.is_dir() and not child.is_symlink() and (child / "SKILL.md").is_file()
             )
     return out
+
+
+def _stored_skill(env: Env, name: str) -> bytes | None | Unknown:
+    """Every place that makes the skill `name` visible: its entry in the folder agy reads by
+    itself, the manifest entries for a folder of that name, and those for a folder that holds it."""
+    native = stored_skill(skills_dir(env), name)
+    path = skills_manifest(env)
+    if native is UNKNOWN or stored_bytes(path) is UNKNOWN:
+        return UNKNOWN
+    try:
+        entries = [
+            entry
+            for entry in load_manifest(path).entries
+            if (text := _entry_path(entry)) is not None
+            and (_folder_name(text) == name or _holds_skill(path.parent / text, name))
+        ]
+    except (OSError, ValueError):  # ManifestUnreadable is a ValueError
+        return UNKNOWN
+    if native is None and not entries:
+        return None
+    return json_bytes({"native": native and json.loads(native), "entries": entries})
+
+
+def _holds_skill(folder: Path, name: str) -> bool:
+    """Is `folder` a folder of skills (not a skill itself) with the skill `name` in it?"""
+    return not (folder / "SKILL.md").is_file() and (folder / name / "SKILL.md").is_file()
+
+
+def _skill_view(
+    env: Env, name: str, member: bytes | None | Unknown, desired: SkillRef | None
+) -> OwnedView:
+    """The folders the skill is listed from. One entry for the wanted folder is enough, and a
+    folder in agy's own skills folder counts only when nothing is listed (see `plan_skills`)."""
+    base = skills_manifest(env).parent
+    wanted = None if desired is None else _key(_fwd(Path(desired.path).as_posix()), base)
+    local = member
+    if isinstance(member, bytes):
+        doc = json.loads(member)
+        listed = set()
+        for entry in doc["entries"]:
+            text = _fwd(entry["path"])
+            listed.add(_key(text if _folder_name(text) == name else f"{text}/{name}", base))
+        if wanted in listed:
+            listed = {wanted}
+        local = json_bytes({"listed": sorted(listed)} if listed else {"native": doc["native"]})
+    return OwnedView(
+        "agy/skills/1", local, None if wanted is None else json_bytes({"listed": [wanted]})
+    )
 
 
 # -- the adapter ---------------------------------------------------------------------------------
@@ -748,6 +804,26 @@ class AntigravityAdapter(ToolAdapter):
                 seen.append(skill)
         return seen
 
+    # -- one item, for `status` (docs/decisions/0024) ----------------------------------------------
+
+    def raw_member(
+        self, env: Env, scope: Scope, kind: Kind, key: str
+    ) -> bytes | None | Unknown:
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return _stored_skill(env, key)
+        paths = self.paths(env, scope)
+        return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
+        if kind is Kind.MCP:
+            fresh = None
+            if desired is not None and not _fatal(desired):
+                fresh = encode_server(desired, windows=env.platform == "windows")
+            return entry_view("agy/mcp/1", member, fresh, _owned_view)
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return _skill_view(env, key, member, desired)
+        return super().owned_view(env, scope, kind, key, member=member, desired=desired)
+
     # -- planning ----------------------------------------------------------------------------
 
     def plan_instructions(self, env: Env, scope: Scope, desired: str, owned: Owned) -> list[Op]:
@@ -831,7 +907,12 @@ class AntigravityAdapter(ToolAdapter):
                     path=path,
                     transform=lambda current, spec=spec: _apply_mcp_edit(current, spec),
                     expect_sha256=None if config.raw is None else sha256_hex(config.raw),
-                    description="update the MCP servers",
+                    description=describe_items(
+                        "update the MCP servers",
+                        add=[n for n in claimed if n not in config.members],
+                        update=[n for n in claimed if n in config.members],
+                        remove=removals,
+                    ),
                     sensitive=True,
                     claims=tuple(ItemRef(self.id, Kind.MCP, n) for n in claimed),
                     releases=tuple(ItemRef(self.id, Kind.MCP, n) for n in removals),
@@ -945,7 +1026,12 @@ class AntigravityAdapter(ToolAdapter):
                     path=manifest_path,
                     transform=lambda current, spec=spec: _apply_manifest_edit(current, spec),
                     expect_sha256=None if manifest.raw is None else sha256_hex(manifest.raw),
-                    description="update the skills manifest",
+                    description=describe_items(
+                        "update the skills manifest",
+                        add=[n for n in claimed if not ours(n)],
+                        update=[n for n in claimed if ours(n)],
+                        remove=released,
+                    ),
                     claims=tuple(ItemRef(self.id, Kind.SKILLS, n) for n in claimed),
                     releases=tuple(ItemRef(self.id, Kind.SKILLS, n) for n in released),
                 )

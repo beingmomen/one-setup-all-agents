@@ -90,6 +90,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import ClassVar
 
@@ -118,20 +119,25 @@ from ..model import (
     McpServer,
     Op,
     Owned,
+    OwnedView,
     Paths,
     RunCli,
     Scope,
     SkillRef,
+    Unknown,
     Unsupported,
     VersionProbe,
 )
 from ._common import (
+    entry_view,
     find_binary,
     is_absolute,
+    linked_skill_view,
     parse_version,
     plan_skill_links,
     plan_whole_file_instructions,
     read_skill_dir,
+    stored_item,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -258,6 +264,7 @@ class _Config:
     members: dict  # the "mcpServers" object, by server name (empty if there is none)
 
 
+@lru_cache(maxsize=1)  # pure: `status` asks for one server at a time; never change the result
 def _parse(raw: bytes) -> dict:
     if not raw.strip():
         return {}
@@ -688,6 +695,24 @@ class ClaudeCodeAdapter(ToolAdapter):
 
     def read_skills(self, env: Env, scope: Scope) -> list[SkillRef]:
         return read_skill_dir(self.paths(env, scope).skills_dir, RESERVED_SKILL_DIRS)
+
+    # -- one item, for `status` (docs/decisions/0024) ----------------------------------------------
+
+    def raw_member(
+        self, env: Env, scope: Scope, kind: Kind, key: str
+    ) -> bytes | None | Unknown:
+        paths = self.paths(env, scope)
+        return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
+        if kind is Kind.MCP:
+            # a server that is off or cannot be written is one that should not be there
+            wanted = desired is not None and desired.enabled and not _fatal(desired)
+            fresh = encode_server(desired) if wanted else None
+            return entry_view("claude/mcp/1", member, fresh, _owned_view)
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return linked_skill_view(member, desired, skills_dir(env) / key)
+        return super().owned_view(env, scope, kind, key, member=member, desired=desired)
 
     # -- planning ----------------------------------------------------------------------------
 

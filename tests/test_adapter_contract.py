@@ -34,8 +34,10 @@ from example_adapter import (
     seed_example_home,
 )
 from one_setup_all_agents.adapters import ADAPTERS
+from one_setup_all_agents.adapters.base import ToolAdapter
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
+    UNKNOWN,
     Conflict,
     EditFile,
     Env,
@@ -44,6 +46,7 @@ from one_setup_all_agents.model import (
     Kind,
     Link,
     McpServer,
+    OwnedView,
     Plan,
     RunCli,
     Scope,
@@ -271,6 +274,53 @@ class CliWithWrongInverse(ExampleCliAdapter):
         return replace(op, inverse_argv=["example-cli", "mcp", "add", name, "{}"])
 
 
+class ObservesItems(ExampleAdapter):
+    """The example adapter with the two optional methods of docs/decisions/0024."""
+
+    def raw_member(self, env, scope, kind, key):
+        found = {
+            Kind.INSTRUCTIONS: lambda: {INSTRUCTIONS_KEY: self.read_instructions(env, scope)},
+            Kind.MCP: lambda: self.read_mcp(env, scope),
+            Kind.SKILLS: lambda: {s.name: s.path.resolve() for s in self.read_skills(env, scope)},
+        }[kind]().get(key)
+        if found is None:
+            return None
+        return (found.text if kind is Kind.INSTRUCTIONS else repr(found)).encode("utf-8")
+
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        wanted = desired
+        if desired is not None and kind is Kind.MCP:
+            wanted = repr(self.normalize_mcp({key: desired})[key])
+        elif desired is not None and kind is Kind.SKILLS:
+            wanted = repr(desired.path.resolve())
+        side = None if wanted is None else wanted.encode("utf-8")
+        return OwnedView("example/1", member, side)
+
+
+class ClaimsEqualityItCannotProve(ObservesItems):
+    """Says that a wanted item which is present is as wanted, without looking at it."""
+
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        present = isinstance(member, bytes)
+        return OwnedView(
+            "example/1", b"there" if present else member, None if desired is None else b"there"
+        )
+
+
+class ProjectsTheTwoSidesDifferently(ObservesItems):
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        view = super().owned_view(env, scope, kind, key, member=member, desired=desired)
+        return replace(view, desired=view.desired and view.desired + b" ")
+
+
+class GuessesAbsence(ObservesItems):
+    """Reports an item that is not there as unknown instead of absent."""
+
+    def raw_member(self, env, scope, kind, key):
+        found = super().raw_member(env, scope, kind, key)
+        return UNKNOWN if found is None else found
+
+
 def probe(adapter_cls, test_name, *, cli=False):
     """Run ONE contract check against `adapter_cls` and return the unittest result."""
     namespace = {
@@ -293,7 +343,8 @@ class BrokenAdaptersAreCaught(unittest.TestCase):
         self.assertIn(needle, text)
 
     def test_the_good_adapters_pass_the_same_probe(self):
-        for adapter_cls, cli in ((ExampleAdapter, False), (ExampleCliAdapter, True)):
+        good = ((ExampleAdapter, False), (ExampleCliAdapter, True), (ObservesItems, False))
+        for adapter_cls, cli in good:
             for name in (n for n in dir(AdapterContract) if n.startswith("test_")):
                 result = probe(adapter_cls, name, cli=cli)
                 self.assertEqual((result.errors, result.failures), ([], []), f"{name}")
@@ -358,6 +409,25 @@ class BrokenAdaptersAreCaught(unittest.TestCase):
 
     def test_ops_that_do_not_claim_what_they_create(self):
         self.assert_caught(NeverClaims, "test_ops_claim_the_items_they_create", "claims for mcp")
+
+    def test_an_equality_that_was_never_checked(self):
+        self.assert_caught(
+            ClaimsEqualityItCannotProve,
+            "test_equal_owned_views_need_no_op_on_the_item",
+            "equal projections, but the plan changes the item",
+        )
+
+    def test_two_sides_that_are_projected_differently(self):
+        self.assert_caught(
+            ProjectsTheTwoSidesDifferently,
+            "test_what_a_plan_wrote_reads_back_as_the_desired_projection",
+            "does not read back as desired",
+        )
+
+    def test_absence_that_is_not_proven(self):
+        self.assert_caught(
+            GuessesAbsence, "test_raw_member_tells_presence_from_proven_absence", "proven absent"
+        )
 
     def test_run_cli_without_an_inverse(self):
         self.assert_caught(
@@ -506,6 +576,12 @@ class RegistryCoverageTests(unittest.TestCase):
     def test_every_registered_adapter_has_a_contract_class(self):
         for cls in ADAPTERS:
             self.assertIn(f"Contract_{cls.__name__}", globals(), cls.id)
+
+    def test_every_registered_adapter_reports_its_items_one_by_one(self):
+        """Without `raw_member` the per-item checks are skipped, so nobody may drop it silently."""
+        for cls in ADAPTERS:
+            self.assertIsNot(cls.raw_member, ToolAdapter.raw_member, cls.id)
+            self.assertIsNot(cls.owned_view, ToolAdapter.owned_view, cls.id)
 
     def test_every_registered_adapter_gets_the_full_suite(self):
         for cls in ADAPTERS:

@@ -26,6 +26,8 @@ What it checks, per capability the adapter declares:
 - every `RunCli` has a non-empty `inverse_argv`
 - ops claim exactly the items they create (that is how the ledger learns about them)
 
+- for an adapter that overrides `raw_member` (every built-in one must): two equal sides of
+  `owned_view` need no op that changes the item, and what a plan wrote reads back as the wanted side
 - the ledger's `owned` table follows the ops: claims add, releases remove, and an undo puts it back
 
 The ops are applied by `contract_applier.make_applier`, which is the REAL engine (`engine/`):
@@ -211,6 +213,45 @@ class Harness:
         mcp = {k: v for k, v in d.mcp.items() if k != self.case.removable_mcp()}
         skills = [s for s in d.skills if s.name != "demo-skill-b"]
         return Desired(d.instructions, mcp, skills, d.unwritten)
+
+    # -- one item (docs/decisions/0024) ------------------------------------------------------
+
+    def value(self, kind: Kind, key: str, desired: Desired):
+        """The neutral desired value of one item, or None."""
+        if kind is Kind.INSTRUCTIONS:
+            return desired.instructions
+        if kind is Kind.MCP:
+            return desired.mcp.get(key)
+        return next((s for s in desired.skills if s.name == key), None)
+
+    def member(self, kind: Kind, key: str):
+        return self.adapter.raw_member(self.env, Scope.GLOBAL, kind, key)
+
+    def view(self, kind: Kind, key: str, desired: Desired):
+        return self.adapter.owned_view(
+            self.env,
+            Scope.GLOBAL,
+            kind,
+            key,
+            member=self.member(kind, key),
+            desired=self.value(kind, key, desired),
+        )
+
+    def views(self, desired: Desired) -> dict:
+        """`(kind, key)` -> `OwnedView` of every item that is wanted, owned or in the tool."""
+        a, scope = self.adapter, Scope.GLOBAL
+        keys = {
+            Kind.INSTRUCTIONS: {INSTRUCTIONS_KEY},
+            Kind.MCP: set(desired.mcp) | set(a.read_mcp(self.env, scope)),
+            Kind.SKILLS: desired.keys(Kind.SKILLS)
+            | {s.name for s in a.read_skills(self.env, scope)},
+        }
+        return {
+            (kind, key): self.view(kind, key, desired)
+            for kind in CORE_KINDS
+            if kind in a.capabilities
+            for key in keys[kind] | self.owned[kind]
+        }
 
     # -- planning and applying ---------------------------------------------------------------
 
@@ -565,6 +606,71 @@ class AdapterContract:
                     self.assertNotIn("demo-skill-b", names)
                     self.assertEqual(released[Kind.SKILLS], {"demo-skill-b"})
                     self.assertIn("demo-skill-a", names)
+
+    def item_harness(self, seed: bool) -> Harness:
+        """A harness for the per-item checks, skipped for an adapter that is read per kind."""
+        h = Harness(self, seed)
+        if type(h.adapter).raw_member is ToolAdapter.raw_member:
+            self.skipTest("the adapter does not override raw_member")
+        return h
+
+    def test_equal_owned_views_need_no_op_on_the_item(self):
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                h = self.item_harness(seed)
+                d = h.desired()
+                states = (d, h.changed(d), h.reduced(d))
+                for applied in states:
+                    for wanted in states:
+                        self.assert_one_way(h, wanted)
+                    h.sync(applied)
+                    for wanted in states:
+                        self.assert_one_way(h, wanted)
+                h.owned = {kind: set() for kind in CORE_KINDS}
+                for wanted in states:
+                    self.assert_one_way(h, wanted)
+
+    def assert_one_way(self, h: Harness, wanted: Desired) -> None:
+        """Equal sides promise "no op changes this item". The reverse is not a rule."""
+        touched = {
+            (ref.kind, ref.key) for op in h.plan(wanted).executable
+            for ref in (*op.claims, *op.releases)
+        }
+        equal = {item for item, view in h.views(wanted).items() if view.agrees}
+        self.assertEqual(equal & touched, set(), "equal projections, but the plan changes the item")
+
+    def test_what_a_plan_wrote_reads_back_as_the_desired_projection(self):
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                h = self.item_harness(seed)
+                d = h.desired()
+                for desired in (d, h.changed(d), h.reduced(d)):
+                    plan = h.sync(desired)
+                    views = h.views(desired)
+                    for op in plan.executable:
+                        for ref in (*op.claims, *op.releases):
+                            view = views.get((ref.kind, ref.key)) or h.view(
+                                ref.kind, ref.key, desired
+                            )
+                            self.assertTrue(view.agrees, f"{ref} does not read back as desired")
+                    for kind in self.caps(h) & set(CORE_KINDS):
+                        for key in desired.keys(kind):
+                            view = views[(kind, key)]
+                            self.assertIsInstance(view.desired, bytes, f"{kind.value}/{key}")
+                            self.assertEqual(view.local, view.desired, f"{kind.value}/{key}")
+
+    def test_raw_member_tells_presence_from_proven_absence(self):
+        h = self.item_harness(False)
+        d = h.desired()
+        items = [(k, key) for k in CORE_KINDS if k in self.caps(h) for key in d.keys(k)]
+        for item in items:
+            self.assertIsNone(h.member(*item), f"{item} is not proven absent in an empty home")
+        h.sync(d)
+        before = h.snap()
+        for item in items:
+            self.assertIsInstance(h.member(*item), bytes, f"{item} is in the tool")
+        h.views(d)
+        self.assertEqual(h.snap(), before, "observing an item changed the home")
 
     def test_unowned_existing_destination_is_a_conflict_not_an_overwrite(self):
         for seed in (False, True):

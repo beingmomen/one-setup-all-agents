@@ -46,6 +46,15 @@ Every adapter inherits from `ToolAdapter` (in `src/one_setup_all_agents/adapters
 - `snapshot_files(env, scope)`: Returns a tuple of existing configuration file paths to preserve in the safety backup snapshot prior to any writes. Defaults to paths for instructions, MCP, and settings.
 - `import_notes(env, scope)`: Returns a list of `ImportNote` items describing unimported secrets or unsupported settings during initialisation. Defaults to an empty list.
 
+### Item Methods (optional)
+
+`status` uses these two methods to report every item on its own row (`docs/decisions/0024-drift-model-and-status.md`). Both are read-only, and their bytes stay inside the program: they are compared, never shown.
+
+- `raw_member(env, scope, kind, key)`: Returns one stored item exactly as the tool holds it, including an entry that `read_mcp` or `read_skills` skips. Return `None` only when the item is proven absent, and `UNKNOWN` when it cannot be inspected (a file that does not parse, no permission). For a skill, return a cheap description of the entry (its kind and target), not its content. Defaults to `UNKNOWN`.
+- `owned_view(env, scope, kind, key, *, member, desired)`: Returns an `OwnedView(basis, local, desired)`: both sides of one item, projected on the fields your adapter owns. `member` is the result of `raw_member`, and `desired` is the neutral value of this item or `None`. Equal sides promise that the plan holds no operation that changes the item's content, so use the same comparison rule as your `plan_*` methods. Change `basis` whenever the rule or its set of fields changes. The default compares instructions byte for byte and claims nothing about MCP servers and skills.
+
+An adapter that does not override `raw_member` still works: `status` reports it per kind, from its plan and its reader problems. `adapters/_common.py` has helpers for the usual layouts (`stored_item`, `whole_file_view`, `entry_view`, `linked_skill_view`). The contract suite runs its per-item checks only when `raw_member` is overridden; every built-in adapter must override both methods.
+
 ### Planning Methods
 
 - `plan_instructions(env, scope, desired, owned)`: Abstract method. Compares `desired` instructions against the current state and returns `Op` objects. If the file exists and is unowned, return a `Conflict`.
@@ -69,7 +78,7 @@ When planning operations, every adapter must adhere to the following rules:
 1. **Claims and Releases**:
    - Every state-modifying op (`EditFile`, `RunCli`, `Link`) must set `claims` for items it creates or updates, and `releases` for items it removes.
    - Items are referenced by `ItemRef(adapter.id, kind, item_key)`.
-   - The engine ledger uses these to track ownership.
+   - The engine ledger uses these to track ownership, and `status` takes the direction of a change (add, update or remove) from them. A `description` is for people only and is never parsed.
 2. **Mandatory Inverse for CLI Commands**:
    - Every `RunCli` operation must specify `inverse_argv`.
    - Without an inverse command, the engine cannot undo changes.

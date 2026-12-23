@@ -6,7 +6,8 @@ Everything here is a pure planner or reader: nothing writes (docs/decisions/0008
 - the per-skill link planner and the skills-directory reader (docs/decisions/0007);
 - small helpers (`sha256_hex`, `is_absolute`, `decode_text` / `encode_text` for a text config);
 - finding a tool's binary without starting it, and reading a version from command output
-  (docs/decisions/0014).
+  (docs/decisions/0014);
+- observing one stored item and projecting it for a comparison (docs/decisions/0024).
 
 Anything that depends on a tool's own format stays in that tool's module.
 """
@@ -14,18 +15,23 @@ Anything that depends on a tool's own format stays in that tool's module.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from .._core import jsonc
+from .._core.mask import mask_name, printable
 from ..engine import fsops
 from ..engine.errors import BackupError
 from ..model import (
     INSTRUCTIONS_KEY,
     SOURCE_KNOWN_LOCATION,
     SOURCE_PATH,
+    UNKNOWN,
     Conflict,
     EditFile,
     Env,
@@ -34,7 +40,10 @@ from ..model import (
     Link,
     Op,
     Owned,
+    OwnedView,
+    Paths,
     SkillRef,
+    Unknown,
 )
 
 
@@ -53,6 +62,30 @@ def encode_text(text: str, bom: bool, crlf: bool) -> bytes:
     """The inverse of `decode_text`: restores the BOM and the CRLF line endings."""
     out = text.replace("\n", "\r\n") if crlf else text
     return (b"\xef\xbb\xbf" if bom else b"") + out.encode("utf-8")
+
+
+@lru_cache(maxsize=4)
+def parse_jsonc(raw: bytes) -> object:
+    """The document in `raw`. A pure function of the bytes, so one run parses each content once
+    although `status` asks for one item at a time. The result is shared: never change it."""
+    return jsonc.loads(decode_text(raw)[0])
+
+
+def describe_items(
+    what: str,
+    *,
+    add: Iterable[str] = (),
+    update: Iterable[str] = (),
+    remove: Iterable[str] = (),
+) -> str:
+    """The description of one edit that touches several items: `what`, then the masked item names
+    by direction. For people only: the claims and releases of the op carry the same facts."""
+    parts = [
+        f"{verb} {', '.join(printable(mask_name(name)) for name in names)}"
+        for verb, names in (("add", list(add)), ("update", list(update)), ("remove", list(remove)))
+        if names
+    ]
+    return f"{what}: {'; '.join(parts)}" if parts else what
 
 
 def is_absolute(value: str, platform: str) -> bool:
@@ -185,6 +218,155 @@ def read_skill_dir(directory: Path | None, ignore: Collection[str] = ()) -> list
         for child in sorted(directory.iterdir())
         if child.is_dir() and child.name not in ignore
     ]
+
+
+# -- one stored item, and its two sides (docs/decisions/0024) -------------------------------------
+
+
+def json_bytes(value: object) -> bytes | Unknown:
+    """One spelling for a parsed JSON or TOML value: equal values give equal bytes, whatever the
+    order of their keys. `UNKNOWN` when the value is nested too deep to read."""
+
+    def other(item: object) -> dict:  # a TOML date or time: kept apart from any JSON value
+        return {"": [type(item).__name__, str(item)]}
+
+    try:
+        return json.dumps(value, sort_keys=True, default=other).encode("ascii")
+    except RecursionError:
+        return UNKNOWN
+
+
+def stored_bytes(path: Path | None) -> bytes | None | Unknown:
+    """The bytes of a file, `None` only when nothing at all is at `path`."""
+    if path is None:
+        return UNKNOWN
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        return UNKNOWN
+    try:
+        return Path(path).read_bytes()
+    except OSError:  # a folder, a dangling link, no permission
+        return UNKNOWN
+
+
+def stored_member(
+    path: Path | None, key: str, members: Callable[[Path], Mapping[str, object]]
+) -> bytes | None | Unknown:
+    """The member `key` of the object that `members` finds in the file at `path`."""
+    raw = stored_bytes(path)
+    if not isinstance(raw, bytes):
+        return raw
+    try:
+        found = members(path)
+    except (OSError, ValueError, RecursionError):  # ConfigUnreadable is a ValueError
+        return UNKNOWN
+    return json_bytes(found[key]) if key in found else None
+
+
+def stored_skill(directory: Path | None, name: str) -> bytes | None | Unknown:
+    """What is at `directory/name`: its kind, a link's target, a copy's marker. No tree content."""
+    if directory is None or name in ("", "..") or Path(name).name != name:  # no folder's name
+        return UNKNOWN
+    dest = directory / name
+    try:
+        os.lstat(fsops.os_path(dest))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        return UNKNOWN
+    entry: dict = {"kind": fsops.link_kind(dest)}
+    if entry["kind"] in ("symlink", "junction"):
+        try:
+            entry["target"] = fsops.read_link(dest)
+        except OSError:
+            return UNKNOWN
+    elif entry["kind"] == "dir":
+        marker = fsops.read_marker(dest)
+        if marker is not None:
+            entry = {"kind": "copy", "marker": marker}
+    return json_bytes(entry)
+
+
+def stored_item(
+    paths: Paths, kind: Kind, key: str, members: Callable[[Path], Mapping[str, object]]
+) -> bytes | None | Unknown:
+    """`ToolAdapter.raw_member` for a tool with one instructions file, one file that holds its MCP
+    servers (`members` reads them) and one folder entry per skill."""
+    if kind is Kind.INSTRUCTIONS and key == INSTRUCTIONS_KEY:
+        return stored_bytes(paths.instructions)
+    if kind is Kind.MCP:
+        return stored_member(paths.mcp, key, members)
+    if kind is Kind.SKILLS:
+        return stored_skill(paths.skills_dir, key)
+    return UNKNOWN
+
+
+def whole_file_view(member: bytes | None | Unknown, desired: str | None) -> OwnedView:
+    """The two sides of an instructions file: its exact bytes (`plan_whole_file_instructions`)."""
+    wanted = None if desired is None else desired.encode("utf-8")
+    return OwnedView("instructions/bytes/1", member, wanted)
+
+
+def _whole_numbers(value: object) -> object:
+    """`60.0` is the number `60` to the tools and to a comparison, but not to `json_bytes`."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, Mapping):
+        return {k: _whole_numbers(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_whole_numbers(v) for v in value]
+    return value
+
+
+def entry_view(
+    basis: str,
+    member: bytes | None | Unknown,
+    fresh: Mapping | None,
+    project: Callable[[Mapping], Mapping],
+) -> OwnedView:
+    """The two sides of an MCP entry. `fresh` is the entry the adapter would write (`None`: it
+    wants none) and `project` is the adapter's own rule for what counts as equal."""
+
+    def side(entry: object) -> bytes | Unknown:
+        if not isinstance(entry, Mapping):
+            return json_bytes(["not an entry", entry])
+        return json_bytes(_whole_numbers(project(entry)))
+
+    local = side(json.loads(member)) if isinstance(member, bytes) else member
+    return OwnedView(basis, local, None if fresh is None else side(fresh))
+
+
+def linked_skill_view(
+    member: bytes | None | Unknown, desired: SkillRef | None, dest: Path
+) -> OwnedView:
+    """The two sides of a skill that `plan_skill_links` puts at `dest`, by the rule of
+    `SkillState.matches`: a link by where it leads, a marked copy by its source and its content."""
+    entry = json.loads(member) if isinstance(member, bytes) else {}
+    kind = entry.get("kind")
+    if kind == "copy":
+        marker = entry["marker"]
+        local = _copy_side(marker["source"], marker["tree_sha256"], dest)
+        wanted = None if desired is None else _copy_side(desired.path, None, desired.path)
+        return OwnedView("skills/copy/1", local, wanted)
+    if kind in ("symlink", "junction"):
+        local = json_bytes({"target": fsops.resolved(dest)})
+    else:
+        local = member
+    wanted = None if desired is None else json_bytes({"target": fsops.resolved(desired.path)})
+    return OwnedView("skills/link/1", local, wanted)
+
+
+def _copy_side(source: str | Path, marked: str | None, tree: Path) -> bytes | Unknown:
+    """`marked` is the hash in the marker; a fresh copy (None) is marked with its own hash."""
+    try:
+        digest = fsops.tree_hash(tree)
+    except (BackupError, OSError):
+        return UNKNOWN
+    doc = {"source": fsops.resolved(source), "marker": marked or digest, "tree": digest}
+    return json_bytes(doc)
 
 
 # -- binaries and versions (docs/decisions/0014) -------------------------------------------------

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `status` reports every item on its own: what `sync` would add, update or remove, what is blocked and why, and what exists only in one tool. A conflict no longer hides the other changes of its kind (#15).
+- `status --details` shows the paths, blockers, recommendation and a masked diff of each item, also with `--json`. `status --tool TOOL` (repeatable) limits the output to some tools; unfinished operations are always shown (#15).
+- `status --json` adds `changes`, with one record per item (`id`, `tool`, `kind`, `name`, `state`, `owned`, `origin`, `sync_action`, `recommendation`, `blockers`, `details`). It is always present; the schema number and the existing fields stay as they were (#15).
+- Adapters: the optional methods `raw_member` and `owned_view`. An adapter without them is still reported per kind (#15).
+
 ### Changed
+- `status` exits 2 only when `sync` would change an item's content, an item is blocked, a file cannot be read, or an operation is unfinished. A change of only the ownership record no longer causes exit 2 (#15).
+- `status` treats an installed tool that `config.toml` does not list as disabled, as `sync` already did (#15).
+- `status --quiet` names `sync` only when `sync` can fix the drift; for a file that cannot be read, a conflict or a missing CLI it points to `status --details`. It cannot be combined with `--json` or `--details` (#15).
+- `sync` names the items (masked) and the direction in the description of an MCP or skills manifest edit for OpenCode, Antigravity and Codex (#15).
 - Document the Python module workaround for Windows 11 Smart App Control blocking the CLI launchers (#21).
 
 ### Fixed

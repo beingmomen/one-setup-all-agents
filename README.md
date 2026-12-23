@@ -93,6 +93,28 @@ Codex (codex): in sync
 Undoable operations: 2
 ```
 
+When something differs, `status` lists the items below their kind: what `sync` would add, update or remove, what is blocked, and what exists only in that tool. It never writes anything. For example:
+
+```text
+Codex (codex): differs
+  instructions: in sync
+  mcp: differs (items: docs-server, old-server)
+    sync would add: docs-server
+    sync would remove: old-server
+  skills: in sync
+    only in this tool: my-own-skill
+```
+
+| Option | Effect |
+|---|---|
+| `--details` | Show every item with its paths, blockers and a masked diff |
+| `--tool TOOL` | Show only this tool (repeatable); unfinished operations are always shown |
+| `--json` | Machine-readable output; `changes` has one record per item ([ADR 0024](docs/decisions/0024-drift-model-and-status.md)) |
+| `--quiet` | Print one warning line at most and do not fail on drift; not with `--json` or `--details` |
+| `--versions` | Also ask each tool for its version (slower) |
+
+`status` exits `2` when `sync` would change something, an item is blocked, a tool's file cannot be read, or an operation is unfinished. Items that exist only in one tool and block nothing do not count: with nothing else to report, it exits `0`. It exits `1` on an error.
+
 ### 4. Reverse any change if needed
 
 Undo the last operation with exact byte or CLI inversion from the journal:

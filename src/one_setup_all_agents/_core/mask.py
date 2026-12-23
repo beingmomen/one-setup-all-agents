@@ -279,6 +279,13 @@ def mask_name(name):
     return MASK if looks_like_credential(name) else str(name)
 
 
+def printable(text: str) -> str:
+    """Escape control characters, so a shown name cannot start a new line or drive a terminal."""
+    return "".join(
+        c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
 def is_header_credential_key(name: str) -> bool:
     """Whether a key names an authorization or cookie field."""
     return bool(_HEADER_KEY.search(name))

@@ -356,7 +356,7 @@ See the individual reports in [`docs/verification/`](verification/) and the [Sup
   - In `all-agents status`, once a tool's `mcp` kind has no reader errors, conflicts, or pending changes, it shows `mcp: unsupported (reasons: ...)`. An `Unsupported` entry is a permanent capability gap rather than drift, so it does not change the tool's overall status: a tool whose other kinds (instructions, skills) are in sync still reports `in sync`, and `status` exits `0` when no tool shows a conflict, a pending change or an unreadable config.
 - **`Conflict` (something in the way):**
   - Reported when a server with the same name already exists, was not created or adopted by `all-agents`, and differs from what would be written (an identical unowned entry is left alone with no conflict, unless it carries literal HTTP headers, which is always a conflict), when a tool config file cannot be parsed, or when the `claude` CLI is missing for a pending Claude Code MCP change.
-  - Conflicting items are left untouched. They appear under `Conflicts (left alone, not changed):` in `sync` (exit code `3`) and as `mcp: conflict (...)` in `status` (exit code `2`). A tool config that cannot be read or parsed is a `Conflict` in the `sync` plan, but `status` checks the reader first and shows it as `mcp: unreadable (...)` (also exit code `2`).
+  - Conflicting items are left untouched. They appear under `Conflicts (left alone, not changed):` in `sync` (exit code `3`) and as `mcp: conflict (...)` in `status` (exit code `2`). A tool config that cannot be read or parsed is a `Conflict` in the `sync` plan, but `status` checks the reader first and shows it as `mcp: unreadable (...)` (also exit code `2`). The lines below a kind, `status --details` and the `changes` of `status --json` report each item on its own, so a conflict never hides the other changes of its kind.
 
 `init` enables detected tools in `config.toml`, including tools whose configuration exists without a CLI binary. Leftover Claude Code settings can therefore make Claude a target for servers without a `tools` list. `sync` reports a conflict when a pending Claude MCP change requires the missing CLI. If you use OpenCode only, choose the scope you need.
 
@@ -459,12 +459,12 @@ With OpenCode already in sync and Claude Code, Codex, and Antigravity detected, 
 ```text
 Plan: 4 change(s), 0 conflict(s), 1 unsupported
 To run:
-  1. create file ~/.gemini/config/mcp_config.json [sensitive]: update the MCP servers
+  1. create file ~/.gemini/config/mcp_config.json [sensitive]: update the MCP servers: add demo-local
   2. run claude mcp add-json demo-local '{"args": ["-y", "@example/mcp-server"], "command": "npx", "env": {"EXAMPLE_API_KEY": "${EXAMPLE_API_KEY}", "LOG_LEVEL": "info"}, "type": "stdio"}' -s user: add MCP server demo-local to Claude Code
      inverse: claude mcp remove demo-local -s user
   3. run claude mcp add-json demo-remote '{"headers": {"Authorization": "Bearer ${EXAMPLE_TOKEN}"}, "type": "http", "url": "https://example.test/mcp"}' -s user: add MCP server demo-remote to Claude Code
      inverse: claude mcp remove demo-remote -s user
-  4. create file ~/.codex/config.toml [sensitive]: update the MCP servers
+  4. create file ~/.codex/config.toml [sensitive]: update the MCP servers: add demo-local, demo-remote
 Not supported by the tool (shown so the gap is visible):
   - agy mcp: demo-local: env_vars not stored (relies on agy passing its own environment to the server; unverified); demo-remote: not written, agy has no way to reference an environment variable in a header, and a header value must never be written as a literal
 Dry run: nothing was written.

@@ -84,6 +84,7 @@ import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import ClassVar
 
@@ -103,22 +104,28 @@ from ..model import (
     McpServer,
     Op,
     Owned,
+    OwnedView,
     Paths,
     Scope,
     SkillRef,
+    Unknown,
     Unsupported,
     VersionProbe,
 )
 from ._common import (
     decode_text,
+    describe_items,
     encode_text,
+    entry_view,
     find_binary,
     is_absolute,
+    linked_skill_view,
     parse_version,
     plan_skill_links,
     plan_whole_file_instructions,
     read_skill_dir,
     sha256_hex,
+    stored_item,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -202,6 +209,7 @@ class _Config:
         return self.raw is None or not self.raw.strip()
 
 
+@lru_cache(maxsize=2)  # pure: `status` asks for one server at a time; never change the result
 def _parse(raw: bytes, name: str) -> dict:
     try:
         text, _bom, _crlf = decode_text(raw)
@@ -755,6 +763,26 @@ class CodexAdapter(ToolAdapter):
     def read_skills(self, env: Env, scope: Scope) -> list[SkillRef]:
         return read_skill_dir(self.paths(env, scope).skills_dir)
 
+    # -- one item, for `status` (docs/decisions/0024) ----------------------------------------------
+
+    def raw_member(
+        self, env: Env, scope: Scope, kind: Kind, key: str
+    ) -> bytes | None | Unknown:
+        paths = self.paths(env, scope)
+        return stored_item(paths, kind, key, lambda path: load_config(path).servers)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
+        if kind is Kind.MCP:
+            fresh = None
+            if desired is not None and not _fatal(key, desired):
+                fresh = encode_server(desired, windows=env.platform == "windows")
+            timeout = fresh is not None and "startup_timeout_sec" in fresh  # see `_same`
+            basis = "codex/mcp/1+timeout" if timeout else "codex/mcp/1"
+            return entry_view(basis, member, fresh, lambda e: _canon_entry(e, timeout=timeout))
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return linked_skill_view(member, desired, skills_dir(env) / key)
+        return super().owned_view(env, scope, kind, key, member=member, desired=desired)
+
     # -- planning ----------------------------------------------------------------------------
 
     def plan_instructions(self, env: Env, scope: Scope, desired: str, owned: Owned) -> list[Op]:
@@ -853,7 +881,12 @@ class CodexAdapter(ToolAdapter):
                         path=path,
                         transform=lambda current, spec=spec: _apply_edit(current, spec),
                         expect_sha256=None if config.raw is None else sha256_hex(config.raw),
-                        description="update the MCP servers",
+                        description=describe_items(
+                            "update the MCP servers",
+                            add=[n for n in claimed if n not in config.servers],
+                            update=[n for n in claimed if n in config.servers],
+                            remove=removals,
+                        ),
                         sensitive=True,
                         claims=tuple(ItemRef(self.id, Kind.MCP, n) for n in claimed),
                         releases=tuple(ItemRef(self.id, Kind.MCP, n) for n in removals),

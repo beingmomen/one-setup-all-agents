@@ -59,6 +59,7 @@ from .._core.mask import env_value_looks_secret, looks_like_credential, mask_nam
 from ..model import (
     HEADER_SCHEME_PATTERN,
     HEADER_SCHEME_RE,
+    UNKNOWN,
     Conflict,
     Detection,
     EditFile,
@@ -71,22 +72,29 @@ from ..model import (
     McpServer,
     Op,
     Owned,
+    OwnedView,
     Paths,
     Scope,
     SkillRef,
+    Unknown,
     Unsupported,
     VersionProbe,
 )
 from ._common import (
     decode_text,
+    describe_items,
     encode_text,
+    entry_view,
     find_binary,
     is_absolute,
+    linked_skill_view,
+    parse_jsonc,
     parse_version,
     plan_skill_links,
     plan_whole_file_instructions,
     read_skill_dir,
     sha256_hex,
+    stored_item,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -236,8 +244,7 @@ def load_config(path: Path) -> _Config:
     if not raw.strip():
         return _Config(path, raw, {}, None, False)
     try:
-        text, _bom, _crlf = decode_text(raw)
-        doc = jsonc.loads(text)
+        doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ConfigUnreadable(f"cannot parse {path.name} as JSON with comments ({exc})") from exc
     if not isinstance(doc, dict):
@@ -476,6 +483,32 @@ def _int_ms(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _without_defaults(entry: Mapping) -> dict:
+    """The entry without the keys that only hold their default: they count as absent."""
+    return {
+        k: v
+        for k, v in entry.items()
+        if not (
+            (k == "disabled" and v is False)
+            or (k == "enabled" and v is True)
+            or (k in ("headers", "environment", "env") and v in ({}, None))
+        )
+    }
+
+
+def _owned_view(entry: Mapping, *, timeout: bool) -> dict:
+    """The part of an entry this adapter owns, equal exactly when `_entry_diff` finds nothing.
+
+    `timeout`: is `timeout.startup` compared (only when the source sets one)?
+    """
+    view = {k: _canon_command(v) for k, v in _without_defaults(entry).items() if k in _OWNED_KEYS}
+    if timeout and "timeout" in entry:
+        value = entry["timeout"]
+        startup = value.get("startup") if isinstance(value, Mapping) else value
+        view["timeout"] = startup if _int_ms(startup) else ["not milliseconds", startup]
+    return view
+
+
 def _entry_diff(old: Mapping, fresh: Mapping) -> tuple[tuple, dict, tuple, tuple | None]:
     """Key-level difference that turns `old` into `fresh`, touching only keys we own.
 
@@ -488,15 +521,7 @@ def _entry_diff(old: Mapping, fresh: Mapping) -> tuple[tuple, dict, tuple, tuple
     place, so the entry never ends up with the same key twice.
     """
     present = set(old)
-    old = {
-        k: v
-        for k, v in old.items()
-        if not (
-            (k == "disabled" and v is False)
-            or (k == "enabled" and v is True)
-            or (k in ("headers", "environment", "env") and v in ({}, None))
-        )
-    }
+    old = _without_defaults(old)
     removes = tuple(sorted(k for k in _OWNED_KEYS if k in old and k not in fresh))
     replaces = {
         k: v
@@ -730,6 +755,35 @@ class OpenCodeAdapter(ToolAdapter):
     def read_skills(self, env: Env, scope: Scope) -> list[SkillRef]:
         return read_skill_dir(self.paths(env, scope).skills_dir)
 
+    # -- one item, for `status` (docs/decisions/0024) ----------------------------------------------
+
+    def raw_member(
+        self, env: Env, scope: Scope, kind: Kind, key: str
+    ) -> bytes | None | Unknown:
+        paths = self.paths(env, scope)
+        return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired) -> OwnedView:
+        if kind is Kind.MCP:
+            return self._mcp_view(env, scope, member, desired)
+        if kind is Kind.SKILLS and scope is Scope.GLOBAL:
+            return linked_skill_view(member, desired, skills_dir(env) / key)
+        return super().owned_view(env, scope, kind, key, member=member, desired=desired)
+
+    def _mcp_view(
+        self, env: Env, scope: Scope, member: bytes | None | Unknown, desired: McpServer | None
+    ) -> OwnedView:
+        try:
+            v1 = load_config(self.paths(env, scope).mcp).v1  # the layout decides what is written
+        except (ConfigUnreadable, OSError):
+            return OwnedView("opencode/mcp/1", UNKNOWN, UNKNOWN)
+        fresh = None
+        if desired is not None and not _fatal(desired):
+            fresh = encode_server(desired, windows=env.platform == "windows", v1=v1)
+        timeout = fresh is not None and "timeout" in fresh
+        basis = f"opencode/mcp-{'v1' if v1 else 'v2'}/1{'+timeout' if timeout else ''}"
+        return entry_view(basis, member, fresh, lambda e: _owned_view(e, timeout=timeout))
+
     # -- planning ----------------------------------------------------------------------------
 
     def plan_instructions(self, env: Env, scope: Scope, desired: str, owned: Owned) -> list[Op]:
@@ -801,7 +855,12 @@ class OpenCodeAdapter(ToolAdapter):
                     path=path,
                     transform=lambda current, spec=spec: _apply_edit(current, spec),
                     expect_sha256=None if config.raw is None else sha256_hex(config.raw),
-                    description="update the MCP servers",
+                    description=describe_items(
+                        "update the MCP servers",
+                        add=[n for n in claimed if n not in config.members],
+                        update=[n for n in claimed if n in config.members],
+                        remove=removals,
+                    ),
                     sensitive=True,
                     claims=tuple(ItemRef(self.id, Kind.MCP, n) for n in claimed),
                     releases=tuple(ItemRef(self.id, Kind.MCP, n) for n in removals),
