@@ -12,8 +12,8 @@ from dataclasses import replace
 from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
-from engine_support import EngineCase, FakeTool
-from one_setup_all_agents.engine import backup, clistep, journal, undo
+from engine_support import EngineCase, FakeTool, can_make_dir_link
+from one_setup_all_agents.engine import backup, clistep, fsops, journal, undo
 from one_setup_all_agents.engine import revert as revert_module
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.errors import ApplyError, PlanError, RevertError
@@ -189,6 +189,29 @@ class ForwardTests(StepCase):
         # The readback of the first step already misses it, so that step is not verified.
         self.assertFalse(ctx.exception.reverted)
         self.assertEqual(self.fake.calls, [OTHER])
+
+    def test_a_storage_link_that_leads_elsewhere_after_the_preflight_stops_the_step(self):
+        """The item is the same in both places, so only the place itself tells them apart."""
+        if not can_make_dir_link(self.root):
+            self.skipTest("this machine cannot create a directory link")
+        first, second, link = (self.home / name for name in ("first", "second", "tool"))
+        first.mkdir()
+        second.mkdir()
+        fsops.create_dir_link(link, first)
+        self.fake.storage = link / "servers.json"
+
+        def begin(*args, begin=journal.begin, **options):
+            fsops.remove_link(link)
+            fsops.create_dir_link(link, second)
+            return begin(*args, **options)
+
+        with mock.patch.object(journal, "begin", begin), self.assertRaises(ApplyError) as ctx:
+            self.apply(*self.chain())
+        self.assertIn("another place than in the plan", str(ctx.exception))
+        self.assertTrue(ctx.exception.reverted)
+        self.assertEqual(self.entries()[-1]["effect"], "none")
+        self.assertEqual(self.fake.calls, [])
+        self.assert_initial()
 
     def test_a_chained_step_starts_from_the_state_the_last_one_left(self):
         remove, add = self.chain()

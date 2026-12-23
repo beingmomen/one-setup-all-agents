@@ -139,16 +139,16 @@ class _Run:
     # -- the three executable ops ------------------------------------------------------------
 
     def execute(self, op, place: preflight.Place) -> None:
-        """Run `op`, which must still act on `place` (a CLI step checks its storage itself)."""
+        """Run `op`, which must still act on `place`."""
         if isinstance(op, EditFile):
             self._edit(op, place)
         elif isinstance(op, Link):
             self._link(op, place)
         else:
-            self._run_cli(op)
+            self._run_cli(op, place)
 
     @staticmethod
-    def _check_place(op: EditFile | Link, place: preflight.Place) -> None:
+    def _check_place(op: Op, place: preflight.Place) -> None:
         if preflight.place(op) != place:
             raise EngineError("the path leads to another place than in the plan; nothing written")
 
@@ -241,7 +241,7 @@ class _Run:
             raise
         self._done(entry, op)
 
-    def _run_cli(self, op: RunCli) -> None:
+    def _run_cli(self, op: RunCli, place: preflight.Place) -> None:
         entry = self._entry(
             "run_cli",
             op,
@@ -258,6 +258,7 @@ class _Run:
             entry["affected"] = [{"tool": tool, "kind": kind.value} for tool, kind in op.affected]
         self.op.append(entry)
         try:  # after the write-ahead, so that nothing slow comes between this look and the launch
+            self._check_place(op, place)  # so `storage` is the identity that the plan had
             seen = clistep.observe(self.observer, op.subject)
             problem = clistep.mismatch(seen, entry["storage"], entry["before_fingerprint"])
             if problem:
