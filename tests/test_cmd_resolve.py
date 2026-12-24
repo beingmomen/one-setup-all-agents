@@ -593,14 +593,15 @@ class RefusalTests(ActionCase):
                 self.reasons("codex", "change", "remove-shared"),
             )
 
-    def test_skills_are_shown_and_not_changed(self):
+    def test_a_skill_that_a_person_made_is_not_replaced(self):
         self.source(text=None, skills=("demo",))
+        self.skill(self.paths("codex").skills_dir / "demo")
         data = self.preview("codex")
         self.assertEqual({row["kind"] for row in data["choices"]}, {"skills"})
         for row in data["choices"]:
             self.assertEqual(row["actions"], ["skip"])
             self.preview("codex", "--item", row["id"], expect=3)
-        self.assertIn("`resolve` cannot change skills yet", self.reasons("codex", "demo", None))
+        self.assertIn("was not made by all-agents", self.reasons("codex", "demo", None))
 
     def test_a_missing_program_blocks_only_what_needs_it(self):
         self.source(servers={"new": NEW})
@@ -706,8 +707,8 @@ class SelectionTests(ActionCase):
         self.several()
         real, calls = _decide.World.batch, []
 
-        def batch(world, decisions):
-            done = real(world, decisions)
+        def batch(world, decisions, **options):
+            done = real(world, decisions, **options)
             if len(decisions) > 1 and not calls:
                 calls.append(1)
                 return _decide.Batch(decisions, {None: ("they meet in one place",)})
@@ -773,6 +774,7 @@ class InspectionTests(ActionCase):
 
     def test_nothing_that_can_be_chosen_without_an_item(self):
         self.source(text=None, skills=("demo",))
+        self.skill(self.paths("codex").skills_dir / "demo")
         self.assertEqual(self.preview("codex")["state"], "blocked")
         code, out, _err = self.resolve("codex")
         self.assertEqual(code, 0)
@@ -838,16 +840,19 @@ class ExitCodeTests(ActionCase):
 
     def test_3_a_named_item_that_cannot_be_settled(self):
         self.source(servers={"change": OLD}, skills=("demo",))
+        self.skill(self.paths("codex").skills_dir / "demo")
         self.ends(
-            "codex", "--item", "demo", code=3, state="blocked", says="cannot change skills yet"
+            "codex", "--item", "demo", code=3, state="blocked", says="was not made by all-agents"
         )
         self.break_mcp("codex")
         self.ends("codex", "--item", "change", code=3, state="blocked", says="cannot be read")
 
     def test_3_one_of_two_named_items(self):
         self.source(servers={"change": OLD}, skills=("demo",))
+        self.skill(self.paths("codex").skills_dir / "demo")
         self.ends(
-            "codex", "--item", "demo", "--item", "change", code=3, state="blocked", says="yet"
+            "codex", "--item", "demo", "--item", "change", code=3, state="blocked",
+            says="was not made by all-agents",
         )
 
     def test_3_or_0_a_tool_that_is_not_active(self):

@@ -85,11 +85,126 @@ SECRET_WARNING = (
     "confirm:"
 )
 
+# Skills. `{path}` is the masked entry of a tool, `{rel}` a masked file inside a skill folder,
+# `{label}` the name of a tool and `{labels}` such names, joined.
+SKILL_NO_PROMOTE = (
+    "`resolve` does not put a skill folder of a tool over the shared one or remove a skill "
+    "from the shared config; change the shared config by hand, then run `all-agents sync`"
+)
+SKILL_NOT_OURS = (
+    "{path} was not made by all-agents, so `resolve` does not replace it; remove or rename it by "
+    "hand, then run `all-agents sync`"
+)
+SKILL_PLAIN_FOLDER = (
+    "{path} is a folder that all-agents did not make, so `resolve` never deletes or replaces it; "
+    "delete or rename it by hand, then run `all-agents sync`"
+)
+SKILL_EDITED_COPY = (
+    "{path} is a copy that all-agents made and that was edited since, so `resolve` does not delete "
+    "or replace it; keep your changes elsewhere, then delete it by hand"
+)
+SKILL_NOT_RESTORABLE = "{path} could not be put back by an undo ({why}), so it is not removed"
+SKILL_WANTED = (
+    "{labels} {read} the same entry {path} and the shared config gives it to {them}, so it is not "
+    "deleted"
+)
+SKILL_OWNED_BY_OTHER = (
+    "{labels} {read} the same entry {path}, and all-agents put it there for {them}; run "
+    "`all-agents resolve --tool {tool}` for it instead"
+)
+SKILL_INTO_SHARED = (
+    "{path} leads into the shared config folder, so `resolve` does not change it; point the link "
+    "elsewhere"
+)
+SKILL_SHARED_FOLDER = (
+    "the skills folder of the shared config is a link that leads out of it, so `resolve` does not "
+    "write there"
+)
+SKILL_EXISTS_SHARED = (
+    "the shared config has a folder named {name} already (perhaps in other upper or lower case), "
+    "so it cannot get a second one; rename one of them"
+)
+SKILL_DANGLING = "{path} leads to a folder that does not exist"
+SKILL_NO_SKILL_MD = (
+    "{path} has no SKILL.md file at its top, so it is no skill the shared config can hold"
+)
+SKILL_LINK_INSIDE = (
+    "{rel} inside the skill is a link, junction or other reparse point (such as a cloud "
+    "placeholder); `resolve` does not follow it, so replace it by a real file or folder, or "
+    "remove it"
+)
+SKILL_SPECIAL = "{rel} inside the skill is not a regular file or folder"
+SKILL_SECRET_FILE = (
+    "{rel} is a kind of file that often holds secrets ({what}), so the skill is not copied; move "
+    "it out of the skill folder, then try again"
+)
+SKILL_BAD_NAME = "{rel} has a name that cannot be copied safely"
+SKILL_CASE = (
+    "{rel} and {other} differ only in upper or lower case, so they would be one file on Windows "
+    "and macOS"
+)
+_SMALLER = "; the shared config takes smaller skills only"
+SKILL_TOO_MANY = "the skill has more than 400 files" + _SMALLER
+SKILL_TOO_MANY_FOLDERS = "the skill has more than 400 folders" + _SMALLER
+SKILL_WRONG_CASE = "{path} has {name}, but tools need SKILL.md exactly"
+SKILL_CHANGED = "{rel} changed while it was read; try again"
+SKILL_TOO_BIG = "the skill is larger than 16 MiB" + _SMALLER
+SKILL_FILE_TOO_BIG = "{rel} is larger than 4 MiB" + _SMALLER
+SKILL_TOO_DEEP = "{rel} is more than 16 folders deep" + _SMALLER
+SKILL_UNREADABLE = "{rel} cannot be read ({error})"
+SKILL_SECRET = (
+    "{rel} line {n} looks like it holds a real secret ({what}); remove it or put it in an "
+    "environment variable, then try again"
+)
+SKILL_SECRET_IN_FILE = (
+    "the file {rel} holds what looks like a real secret ({what}); remove the file, then try again"
+)
+KEEPS_FOLDER = (
+    "{label} keeps its own folder {path}; all-agents does not replace it. To use the shared copy "
+    "there, remove that folder by hand, then run `all-agents sync`"
+)
+SAME_ENTRY_GET = "{labels} {read} the same folder {path}, so {they} {get} this skill too."
+SAME_ENTRY_LOSE = "{labels} {read} the same folder {path}, so {they} {lose} this skill too."
+# A tool with a skills manifest reads a skills folder of its own too.
+SKILL_NATIVE = (
+    "{path} is in the folder that {label} reads by itself, where all-agents writes nothing; remove "
+    "it by hand, then run `all-agents sync`"
+)
+SKILL_USER_ENTRY = (
+    "{path} is listed by a manifest entry that all-agents did not write (it has other settings or "
+    "names a folder of skills), so it is not changed; remove it by hand, then run "
+    "`all-agents sync`"
+)
+SKILL_MANY = "{label} lists more than one folder for this skill ({paths}); keep one of them"
+#: Said of a skill entry that is not simply a folder of one tool.
+SKILL_LINK = "{file} is a link to {real}; only the link changes, never the folder it leads to."
+SKILL_SAME = "The same folder is read by {tools}."
+
 _LONE_CR = re.compile(r"\r(?!\n)")
 _TEXT_CHOICES = {
     State.LOCAL_ONLY: (Choice.IMPORT,),
     State.SHARED_ONLY: (Choice.APPLY_SHARED,),
     State.DIFFERENT: (Choice.APPLY_SHARED, Choice.PROMOTE),
+}
+def about_tools(template: str, labels: Sequence[str], **values: str) -> str:
+    """`template` filled in about the tools `labels`, with words that agree with their number."""
+    one = len(labels) == 1
+    return template.format(
+        labels=", ".join(labels),
+        read="reads" if one else "read",
+        use="uses" if one else "use",
+        they="it" if one else "they",
+        them="that tool" if one else "them",
+        get="gets" if one else "get",
+        lose="loses" if one else "lose",
+        **values,
+    )
+
+
+_SKILL_CHOICES = {
+    State.LOCAL_ONLY: (Choice.IMPORT, Choice.DELETE_LOCAL),
+    State.SHARED_ONLY: (Choice.INSTALL,),
+    State.DIFFERENT: (Choice.APPLY_SHARED,),
 }
 
 
@@ -99,8 +214,10 @@ def choices_for(record: Record) -> tuple[Choice, ...]:
         return ()
     if record.kind is Kind.INSTRUCTIONS:  # never deleted, also not when all-agents wrote them
         return _TEXT_CHOICES.get(record.state, ())
-    if record.kind is not Kind.MCP:
-        return ()
+    if record.kind is Kind.SKILLS:
+        if record.state is State.DIFFERENT and not record.owned:
+            return ()  # what a person made under this name is never replaced
+        return _SKILL_CHOICES.get(record.state, ())
     if record.state is State.LOCAL_ONLY:
         first = Choice.APPLY_SHARED if record.owned else Choice.DELETE_LOCAL
         return (first, Choice.IMPORT)
@@ -111,15 +228,13 @@ def choices_for(record: Record) -> tuple[Choice, ...]:
     return ()
 
 
-def why_no_choice(record: Record) -> tuple[str, ...]:
-    """The reasons for a person when `choices_for` has nothing for an item."""
-    if record.kind not in (Kind.MCP, Kind.INSTRUCTIONS):
-        return (
-            f"`resolve` cannot change {record.kind.value} yet, only MCP servers and instructions; "
-            "change it by hand, then run `all-agents sync`",
-        )
+def why_no_choice(record: Record, file: str = "") -> tuple[str, ...]:
+    """The reasons for a person when `choices_for` has nothing for an item. `file` is the masked
+    entry of a skill in the tool."""
     if record.state is State.UNREADABLE:
         return (*record.blockers, UNREADABLE)
+    if record.kind is Kind.SKILLS and record.state is State.DIFFERENT and not record.owned:
+        return (SKILL_NOT_OURS.format(path=file),)
     return record.blockers
 
 
@@ -157,11 +272,13 @@ SAME_FILE = "The same file holds the instructions of {tools}, so they change too
 
 @dataclass(frozen=True)
 class Link:
-    """What a write to the instructions file of a tool also reaches. Both paths are masked."""
+    """What a write to the instructions file or a skill entry of a tool also reaches. Both paths
+    are masked."""
 
     file: str
     real: str | None  # the file that changes, when `file` is reached through a link
     readers: tuple[tuple[str, str], ...]  # `(tool, label)` of the other tools with the same file
+    is_entry: bool = False  # `file` is a skill entry that is itself the link to `real`
 
 
 @dataclass(frozen=True)
@@ -222,6 +339,10 @@ def select(selectors: Iterable[str], refs: Collection[ItemRef]) -> list[ItemRef]
 
 class Refused(ValueError):
     """The version of the tool cannot go into the shared config. The message says why."""
+
+
+class Changed(Refused):
+    """What was read changed meanwhile. The next read can go well, so no action is taken away."""
 
 
 def normalized(raw: bytes, file: str) -> tuple[str, tuple[str, ...]]:

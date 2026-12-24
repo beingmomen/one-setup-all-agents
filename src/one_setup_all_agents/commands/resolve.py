@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .._core.mask import printable
+from .._core.mask import mask_name, printable
 from .._core.named import Apart
 from ..adapters import ToolAdapter, all_adapters
 from ..adapters.base import ConfigUnreadable
@@ -41,7 +42,7 @@ from ..drift.resolve import (
     select,
 )
 from ..drift.stored import entry_diff, known_values
-from ..engine import journal
+from ..engine import fsops, journal
 from ..engine.apply import apply_plan
 from ..engine.errors import (
     ApplyError,
@@ -53,9 +54,9 @@ from ..engine.errors import (
     recovery_command,
     undo_command,
 )
-from ..engine.plan import build_plan, work_lines
+from ..engine.plan import build_plan, link_consumers, work_lines
 from ..engine.preflight import show_refusals
-from ..model import Detection, ItemRef, Kind, Plan, Unsupported
+from ..model import Detection, EditFile, ItemRef, Kind, Link, Plan, Transfer, Unsupported
 from ..paths import config_dir_option, state_dir_option
 from ..reader import read_all
 from ..ui import choose, choose_many, confirm, say, say_json, warn
@@ -222,8 +223,10 @@ def _survey(
     view = views[args.tool]
     seen = observe(env, [view], plan, unfinished=False)
     records = seen.records(plan, unfinished=False)
+    items = {item.ref: item for item in seen.items}
     world = World(
-        env, adapters, detections, source, desired, views, args.tool, {i.ref: i for i in seen.items}
+        env, adapters, detections, source, desired, views, args.tool, items,
+        notify=lambda line: say(ctx, line),
     )
     settled: list[ItemRef] = []
     if args.item:
@@ -338,16 +341,34 @@ def _interactive(ctx: CommandContext, look: _Look) -> int:
             return OK
         if not batch.blockers:
             break
-        say(ctx, "These choices do not work together. " + NOTHING_WRITTEN)
+        alone = len(batch.decisions) == 1
+        head = "This choice does not work." if alone else "These choices do not work together."
+        say(ctx, f"{head} {NOTHING_WRITTEN}")
         for ref, reasons in batch.blockers.items():
             name = preview.title(_record(look, ref)) if ref else "all of them"
+            if ref in batch.refused_content:
+                name = f"{name}: {Choice.IMPORT.value} is not possible"
             say(ctx, "\n".join(f"  {name}: {reason}" for reason in reasons))
+        findings = [
+            _without_import(f) if f.record.ref in batch.refused_content else f for f in findings
+        ]
+        if look.is_selected and not all(f.choices for f in findings):
+            return BLOCKED  # as when nothing could be chosen for a named item from the start
+        findings = [f for f in findings if f.choices]
+        if not findings:
+            return OK
         say(ctx, "Choose again, or skip an item.")
     _show_preview(ctx, look, batch)
     if not confirm(ctx, "Do this?"):
         say(ctx, f"Cancelled. {NOTHING_WRITTEN}")
         return OK
     return _apply(ctx, look, batch)
+
+
+def _without_import(finding: Finding) -> Finding:
+    """`finding` once its skill was read for an `import` and refused: it is not offered again."""
+    choices = tuple(choice for choice in finding.choices if choice is not Choice.IMPORT)
+    return replace(finding, choices=choices)
 
 
 def _record(look: _Look, ref: ItemRef) -> Record:
@@ -373,7 +394,8 @@ def _choose_for_all(ctx: CommandContext, look: _Look, findings: Sequence[Finding
     """One action for all of `findings`, or None to choose one by one."""
     common = common_choices(findings)
     # the same action must also mean the same: `apply-shared` can write an item or remove it
-    if not common or len({(f.record.kind, f.record.state, f.shared) for f in findings}) > 1:
+    alike = {(f.record.kind, f.record.state, f.record.owned, f.shared) for f in findings}
+    if not common or len(alike) > 1:
         return None
     options = ["choose for each item on its own"]
     options += [preview.meaning(choice, findings[0], look.label) for choice in common]
@@ -456,8 +478,19 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
         lines = list(later.get(ref, ()))
         if decision.choice is Choice.REMOVE_SHARED:
             lines += [f"{labels[tool]}: {what}." for tool, what in world.inactive(ref.key)]
+        kept_by: tuple[str, ...] = ()
         if ref.kind is Kind.INSTRUCTIONS:
             (in_source, source_words), (in_tool, tool_words) = _text_changes(look, batch, ref)
+        elif ref.kind is Kind.SKILLS:
+            in_source, in_tool = (), ()
+            source_words = _copy_words(look, batch, ref)
+            tool_words = _entry_words(look, batch, ref)
+            kept_by = tuple(
+                labels[claim.tool]
+                for op in batch.plan.ops
+                if isinstance(op, Transfer) and ref in op.releases
+                for claim in op.claims
+            )
         else:
             in_source, source_words = _source_diff(look, batch, ref), ()
             in_tool, tool_words = _tool_diff(look, batch, ref), ()
@@ -472,7 +505,12 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
                 later=tuple(lines),
                 source_words=source_words,
                 tool_words=tool_words,
-                notes=_notes(world, ref, decision),
+                notes=(
+                    world.skill_notes(ref, decision, batch.plan)
+                    if ref.kind is Kind.SKILLS
+                    else _notes(world, ref, decision)
+                ),
+                kept_by=kept_by,
             )
         )
     gaps = [op.reason for op in batch.plan.ops if isinstance(op, Unsupported)]
@@ -499,6 +537,65 @@ def _text_changes(
         file = look.world.file_of(ref.tool)
         in_tool = preview.text_change(*batch.stored[ref], sides, _home(look), file)
     return [in_source, in_tool]
+
+
+def _copy_words(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
+    """The files that an import writes into the shared config."""
+    staged = batch.imports.get(ref)
+    if staged is None:
+        return ()
+    place = next(skill.path for skill in batch.source.skills if skill.name == ref.key)
+    files = [(report.shown_path(rel), len(data)) for rel, data, _mode in staged.files]
+    return tuple(preview.copy_lines(mask_name(ref.key), look.world.shown(place), files))
+
+
+def _entry_words(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
+    """What changes at the entry of the tool, from the steps of the plan."""
+    world, lines = look.world, []
+    for op in batch.plan.executable:
+        if ref not in (*op.claims, *op.releases):
+            continue
+        if isinstance(op, EditFile):
+            lines.append(_manifest_words(world, ref, op))
+        elif isinstance(op, Link):
+            lines += _link_words(world, op)
+    return tuple(lines)
+
+
+def _manifest_words(world: World, ref: ItemRef, op: EditFile) -> str:
+    """The change of a skills manifest. It can list one name more than once: all of those
+    entries go, so all of them are named."""
+    member = world.items[ref].member
+    listed = [] if member is None else json.loads(member)["entries"]
+    name, where = mask_name(ref.key), world.shown(op.path)
+    removed = ref in op.releases
+    if len(listed) > 1:
+        paths = ", ".join(world.shown(entry["path"]) for entry in listed)
+        what = "are removed" if removed else "are changed"
+        return f"the {len(listed)} entries for {name} in {where} {what} ({paths})"
+    verb = "removed" if removed else "changed" if listed else "added"
+    return f"the entry for {name} in {where} is {verb}"
+
+
+def _link_words(world: World, op: Link) -> list[str]:
+    path, kind = world.shown(op.link), fsops.link_kind(op.link)
+    lines, old = [], None
+    if kind == "dir":  # a copy that all-agents made: nothing else is replaced or removed
+        count = sum(len(files) for _folder, _dirs, files in os.walk(op.link))
+        gone = preview.file_count(count - 1)
+        lines.append(f"the copy at {path} ({gone}) is deleted; an undo puts it back")
+    elif kind != "absent":
+        old = world.shown(fsops.read_link(op.link))
+    if op.target is None:
+        if old is not None:
+            lines.append(
+                f"the link {path} is removed; the folder it leads to ({old}) is not touched"
+            )
+    elif old is None:
+        lines.append(f"link {path} -> {world.shown(op.target)} is made")
+    else:
+        lines.append(f"link {path} is changed from {old} to {world.shown(op.target)}")
+    return lines
 
 
 def _notes(world: World, ref: ItemRef, decision: Decision) -> tuple[str, ...]:
@@ -551,6 +648,8 @@ def _tool_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
 def _apply(ctx: CommandContext, look: _Look, batch: Batch) -> int:
     world, env = look.world, ctx.env
     observer = cli_observer(env)
+    active = [view.adapter for view in world.views.values()]
+    after = desired_all(batch.source or world.source, list(world.views))
 
     def check() -> None:
         check_source(env, world.adapters, world.desired)
@@ -564,6 +663,7 @@ def _apply(ctx: CommandContext, look: _Look, batch: Batch) -> int:
             adopt=batch.adopt,
             disown=batch.disown,
             delete_authority=batch.grants,
+            wanted_links=lambda: link_consumers(env, active, after),
             run_cli=ctx.run_cli,
             warn=lambda message: warn(ctx, message),
             observer=observer,

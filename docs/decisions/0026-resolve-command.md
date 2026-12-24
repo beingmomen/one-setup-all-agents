@@ -1,12 +1,13 @@
 # 0026: The `resolve` command
 
-Status: Accepted
+Status: Accepted, with one case added to the unowned skill `delete-local` by
+[0038](0038-plain-manifest-entry-is-a-link.md)
 
 This adds a fifth public command to [0018](0018-commands-sync-status-undo.md). It acts on the
 records of [0024](0024-drift-model-and-status.md) and writes through the engine of
 [0027](0027-engine-v1-1.md). It is implemented by #17; the disable actions come with #18 and `defer`
-with #19. Implemented so far: the command, and all actions for MCP servers and for instructions.
-Skills are listed and can only be skipped; their actions and propagation come later.
+with #19. Implemented so far: the command, and all actions for MCP servers, instructions and
+skills; propagation comes with part 17b-3.
 
 ## Context
 

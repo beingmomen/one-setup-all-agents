@@ -138,15 +138,18 @@ def _warn_quietly(ctx: CommandContext, records: Sequence[Record]) -> None:
         warn(ctx, f"drift detected ({tools(pending)}): run `all-agents sync`")
 
 
-def _checked(record: Record, world: World, plan: Plan) -> Record:
-    """`resolve` is recommended for instructions only when it has an action that works there, so
-    each one is tried as `resolve` tries it."""
-    if record.kind is not Kind.INSTRUCTIONS or record.recommendation is not Recommendation.RESOLVE:
+def _checked(record: Record, world: World, plan: Plan, seen_in: dict[str, World]) -> Record:
+    """`resolve` is recommended for instructions and skills only when it has an action that
+    works there, so each one is tried as `resolve` tries it. `seen_in` keeps the look at each
+    tool."""
+    if record.kind is Kind.MCP or record.recommendation is not Recommendation.RESOLVE:
         return record
     try:
-        seen = observe(world.env, [world.views[record.tool]], plan, unfinished=False)
-        items = {item.ref: item for item in seen.items}
-        return replace(world, tool=record.tool, items=items).finding(record).record
+        if record.tool not in seen_in:
+            seen = observe(world.env, [world.views[record.tool]], plan, unfinished=False)
+            items = {item.ref: item for item in seen.items}
+            seen_in[record.tool] = replace(world, tool=record.tool, items=items)
+        return seen_in[record.tool].finding(record).record
     except (EngineError, SourceError, ConfigUnreadable, OSError, UnicodeError, RecursionError):
         return replace(record, recommendation=Recommendation.INSPECT)  # `resolve` would stop too
 
@@ -293,8 +296,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     views = tool_views(source_config, active_adapters, readings, desired, ledger)
     shown_ids = set(only_tools or adapters_by_id)
     world = World(ctx.env, adapters_by_id, detections, source_config, desired, views, "", {})
+    seen_in: dict[str, World] = {}
     records = [
-        _checked(record, world, plan)
+        _checked(record, world, plan, seen_in)
         for record in drift_records(
             ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
         )

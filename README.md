@@ -135,7 +135,7 @@ undone operation 20261110T024601Z-3b2f (sync)
 
 `sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this.
 
-For an MCP server or the instructions, run `resolve` in a terminal and name the tool:
+Run `resolve` in a terminal and name the tool:
 
 ```bash
 all-agents resolve --tool codex
@@ -168,7 +168,19 @@ For the instructions you choose one of these:
 
 `--item` limits the run to one item, by its name or its id (repeatable). `--preview` only shows what was found, and so does a run without a terminal; `--preview --json` prints it as JSON.
 
-`resolve` cannot change skills yet. Settle a skill by hand: delete or rename the entry in the tool, list it in `skills_exclude` of that tool, and run `all-agents sync`. Then take it off that list and run `all-agents sync` once more.
+For a skill you choose one of these:
+
+| Action | What it does |
+|---|---|
+| `install` | Links a shared skill into the tool that does not have it. |
+| `apply-shared` | Points the entry that `all-agents` made at the shared skill again. |
+| `import` | Copies the skill folder of the tool into the shared config, for all tools. The tool keeps its own folder or link. |
+| `delete-local` | Removes the link, the unedited copy or the manifest entry from the tool. The folder that a link leads to is not touched. |
+| `skip` | Leaves it as it is. |
+
+`resolve` never deletes or replaces a folder that `all-agents` did not make, or a copy that was edited. It does not put a skill of a tool over a shared one, and it does not remove a skill from the shared config. Do those by hand, then run `all-agents sync`. Codex and OpenCode read one skills folder, so a change there reaches both, and the preview says so.
+
+`import` copies the files of the folder, without empty folders, and lists each one before you confirm. It is not offered for a skill with more than 400 files or 400 folders, more than 16 MiB, a file over 4 MiB or folders more than 16 deep, for a skill without a file named exactly `SKILL.md`, with a link, junction or other reparse point (such as a cloud placeholder) inside, with a file or folder name that Windows cannot hold, with a name that the shared config has already (in any upper or lower case), or with a file whose name says that it holds secrets, such as `.env` (not `.env.example`), a private key or `credentials.json`. When you choose it, the files are scanned for secrets as instructions are, and a line that looks like a real secret refuses the whole skill. A file is checked as text when it is UTF-8, or UTF-16 or UTF-32 with a byte order mark. Any other file is checked on its runs of plain ASCII text only, so a UTF-16 file without a byte order mark is in effect not checked. The check is a heuristic, so read the files yourself before you share them.
 
 To keep an MCP server or a skill in one tool only, give it a name there that the shared config never used.
 

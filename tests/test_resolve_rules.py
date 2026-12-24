@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
+from one_setup_all_agents.drift import resolve
 from one_setup_all_agents.drift.model import Record, State, item_id
 from one_setup_all_agents.drift.resolve import (
     Choice,
@@ -46,10 +47,30 @@ class ActionTests(unittest.TestCase):
             with self.subTest(state=state, owned=owned):
                 self.assertEqual(choices_for(record(state=state, owned=owned)), expected)
 
-    def test_skills_can_only_be_skipped_and_say_so(self):
-        for state in State:
-            self.assertEqual(choices_for(record(Kind.SKILLS, state)), ())
-        self.assertIn("cannot change skills yet", why_no_choice(record(Kind.SKILLS))[0])
+    def test_words_agree_with_the_number_of_tools(self):
+        one = resolve.about_tools(resolve.SAME_ENTRY_LOSE, ["One"], path="p")
+        self.assertEqual(one, "One reads the same folder p, so it loses this skill too.")
+        two = resolve.about_tools(resolve.SAME_ENTRY_GET, ["One", "Two"], path="p")
+        self.assertEqual(two, "One, Two read the same folder p, so they get this skill too.")
+        wanted = resolve.about_tools(resolve.SKILL_WANTED, ["One", "Two"], path="p")
+        self.assertIn("gives it to them", wanted)
+
+    def test_the_actions_of_skills(self):
+        offered = {
+            (State.LOCAL_ONLY, False): (Choice.IMPORT, Choice.DELETE_LOCAL),
+            (State.LOCAL_ONLY, True): (Choice.IMPORT, Choice.DELETE_LOCAL),
+            (State.SHARED_ONLY, False): (Choice.INSTALL,),
+            (State.SHARED_ONLY, True): (Choice.INSTALL,),
+            (State.DIFFERENT, True): (Choice.APPLY_SHARED,),
+            (State.DIFFERENT, False): (),
+            (State.UNREADABLE, None): (),
+        }
+        for (state, owned), expected in offered.items():
+            with self.subTest(state=state, owned=owned):
+                row = record(Kind.SKILLS, state, owned=owned)
+                self.assertEqual(choices_for(row), expected)
+        row = record(Kind.SKILLS, State.DIFFERENT, owned=False)
+        self.assertIn("demo-path was not made by all-agents", why_no_choice(row, "demo-path")[0])
 
     def test_the_actions_of_instructions(self):
         offered = {
