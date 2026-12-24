@@ -106,7 +106,7 @@ _HIDDEN_DIR = '"<your state directory>"'
 
 def state_dir_option(env: Env) -> str:
     """` --state-dir "..."` for a command to copy, or nothing when `env` uses the default directory
-    (docs/decisions/0027).
+    (docs/decisions/0027) and `ALL_AGENTS_STATE_DIR` does not send that command to another one.
 
     The home folder is shown as `~`, which the flag expands itself. A path that could not be copied
     from the output (it would be masked, or a shell would change it) is a marked placeholder.
@@ -114,9 +114,12 @@ def state_dir_option(env: Env) -> str:
     unset = {k: v for k, v in env.environ.items() if k.upper() != ENV_STATE_DIR}
     actual = os.path.abspath(env.state_dir)
     default = os.path.abspath(state_dir(unset, env.platform, env.home))
-    if os.path.normcase(actual) == os.path.normcase(default):
+    without = state_dir(env.environ, env.platform, env.home)  # not from where a relative one leads
+    if {os.path.normcase(p) for p in (actual, default, without)} == {os.path.normcase(actual)}:
         return ""
     text = mask_home(actual, env)
+    if env.platform == "windows" and text.startswith("\\\\"):
+        text = text.replace("\\", "/")  # Git Bash takes one of two backslashes away, also in quotes
     if env.platform == "windows":
         quoted = None if _WINDOWS_SPECIAL & set(text) or text.endswith("\\") else f'"{text}"'
     else:

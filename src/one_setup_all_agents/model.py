@@ -475,6 +475,10 @@ class DeleteAuthority:
 
     It is no ownership: the item is not claimed, and an undo brings it back unowned. It gives no
     right to replace or edit an item (docs/decisions/0027).
+
+    A command or a link that uses it claims nothing. An `EditFile` can install another member in the
+    same write. The engine cannot look into its transform: that it changes only the members in
+    `claims` and `releases` is a duty of the adapter that made it (docs/decisions/0008).
     """
 
     ref: ItemRef

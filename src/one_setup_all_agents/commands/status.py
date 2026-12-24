@@ -18,7 +18,7 @@ from ..detect import detect_all, mask_home, render_detections
 from ..drift import report
 from ..drift.model import Record, State
 from ..engine import journal
-from ..engine.errors import recovery_command
+from ..engine.errors import PlanError, recovery_command
 from ..engine.plan import build_plan
 from ..engine.preflight import show_refusals
 from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
@@ -271,7 +271,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         plan = build_plan(ctx.env, active_adapters, desired) if active_adapters else Plan()
         plan = show_refusals(ctx.env, plan)
         ledger = journal.owned(ctx.env.state_dir)
-    except journal.JournalError as exc:
+    except (journal.JournalError, PlanError) as exc:
         return report_error(exc)
 
     views = {

@@ -61,6 +61,18 @@ def problem(
     return None if now == baseline else CHANGED
 
 
+def holds(observer: CliObserver | None, ref: ItemRef, baseline: object) -> bool:
+    """Is it proven that `ref` is in the tool as its baseline says?"""
+    if observer is None:
+        return False
+    try:
+        member = observer.member(ref)
+        seen = Observation(member, observer.view(ref, member, None))
+        return problem(baseline, seen, lambda basis: observer.local(ref, member, basis)) is None
+    except Exception:
+        return False
+
+
 def origin(baseline: object, view: OwnedView) -> str:
     """Which side moved away from the baseline: `local`, `shared`, `both` or `unknown` (0024)."""
     local, shared = record(view.basis, view.local), record(view.basis, view.desired)

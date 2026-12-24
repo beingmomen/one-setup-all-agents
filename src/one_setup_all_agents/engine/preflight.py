@@ -14,6 +14,7 @@ the current state. Everything here is read-only and refuses with `PlanError`.
 from __future__ import annotations
 
 import os
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -269,6 +270,17 @@ def _check_records(op: RecordBaseline, plan: Plan, observer: clistep.CliObserver
             raise PlanError(f"an item of {ref.tool} changed since it was planned; {AGAIN}")
 
 
+def check_adopted(
+    adopt: Iterable[ItemRef], plan: Plan, observer: clistep.CliObserver | None
+) -> None:
+    """What `init` showed is what it takes over."""
+    for ref in adopt:
+        shown = plan.observed.get(ref)
+        if shown is not None and shown.member is not UNKNOWN:
+            if clistep.observe(observer, ref).member != shown.member:
+                raise PlanError(f"an item of {ref.tool} changed since it was planned; {AGAIN}")
+
+
 def _is_removal(op: Op, ref: ItemRef) -> bool:
     if ref not in op.releases:
         return False
@@ -320,6 +332,13 @@ def _check_grants(
                 f"the permission to delete '{mask_name(ref.key)}' of {ref.tool} needs exactly one "
                 "step, which removes it; nothing was written"
             )
+        # An edit of a file can install another member, which the adapter declares (0008). A command
+        # and a link act on one entry, so there the other claim would have no effect of its own.
+        if using[0].claims and not isinstance(using[0], EditFile):
+            raise PlanError(
+                f"the step that deletes '{mask_name(ref.key)}' of {ref.tool} claims another item "
+                "too; nothing was written"
+            )
         check_grant(grant, using[0], owned, observer, now)
 
 
@@ -328,10 +347,14 @@ def owners(
 ) -> list[ItemRef]:
     """The recorded owners of the entry at `op.link`, also tools that are disabled or not selected.
     A tool whose skills folder is not known counts as one."""
-    here, name = fsops.entry_key(op.link), Path(op.link).name
+
+    def folded(name: str) -> str:  # to look up only the places that can be the same one
+        return unicodedata.normalize("NFD", name).casefold()
+
+    here, name = fsops.entry_key(op.link), folded(Path(op.link).name)
     found = []
     for tool, kind, key in sorted(owned):
-        if kind == Kind.SKILLS.value and key == name:
+        if kind == Kind.SKILLS.value and folded(key) == name:
             ref = ItemRef(tool, Kind.SKILLS, key)
             folder = clistep.storage(observer, ref)
             if folder is None or fsops.entry_key(folder / key) == here:
@@ -377,11 +400,7 @@ def check_batch(
                 plan.baselines.get(item) != now_baselines.get(item)
             ):
                 raise PlanError(f"the ledger changed for an item of {item[0]}; {AGAIN}")
-    for ref in adopt:  # what `init` showed is what it takes over
-        shown = plan.observed.get(ref)
-        if shown is not None and shown.member is not UNKNOWN:
-            if clistep.observe(observer, ref).member != shown.member:
-                raise PlanError(f"an item of {ref.tool} changed since it was planned; {AGAIN}")
+    check_adopted(adopt, plan, observer)
     if set(disown) & {*touched, *adopt}:
         raise PlanError("an item cannot be given up and changed in one run; nothing was written")
     has_links = any(isinstance(op, (Link, Transfer)) for op in ops)

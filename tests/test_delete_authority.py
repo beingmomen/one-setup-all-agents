@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import unicodedata
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -132,6 +133,19 @@ class CommandTests(GrantCase):
         self.refused("two permissions", self.op, delete_authority=[self.permit, self.permit])
         self.refused(says, self.op, delete_authority=[replace(self.permit, ref=OTHER)])
 
+    def test_a_command_that_claims_another_item(self):
+        """The command removes one item, so nobody made the other one ours."""
+        for refs in ((OTHER,), (ITEM, OTHER)):
+            op = replace(self.op, claims=refs)
+            self.refused("", op, delete_authority=[self.permit])
+        op = replace(self.op, claims=(OTHER,))
+        self.refused("claims another item too", op, delete_authority=[self.permit])
+
+    def test_a_command_that_releases_another_item(self):
+        """Only the granted item, or one that all-agents owns."""
+        op = replace(self.op, releases=(ITEM, OTHER))
+        self.refused("that all-agents does not own", op, delete_authority=[self.permit])
+
     def test_it_covers_no_other_item(self):
         more = self.fake.step(
             ["tool", "remove", "other"],
@@ -205,6 +219,12 @@ class FileTests(GrantCase):
     def test_without_the_permission(self):
         self.refused("that all-agents does not own", self.edit("item"))
 
+    def test_a_write_that_installs_another_item_as_well(self):
+        """What it changes besides the declared items is a duty of its adapter (ADR 0008)."""
+        op = replace(self.edit("item"), claims=(OTHER,))
+        self.apply(op, delete_authority=[self.grant(op, ITEM)])
+        self.assertEqual(self.owned(), {("example", "mcp", "other")})
+
     def test_a_step_that_claims_the_item_as_well(self):
         op = replace(self.edit("item"), claims=(ITEM,))
         permit = self.grant(op, ITEM)
@@ -259,6 +279,48 @@ class LinkTests(GrantCase):
         self.refused(says, op, **{**self.permit, "wanted_links": lambda: [want]})
         journal.set_owned(self.state, "opencode", "skills", ["demo"])  # also a tool that is off
         self.refused(says, self.op, **self.permit)
+
+    def test_a_link_that_claims_another_item(self):
+        other = ItemRef("codex", Kind.SKILLS, "other")
+        op = replace(self.op, claims=(other,))
+        self.refused("claims another item too", op, **self.permit)
+        op = replace(self.op, releases=(SKILL, other))
+        self.refused("does not record it as owned", op, **self.permit)
+
+    def test_an_owner_that_writes_the_name_in_another_way(self):
+        """The place on disk decides, not the spelling: another tool owns this very entry."""
+        spellings = ["DEMO"] if self.entry.with_name("DEMO").exists() else []
+        for name in spellings:
+            with self.subTest(name=name):
+                journal.set_owned(self.state, "opencode", "skills", [name])
+                self.refused("another tool uses ", self.op, **self.permit)
+        journal.set_owned(self.state, "opencode", "skills", ["demo-2"])  # another place
+        self.apply(self.op, **self.permit)
+        self.assertFalse(self.entry.exists())
+
+    def test_an_owner_that_writes_an_accent_in_another_way(self):
+        """macOS finds one entry by both ways to write the letter."""
+        one, two = "caf\u00e9", "cafe\u0301"
+        real = fsops.entry_key
+
+        def entry_key(path):
+            return real(path.with_name(unicodedata.normalize("NFD", path.name)))
+
+        op = replace(self.op, link=self.entry.with_name(one))
+        with mock.patch.object(preflight.fsops, "entry_key", entry_key):
+            found = preflight.owners(op, {("opencode", "skills", two)}, self.observer)
+        self.assertEqual(found, [replace(SAME_SKILL, key=two)])
+
+    def test_an_owner_whose_name_differs_only_in_case_on_a_disk_that_tells_them_apart(self):
+        real = fsops.entry_key
+
+        def entry_key(path):  # as on a disk where `demo` and `DEMO` are two entries
+            return f"{real(path)}|{path.name}"
+
+        journal.set_owned(self.state, "opencode", "skills", ["DEMO"])
+        with mock.patch.object(preflight.fsops, "entry_key", entry_key):
+            owned = self.owned()
+            self.assertEqual(preflight.owners(self.op, owned, self.observer), [])
 
     def test_a_tool_that_wants_the_link_after_the_operation_was_opened(self):
         want = WantedLink(self.entry, self.target, SAME_SKILL)

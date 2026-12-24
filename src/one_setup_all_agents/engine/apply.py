@@ -53,6 +53,7 @@ from . import backup, baseline, clistep, fsops, journal, links, preflight
 from .atomic import atomic_write, resolve_target
 from .errors import (
     ApplyError,
+    BackupError,
     EngineError,
     NotLaunchedError,
     OpenOperationError,
@@ -130,6 +131,8 @@ class _Run:
         self.owned = {*tables[journal.OWNED], *map(_triple, adopt)}
         self.changed: dict[ItemRef, None] = {}  # the items whose baseline can be another one now
         self.emptied: list[ItemRef] = []  # every recorded owner of an entry that was removed
+        self.remade: dict[ItemRef, object] = {}  # their new records, for an entry that was made
+        self.records: list[tuple[ItemRef, str, str]] = []  # what `RecordBaseline` ops record
 
     # -- shared pieces ---------------------------------------------------------------------
 
@@ -176,7 +179,7 @@ class _Run:
             now = links.by_place(self.wanted_links()) if asks else None
             preflight.check_grant(grant, op, self.owned, self.observer, now)
         if isinstance(op, RecordBaseline):
-            self.changed.update(dict.fromkeys(op.refs))
+            self.records += op.records  # checked where they take effect, in `_baselines`
         elif isinstance(op, Transfer):
             self._check_place(op, place)
             links.check_transfer(op, self.owned)
@@ -184,9 +187,15 @@ class _Run:
         elif isinstance(op, EditFile):
             self._edit(op, place)
         elif isinstance(op, Link):
+            owners = preflight.owners(op, self.owned, self.observer)
             if op.target is None:
-                self.emptied += preflight.owners(op, self.owned, self.observer)
-            self._link(op, place)
+                self.emptied += owners
+                self._link(op, place)
+            else:  # a record that did not fit the old entry must not fit the new one
+                old = self.tables[journal.BASELINE]
+                fits = [r for r in owners if baseline.holds(self.observer, r, old.get(_triple(r)))]
+                self._link(op, place)
+                self._record_made(op, fits)
         else:
             self._run_cli(op, place)
         for grant in granted:
@@ -339,10 +348,28 @@ class _Run:
         self.left[op.subject] = seen.state
         self._done(entry, op)
 
+    def _record_made(self, op: Link, owners: Iterable[ItemRef]) -> None:
+        """What `owners` have now is what this run made, unless somebody was faster."""
+        seen = {ref: self._local_record(ref, None) for ref in owners}
+        try:
+            now = backup.describe(Path(op.link))
+        except (BackupError, OSError):  # somebody's own folder, for example
+            return
+        if backup.states_match(now, self.op.entries[-1]["after"]):
+            self.remade.update(seen)
+
+    def _local_record(self, ref: ItemRef, wanted: ItemValue | None) -> dict[str, str] | None:
+        """The record of the item as the tool holds it now, also when it is not as wanted."""
+        view = clistep.look(self.observer, ref, wanted)
+        return None if view is None else baseline.record(view.basis, view.local)
+
     # -- the end of a successful run ---------------------------------------------------------
 
     def _baselines(self, wanted: Mapping[ItemRef, ItemValue]) -> dict[journal.Triple, object]:
-        """The baselines of all owned items: of the changed ones as the tools hold them now."""
+        """The baselines of all owned items: of the changed ones as the tools hold them now.
+
+        `PlanError` when an item is not as it was confirmed any more.
+        """
         before = self.tables[journal.BASELINE]
         rows = {item: before[item] for item in before.keys() & self.owned}
         for ref in self.changed:
@@ -353,6 +380,18 @@ class _Run:
             now = baseline.observed(self.observer, ref, None)
             if now is not None and _triple(ref) in self.owned:
                 rows[_triple(ref)] = now
+        for ref, made in self.remade.items():  # it can own an entry that was made for other tools
+            if made is not None and ref not in self.changed and _triple(ref) in self.owned:
+                rows[_triple(ref)] = made
+        for ref, basis, state in self.records:  # agreed when the run began, so still true if equal
+            if self._local_record(ref, wanted.get(ref)) == {"basis": basis, "view": state}:
+                rows[_triple(ref)] = {"basis": basis, "view": state}
+            elif not self.op.entries:
+                raise PlanError(f"an item of {ref.tool} changed since it was planned")
+            # Else the earlier record stays. The run itself can have moved the item, in a file or a
+            # folder that tools share, and then it would fail every time. An edit is a conflict in
+            # the next run, because it does not fit the earlier record either.
+        preflight.check_adopted(self.adopt, self.plan, self.observer)
         for ref in self.adopt:
             view = clistep.look(self.observer, ref, wanted.get(ref))
             # The person agreed that `sync` may replace what is there now: a text that differs, or a

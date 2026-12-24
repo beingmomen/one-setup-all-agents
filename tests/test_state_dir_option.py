@@ -5,6 +5,8 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -105,6 +107,49 @@ class HintTests(OptionCase):
         _program, *argv = split(undo_command(env, "--force"))
         del self.environ["ALL_AGENTS_STATE_DIR"]  # another terminal does not have it
         self.assertEqual(self.context_env(*argv).state_dir, env.state_dir)
+
+    def test_the_default_directory_is_named_when_the_variable_leads_elsewhere(self):
+        default = self.context_env("status").state_dir
+        for elsewhere in (str(self.root / "elsewhere"), "relative"):
+            with self.subTest(elsewhere=elsewhere):
+                self.environ["ALL_AGENTS_STATE_DIR"] = elsewhere
+                env = self.context_env("--state-dir", str(default), "status")
+                _program, *argv = split(undo_command(env))
+                self.assertEqual(self.context_env(*argv).state_dir, default)
+
+    def test_a_relative_variable_that_leads_to_the_default_only_from_here(self):
+        default = self.context_env("status").state_dir
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        self.environ["ALL_AGENTS_STATE_DIR"] = os.path.relpath(default, self.root)
+        self.assertIn("--state-dir", undo_command(self.context_env("status")))
+
+    @unittest.skipUnless(WINDOWS, "a network path of Windows")
+    def test_a_network_path_reaches_the_program_in_every_shell(self):
+        """Git Bash takes one backslash away from `\\\\server`, also between quotes."""
+        env = self.context_env("status")
+        shells = {
+            "cmd": lambda line: f'cmd.exe /d /s /c "{line}"',
+            "powershell": lambda line: ["powershell", "-NoProfile", "-Command", f"& {line}"],
+            "pwsh": lambda line: ["pwsh", "-NoProfile", "-Command", f"& {line}"],
+        }
+        bash = Path(os.environ.get("ProgramFiles", "C:/Program Files"), "Git", "bin", "bash.exe")
+        script = self.write(self.root / "show.py", b"import sys\nprint(ascii(sys.argv[1:]))\n")
+        for name in (r"\\srv\share\state", r"\\srv\share\it is (1) & more"):
+            hint = state_dir_option(replace(env, state_dir=Path(name)))
+            self.assertNotIn(PLACEHOLDER, hint)
+            _flag, text = split(hint)
+            self.assertEqual(self.context_env("--state-dir", text, "status").state_dir, Path(name))
+            line = f'"{sys.executable}" "{script}"{hint}'
+            commands = {shell: make(line) for shell, make in shells.items() if shutil.which(shell)}
+            if bash.is_file():
+                commands["bash"] = [str(bash), "-c", line]
+            for shell, command in commands.items():
+                with self.subTest(name=name, shell=shell):
+                    done = subprocess.run(
+                        command, capture_output=True, text=True, timeout=60, check=False
+                    )
+                    self.assertEqual(done.stdout.strip(), ascii(["--state-dir", text]), done.stderr)
 
     def test_the_home_folder_is_not_shown(self):
         env = self.context_env("--state-dir", str(self.home / "my state"), "status")

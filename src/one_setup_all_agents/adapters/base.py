@@ -63,7 +63,7 @@ from ..model import (
     VersionProbe,
     WantedLink,
 )
-from ._common import parse_version, whole_file_view
+from ._common import followed_skill_side, parse_version, whole_file_view
 
 
 class ConfigUnreadable(ValueError):
@@ -197,13 +197,17 @@ class ToolAdapter(ABC):
         does not know, and also when the item holds a value that only the present rule covers: that
         value was never recorded, so somebody else set it.
 
-        Default: only a rule that `owned_view` uses for an item that nobody wants. An adapter whose
-        set of fields depends on the wanted value overrides it.
+        Default: only a rule that `owned_view` uses for an item that nobody wants, and the first
+        rules for linked skills. An adapter whose set of fields depends on the wanted value
+        overrides it.
         """
         if member is None:
             return None  # absent is absent by every rule
         view = self.owned_view(env, scope, kind, key, member=member, desired=None)
-        return view.local if view.basis == basis else UNKNOWN
+        if view.basis == basis:
+            return view.local
+        folder = self.paths(env, scope).skills_dir if kind is Kind.SKILLS else None
+        return UNKNOWN if folder is None else followed_skill_side(member, basis, folder / key)
 
     # -- planning (pure: no writes) ----------------------------------------
 

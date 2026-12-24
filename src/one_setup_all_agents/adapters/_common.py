@@ -396,30 +396,77 @@ def entry_view(
 def linked_skill_view(
     member: bytes | None | Unknown, desired: SkillRef | None, dest: Path
 ) -> OwnedView:
-    """The two sides of a skill that `plan_skill_links` puts at `dest`, by the rule of
-    `SkillState.matches`: a link by where it leads, a marked copy by its source and its content."""
+    """The two sides of a skill that `plan_skill_links` puts at `dest`: a link by its target, a
+    marked copy by its source and its content.
+
+    The local side is only what the entry itself says. The shared skill can be a link as well, and
+    when that one changes, nobody changed the tool. What counts as equal is the rule of
+    `SkillState.matches`, which follows every link: an entry that leads to the wanted folder in
+    another way has it as its wanted side too.
+    """
     entry = json.loads(member) if isinstance(member, bytes) else {}
     kind = entry.get("kind")
     if kind == "copy":
         marker = entry["marker"]
-        local = _copy_side(marker["source"], marker["tree_sha256"], dest)
-        wanted = None if desired is None else _copy_side(desired.path, None, desired.path)
-        return OwnedView("skills/copy/1", local, wanted)
+        source = marker["source"]
+        local = _copy_side(_as_written(source), marker["tree_sha256"], dest)
+        wanted = None
+        if desired is not None:
+            wanted = _copy_side(_wanted_target(desired, source, source), None, desired.path)
+        return OwnedView("skills/copy/2", local, wanted)
+    target = None
     if kind in ("symlink", "junction"):
-        local = json_bytes({"target": fsops.resolved(dest)})
+        target = os.path.join(dest.parent, entry["target"])  # a symlink can be relative
+        local = json_bytes({"target": _as_written(target)})
     else:
         local = member
-    wanted = None if desired is None else json_bytes({"target": fsops.resolved(desired.path)})
-    return OwnedView("skills/link/1", local, wanted)
+    wanted = None
+    if desired is not None:
+        # `dest` and not `target`: below a linked folder, `..` in a relative target can count from
+        # another place than `dest.parent`, and only the file system knows which
+        wanted = json_bytes({"target": _wanted_target(desired, target, dest)})
+    return OwnedView("skills/link/2", local, wanted)
 
 
-def _copy_side(source: str | Path, marked: str | None, tree: Path) -> bytes | Unknown:
+def _as_written(path: str | Path) -> str:
+    return os.path.normcase(str(path))
+
+
+def _wanted_target(desired: SkillRef, stored: str | None, entry: str | Path) -> str:
+    """The wanted folder, in the words of the entry (`stored`) when `entry` leads there already."""
+    if stored is not None and fsops.resolved(entry) == fsops.resolved(desired.path):
+        return _as_written(stored)
+    return _as_written(os.path.abspath(desired.path))
+
+
+def followed_skill_side(
+    member: bytes | None | Unknown, basis: str, dest: Path
+) -> bytes | None | Unknown:
+    """The local side of `linked_skill_view` by its first rules, for the records made by them. They
+    followed every link, also those in the shared config. `UNKNOWN` for any other rule.
+
+    When such a link moved before the first `sync` with the present rules, the item is a conflict:
+    where it led before is not known.
+    """
+    entry = json.loads(member) if isinstance(member, bytes) else {}
+    kind = entry.get("kind")
+    if basis == "skills/copy/1" and kind == "copy":
+        marker = entry["marker"]
+        return _copy_side(fsops.resolved(marker["source"]), marker["tree_sha256"], dest)
+    if basis == "skills/link/1":
+        if kind in ("symlink", "junction"):
+            return json_bytes({"target": fsops.resolved(dest)})
+        return member
+    return UNKNOWN
+
+
+def _copy_side(source: str, marked: str | None, tree: Path) -> bytes | Unknown:
     """`marked` is the hash in the marker; a fresh copy (None) is marked with its own hash."""
     try:
         digest = fsops.tree_hash(tree)
     except (BackupError, OSError):
         return UNKNOWN
-    doc = {"source": fsops.resolved(source), "marker": marked or digest, "tree": digest}
+    doc = {"source": source, "marker": marked or digest, "tree": digest}
     return json_bytes(doc)
 
 

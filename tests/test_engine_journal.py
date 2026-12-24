@@ -246,6 +246,70 @@ class JournalKindAndUndoableTests(EngineCase):
         undoable = journal.list_undoable(self.state)
         self.assertEqual([o["id"] for o in undoable], [op3.id, op1.id])
 
+    def rows(self) -> dict[str, dict]:
+        return {row["id"]: row for row in journal.list_operations(self.state)}
+
+    def strip(self, *op_ids: str) -> None:
+        """The rows as the recovery of an older version wrote them."""
+        def mutate(ledger: dict) -> None:
+            for row in ledger["operations"]:
+                if row["id"] in op_ids:
+                    for name in row.keys() - {"id", "status"}:
+                        del row[name]
+
+        journal.update_ledger(self.state, mutate)
+
+    def test_an_operation_that_was_stopped_before_its_row_gets_a_whole_one(self):
+        done = journal.begin(self.state, "sync", now=CLOCK)
+        done.set_status(journal.DONE)
+        with mock.patch.object(journal, "update_ledger", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                journal.begin(self.state, "undo it", kind="undo", undoes=done.id)
+        (op_id,) = journal.find_unfinished(self.state)
+        self.assertNotIn(op_id, self.rows())
+        op = journal.load(self.state, op_id)
+        op.set_status(journal.DONE)
+        self.assertEqual(
+            self.rows()[op_id],
+            {
+                "id": op_id,
+                "status": "done",
+                "label": "undo it",
+                "created": op.data["created"],
+                "kind": "undo",
+                "undoes": done.id,
+            },
+        )
+        self.assertEqual([row["id"] for row in journal.list_undoable(self.state)], [done.id])
+
+    def test_a_pinned_operation_keeps_its_pin_in_a_new_row(self):
+        with mock.patch.object(journal, "update_ledger", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                journal.begin(self.state, "init", pinned=True)
+        (op_id,) = journal.find_unfinished(self.state)
+        journal.load(self.state, op_id).set_status(journal.DONE)
+        self.assertIs(self.rows()[op_id]["pinned"], True)
+
+    def test_a_row_without_its_kind(self):
+        """The journal says whether it is an undo. Without a journal nobody offers it."""
+        applied = journal.begin(self.state, "sync")
+        undone = journal.begin(self.state, "undo", kind="undo", undoes=applied.id)
+        lost = journal.begin(self.state, "sync")
+        for op in (applied, undone, lost):
+            op.set_status(journal.DONE)
+        self.strip(applied.id, undone.id, lost.id)
+        journal.journal_path(self.state, lost.id).unlink()
+        self.assertEqual([row["id"] for row in journal.list_undoable(self.state)], [applied.id])
+
+    def test_prune_does_not_count_an_undo_without_its_kind_as_an_apply(self):
+        first = journal.begin(self.state, "sync")
+        first.set_status(journal.DONE)
+        undone = journal.begin(self.state, "undo", kind="undo", undoes="gone")
+        undone.set_status(journal.DONE)
+        self.strip(undone.id)
+        journal.prune(self.state, keep=1)
+        self.assertIn(first.id, self.rows())
+
 
 if __name__ == "__main__":
     unittest.main()

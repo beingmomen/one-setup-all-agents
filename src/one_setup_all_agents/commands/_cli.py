@@ -12,6 +12,7 @@ from ..adapters import get_adapter
 from ..adapters.base import ToolAdapter
 from ..engine.clistep import CliObserver
 from ..model import (
+    UNKNOWN,
     Env,
     ItemRef,
     ItemValue,
@@ -47,7 +48,26 @@ def cli_observer(env: Env, find: Callable[[str], ToolAdapter] = get_adapter) -> 
             env, Scope.GLOBAL, ref.kind, ref.key, member=stored, desired=wanted
         )
 
-    return CliObserver(storage, member, view)
+    def local(
+        ref: ItemRef, stored: bytes | None | Unknown, basis: str
+    ) -> bytes | None | Unknown:
+        adapter = find(ref.tool)
+        return adapter.local_view(
+            env, Scope.GLOBAL, ref.kind, ref.key, member=stored, basis=basis
+        )
+
+    return CliObserver(storage, member, view, local)
+
+
+def observe_tools(env: Env, adapters: Iterable[ToolAdapter]) -> dict[ItemRef, Observation]:
+    """Every stored item of these tools now, where the tool can list its items."""
+    refs = []
+    for adapter in adapters:
+        for kind in (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS):
+            keys = adapter.raw_keys(env, Scope.GLOBAL, kind)
+            if keys is not UNKNOWN:
+                refs += [ItemRef(adapter.id, kind, key) for key in sorted(keys)]
+    return observe_items(env, refs)
 
 
 def observe_items(env: Env, refs: Iterable[ItemRef]) -> dict[ItemRef, Observation]:
