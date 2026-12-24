@@ -17,7 +17,7 @@ from engine_support import EngineCase, can_make_dir_link
 from format1_support import Format1
 from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.engine.apply import apply_plan, recover_operation
-from one_setup_all_agents.engine.baseline import record
+from one_setup_all_agents.engine.baseline import holds, record
 from one_setup_all_agents.engine.errors import ApplyError, JournalError, PlanError, RevertError
 from one_setup_all_agents.engine.revert import revert_operation
 from one_setup_all_agents.engine.undo import undo
@@ -412,6 +412,40 @@ class RecordCheckTests(LedgerCase):
             self.apply(self.backfill(), observer=None)
         self.assertEqual((self.tables(), journal.list_operations(self.state)), (self.before, []))
 
+    def test_what_is_recorded_is_read_again_at_the_end_of_the_run(self):
+        """Another op of the same run took its time. Its work stays, and the item that is not as
+        it was gets no new record. The next run looks at it again."""
+        edit = self.edit()
+
+        def transform(old: bytes | None) -> bytes:
+            self.fake.put(ONE, b"other")
+            return edit.transform(old)
+
+        self.set_view(ONE, baseline(b"earlier"))
+        self.apply(replace(edit, transform=transform), self.backfill())
+        self.assertEqual(self.file.read_bytes(), b"new")
+        self.assertEqual(
+            self.tables()["baseline"],
+            {
+                triple(ONE): baseline(b"earlier"),
+                triple(TWO): baseline(b"2"),
+                triple(NEW): baseline(b"n"),
+            },
+        )
+
+    def test_an_adopted_item_that_changes_during_the_run(self):
+        shown = {ONE: Observation(b"1", OwnedView(BASIS, b"1", None))}
+        edit = self.edit()
+
+        def transform(old: bytes | None) -> bytes:
+            self.fake.put(ONE, b"other")
+            return edit.transform(old)
+
+        plan = Plan([replace(edit, transform=transform)], observed=shown, wanted=self.wanted)
+        with self.assertRaisesRegex(ApplyError, "an item of codex changed"):
+            apply_plan(self.env, plan, label="init", adopt=(ONE,), observer=self.fake.observer)
+        self.assertEqual((self.file.read_bytes(), self.tables()), (b"old", self.before))
+
     def test_a_baseline_that_changed_after_the_plan(self):
         plan = Plan(
             [self.backfill()],
@@ -498,6 +532,53 @@ class OwnedLinkTests(EngineCase):
             self.apply(edit, self.op)
         self.assertTrue(fsops.same_target(self.entry, self.other))
         self.assertEqual(journal.owned_for(self.state, "codex", "skills"), {"demo"})
+
+    def test_the_records_of_a_link_that_is_replaced(self):
+        """Only its owners get one, and none that the write itself did not bring to agreement."""
+        def member(_ref: ItemRef) -> bytes:
+            return str(fsops.read_link(self.entry)).encode()
+
+        observer = replace(self.observer, member=member, storage=lambda _ref: self.entry.parent)
+        shown = member(STAYS)
+        old = baseline(shown)
+        journal.set_owned(self.state, "opencode", "skills", ["demo"])
+        rows = {tool: {"skills": {"demo": old}} for tool in ("codex", "opencode")}
+        journal.update_ledger(self.state, lambda ledger: ledger.update(baseline=rows))
+        before = journal.tables(self.state)
+        op = Link(self.entry, self.other, "replace", claims=(STAYS,), releases=(LEAVES,))
+        seen = Observation(shown, OwnedView(BASIS, shown, None))
+        plan = Plan([op], observed={LEAVES: seen, STAYS: seen}, wanted={STAYS: "not like that"})
+        apply_plan(self.env, plan, label="sync", run_cli=self.fake, observer=observer)
+        self.assertNotEqual(member(STAYS), shown)
+        self.assertEqual(
+            journal.tables(self.state),
+            {"owned": {triple(STAYS): True}, "baseline": {triple(STAYS): old}},
+        )
+        undo(self.env, run_cli=self.fake, observer=observer)  # the journal says the same
+        self.assertEqual(journal.tables(self.state), before)
+        self.assertEqual(member(STAYS), shown)
+
+    def test_another_owner_that_cannot_be_read_afterwards_keeps_its_record(self):
+        def member(ref: ItemRef) -> object:
+            gone = ref == STAYS and fsops.same_target(self.entry, self.other)
+            return UNKNOWN if gone else b"as planned"
+
+        observer = replace(self.observer, member=member, storage=lambda _ref: self.entry.parent)
+        old = baseline(b"as planned")
+        journal.set_owned(self.state, "opencode", "skills", ["demo"])
+        rows = {tool: {"skills": {"demo": old}} for tool in ("codex", "opencode")}
+        journal.update_ledger(self.state, lambda ledger: ledger.update(baseline=rows))
+        seen = Observation(b"as planned", OwnedView(BASIS, b"as planned", None))
+        op = Link(self.entry, self.other, "replace", claims=(LEAVES,))
+        plan = Plan([op], observed={LEAVES: seen}, wanted={LEAVES: "as planned"})
+        apply_plan(self.env, plan, label="sync", run_cli=self.fake, observer=observer)
+        self.assertEqual(journal.tables(self.state)["baseline"][triple(STAYS)], old)
+
+    def test_nothing_is_proven_when_the_tool_cannot_be_asked(self):
+        broken = replace(self.observer, view=mock.Mock(side_effect=OSError))
+        self.assertTrue(holds(self.observer, LEAVES, baseline(b"as planned")))
+        for observer in (broken, None):
+            self.assertFalse(holds(observer, LEAVES, baseline(b"as planned")))
 
     def test_a_transfer_whose_folder_becomes_another_place_during_the_run(self):
         """The entry there is as wanted too, but it is not the one that was shown."""

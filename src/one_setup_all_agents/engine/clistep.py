@@ -32,6 +32,10 @@ class CliObserver:
     member: Callable[[ItemRef], bytes | None | Unknown]
     #: That member next to the wanted value, on the fields the adapter owns.
     view: Callable[[ItemRef, bytes | None | Unknown, ItemValue | None], OwnedView]
+    #: That member by the rule of an earlier record (`ToolAdapter.local_view`).
+    local: Callable[[ItemRef, bytes | None | Unknown, str], bytes | None | Unknown] = (
+        lambda _ref, _member, _basis: UNKNOWN
+    )
 
 
 @dataclass(frozen=True)

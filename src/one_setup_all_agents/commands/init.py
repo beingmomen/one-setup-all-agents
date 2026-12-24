@@ -33,7 +33,7 @@ from ..model import Detection, EditFile, ItemRef, ItemValue, Link, Observation, 
 from ..reader import read_all
 from ..snapshot import snapshot_ops
 from ..ui import confirm, say, warn
-from ._cli import cli_observer, observe_items
+from ._cli import cli_observer, observe_items, observe_tools
 from ._state import is_real_run, protect_existing_state
 
 
@@ -131,7 +131,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, f"unknown tool '{from_tool}'; valid tools: {valid}")
         return 1
 
-    # 4. read_all and print problems
+    # 4. read_all and print problems. The items are observed first: the proposal is made from this
+    # content, and an edit from while a question is open must not be recorded as agreed.
+    installed = {d.tool for d in installed_detections}
+    before = observe_tools(ctx.env, [a for a in adapters_by_id.values() if a.id in installed])
     readings = read_all(ctx.env, ADAPTERS, detections)
     for r in readings:
         for p in r.problems:
@@ -154,7 +157,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
 
-    adopted = observe_items(ctx.env, proposal.adopt)  # before the question, to check it again after
+    adopted = {ref: before[ref] for ref in proposal.adopt if ref in before}
+    adopted |= observe_items(ctx.env, [ref for ref in proposal.adopt if ref not in before])
 
     for msg in proposal.messages:
         if msg == "no instructions found":
@@ -254,6 +258,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             valid_tool_ids=installed_tool_ids,
         )
 
+    changed_meanwhile = (
+        "files changed during init, so nothing was written and nothing was taken over; "
+        "run `all-agents init` again"
+    )
     shown: set[str] = set()
 
     def _warn_once(msg: str) -> None:  # the retry below runs the engine a second time
@@ -317,13 +325,14 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                     warn(ctx, f"files changed during init: {val_exc}")
                     return 1
 
-                if _proposals_differ(proposal, retried_proposal):
-                    warn(ctx, "files changed during init")
+                # The same proposal can come from another content: a text that differs from the
+                # shared one is adopted too when the person agreed to replace it.
+                retried = observe_items(ctx.env, retried_proposal.adopt)
+                if _proposals_differ(proposal, retried_proposal) or retried != adopted:
+                    warn(ctx, changed_meanwhile)
                     return 1
 
-                op_id, final_proposal = _prepare_and_apply(
-                    retried_proposal, observe_items(ctx.env, retried_proposal.adopt)
-                )
+                op_id, final_proposal = _prepare_and_apply(retried_proposal, retried)
             else:
                 raise
     except EngineLockedError as exc:

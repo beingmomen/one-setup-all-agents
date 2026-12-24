@@ -143,6 +143,8 @@ To keep an item in one tool only, give it a name there that the shared config ne
 
 `all-agents status --details` shows both versions side by side, with secrets masked.
 
+**In an MCP server, only the fields that `all-agents` manages count as a change.** These are the fields it writes from `mcp.jsonc`. Another field that you add to such a server in the tool, for example an OAuth setting, stays while `sync` updates the server. It is no conflict either, so it does not protect the server: when the server leaves the shared config, `sync` removes the whole entry, and your field goes with it. `undo` brings both back. Claude Code is an exception for a field that its CLI does not store, for example `oauth` on a stdio server: `sync` then reports a conflict and neither updates nor removes that server (see [MCP servers](docs/mcp.md)).
+
 The same happens after an upgrade from 0.1.2 to an item that already differed from the shared config, because nothing says which side changed. To avoid it, run `all-agents sync` before you upgrade.
 
 ## Config Locations
@@ -186,7 +188,7 @@ CI runs the tests on Windows, Linux and macOS.
 
 - **Dry-run by default:** `sync` shows a detailed change plan before asking for confirmation.
 - **Checked before the first write:** After you confirm, `sync` checks the whole plan again. If the shared config, a tool's file, a link or a server changed meanwhile, it stops and writes nothing. Two changes that would meet in one file or folder are refused.
-- **Your edits are kept:** An item that somebody changed in the tool since the last `sync` is a conflict and is left alone, also when `all-agents` wrote it (see [When `sync` Leaves an Item Alone](#when-sync-leaves-an-item-alone)).
+- **Your edits are kept:** An item that somebody changed in the tool since the last `sync` is a conflict and is left alone, also when `all-agents` wrote it. In an MCP server, only the fields that `all-agents` manages count (see [When `sync` Leaves an Item Alone](#when-sync-leaves-an-item-alone)).
 - **Atomic file writes:** Config files are written using temporary siblings and atomic replacements; incomplete writes never corrupt your setup.
 - **Private permissions:** On POSIX, state directories are `0700` and journal files are created with `0600`. On Windows, the state directory gives access only to you, SYSTEM and Administrators, and inherits nothing from its parent folder; a file system without ACLs (such as exFAT) gives a warning instead. Administrators can still read the backups on every system.
 - **Automatic backups:** Every modified file is backed up before any write occurs.

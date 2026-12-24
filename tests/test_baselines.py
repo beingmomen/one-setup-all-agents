@@ -3,6 +3,7 @@
 The commands run against the four real adapters in a temporary home.
 """
 
+import io
 import json
 import os
 import shutil
@@ -13,7 +14,10 @@ import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from adapter_contract import snapshot
 from engine_support import can_make_dir_link
 from one_setup_all_agents import adapters
-from one_setup_all_agents.engine import apply, baseline, fsops, journal
+from one_setup_all_agents.cli import main
+from one_setup_all_agents.context import CommandContext
+from one_setup_all_agents.detect import ProbeResult
+from one_setup_all_agents.engine import apply, baseline, fsops, journal, plan
 from one_setup_all_agents.engine.clistep import fingerprint
 from one_setup_all_agents.model import UNKNOWN, Kind, OwnedView
 from status_support import INSTRUCTIONS_KEY, TEXT, TOOLS, StatusCase
@@ -99,6 +103,10 @@ class CommonFlowTests(BaselineCase):
         self.yes()
         self.assert_in_sync()
 
+    def test_a_tool_that_cannot_list_its_items_and_changes_while_init_asks(self):
+        with mock.patch.object(type(adapters.get_adapter("codex")), "raw_keys", return_value=UNKNOWN):
+            self.test_a_tool_that_changes_while_init_asks()
+
     def test_a_tool_that_changes_while_init_asks(self):
         """`init` takes over what it showed and nothing else."""
         self.set_commands("codex", {"mine": "user-cmd"})
@@ -112,6 +120,38 @@ class CommonFlowTests(BaselineCase):
         self.assertEqual(code, 1)
         self.assertIn("files changed during init", err)
         self.assertEqual((journal.owned_items(self.state), self.operations()), (set(), []))
+
+    def test_an_edit_while_init_asks_its_first_question(self):
+        """The proposal was made before the edit. It is refused, whatever the person answers next."""
+        for tool, text in (("codex", "core\n"), ("opencode", "core\n"), ("claude", "other\n")):
+            self.paths(tool).instructions.write_text(text, "utf-8")
+        edited, mine = self.paths("opencode").instructions, "core\nedited meanwhile\n"
+        for replace_others in "ny":
+            with self.subTest(replace_others=replace_others):
+                edited.write_text("core\n", "utf-8")
+
+                def answer(prompt: str, replace_others=replace_others) -> str:
+                    if "Choose tool" in prompt:
+                        edited.write_text(mine, "utf-8")
+                        lines = [line for line in prompt.splitlines() if "Codex" in line]
+                        return lines[0].strip()[0]
+                    return replace_others if "replace the other" in prompt else "y"
+
+                out = io.StringIO()
+                context = CommandContext(
+                    env=self.env,
+                    read_line=answer,
+                    run_cli=self.cli,
+                    probe=lambda *_args: ProbeResult(0, "1.2.3\n", ""),
+                    is_interactive=True,
+                    out=out,
+                    err=out,
+                )
+                self.assertEqual(main(["init"], context=context), 1, out.getvalue())
+                self.assertIn("nothing was taken over; run `all-agents init` again", out.getvalue())
+                self.assertEqual(edited.read_text("utf-8"), mine)
+                self.assertEqual((journal.owned_items(self.state), self.operations()), (set(), []))
+                self.assertFalse((self.env.config_dir / "config.toml").exists())
 
     def test_edit_the_shared_config_and_sync(self):
         self.first()
@@ -345,6 +385,55 @@ class ConflictTests(BaselineCase):
         self.assertTrue(fsops.same_target(entry, other))
 
 
+class EditWhilePlanningTests(BaselineCase):
+    """An open conflict makes the plan read the tool a second time. What changed since the first
+    reading was compared with nothing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.source(servers={"a": OLD, "b": OLD})
+        self.sync()
+        for tool in TOOLS:
+            self.set_commands(tool, {"a": "by-hand", "b": "old"})
+        self.source(servers={"a": NEW, "b": NEW})
+
+    def editing(self, tool: str, times: int):
+        """`b` of `tool` changes before the second reading, `times` times."""
+        real, self.tries = plan._plan_rest, 0
+
+        def rest(adapter, *args):
+            if adapter.id == tool:
+                self.tries += 1
+                if self.tries <= times:
+                    self.set_commands(tool, {"a": "by-hand", "b": f"late-{self.tries}"})
+            return real(adapter, *args)
+
+        return mock.patch.object(plan, "_plan_rest", rest)
+
+    def command(self, tool: str) -> str:
+        return adapters.get_adapter(tool).read_mcp(self.env, adapters.base.Scope.GLOBAL)["b"].command
+
+    def test_the_edit_is_a_conflict_and_stays(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool), self.editing(tool, 1):
+                out = self.yes(expect=3)
+                self.assertIn(f"{tool} mcp 'b'", out)
+                self.assertEqual(self.command(tool), "late-1")
+                self.set_commands(tool, {"a": "by-hand", "b": "new"})
+        self.assertEqual({self.command(tool) for tool in TOOLS}, {"new"})
+
+    def test_a_tool_that_never_stops_changing(self):
+        before, operations = self.baselines(), self.operations()
+        for argv in (["sync", "--yes"], ["status"], ["status", "--json"]):
+            with self.subTest(argv=argv), self.editing("codex", 99):
+                code, out, err = self.run_command(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn("the mcp items of codex keep changing", out + err)
+                self.assertEqual(self.tries, 3)
+        self.assertEqual((self.baselines(), self.operations()), (before, operations))
+        self.assertEqual(self.command("claude"), "old")
+
+
 class WayOutTests(BaselineCase):
     """What a person can do about a conflict before `resolve` exists. The docs describe these."""
 
@@ -520,6 +609,62 @@ class BackfillTests(BaselineCase):
         before = self.baselines()
         self.assertIn("Nothing to do", self.yes())
         self.assertEqual(self.baselines(), before)
+
+    def test_an_item_that_changes_when_the_operation_is_open(self):
+        """Its old content is not recorded, and no operation without an effect can be undone."""
+        self.version_1()
+        real = apply.journal.begin
+
+        def begin(*args, **kwargs):
+            operation = real(*args, **kwargs)
+            self.edit_tool("codex")
+            return operation
+
+        operations = journal.list_undoable(self.state)
+        with mock.patch.object(apply.journal, "begin", begin):
+            code, _out, err = self.run_command("sync", "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("an item of codex changed since it was planned", err)
+        self.assertEqual(self.baselines(), {})
+        self.assertEqual(self.last().status, journal.FAILED)
+        self.assertEqual(journal.find_unfinished(self.state), [])
+        self.assertEqual(journal.list_undoable(self.state), operations)
+        self.yes(expect=3)
+
+    def test_the_run_itself_changes_the_rule_of_an_item(self):
+        """OpenCode v1: without its last server the file has no layout, and `b` has another basis."""
+        off = tuple(tool for tool in TOOLS if tool != "opencode")
+        path = self.paths("opencode").mcp
+        other = {"zz": {"type": "local", "command": ["x"]}}
+        path.write_text(json.dumps({"mcp": other}), "utf-8")
+        self.source(servers={"a": OLD, "b": OLD}, off=off)
+        self.yes()
+        servers = json.loads(path.read_text("utf-8"))["mcp"]
+        path.write_text(json.dumps({"mcp": {"a": servers["a"]}}), "utf-8")
+        self.source(off=off)
+        self.yes()
+        self.assertEqual(json.loads(path.read_text("utf-8")), {"mcp": {}})
+        self.yes()
+        self.assertIn("Nothing to do", self.yes())
+
+    def test_the_run_itself_changes_a_file_that_two_tools_share(self):
+        """The text of Claude Code agrees until the run writes the one of Codex into the file."""
+        mine, codex = self.paths("claude").instructions, self.paths("codex").instructions
+        mine.unlink()
+        try:
+            os.symlink(codex, mine)
+        except OSError:
+            self.skipTest("this machine cannot create a file symlink")
+
+        def forget(ledger: dict) -> None:
+            del ledger["baseline"]["claude"]["instructions"]
+
+        journal.update_ledger(self.state, forget)
+        (self.env.config_dir / "instructions.codex.md").write_text("Only Codex.\n", "utf-8")
+        for _ in range(2):  # the two tools can never both be right, and that is a conflict
+            self.assertIn("claude", self.yes(expect=3))
+        self.assertIn("Only Codex.", codex.read_text("utf-8"))
+        self.assertNotIn(("claude", "instructions", "instructions"), self.baselines())
 
     def test_it_is_checked_again_under_the_lock(self):
         self.version_1()

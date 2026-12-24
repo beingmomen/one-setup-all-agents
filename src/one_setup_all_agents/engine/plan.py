@@ -52,6 +52,7 @@ from ..model import (
     WantedLink,
 )
 from . import baseline, fsops, journal, links, preflight
+from .errors import PlanError
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,42 @@ def _plan_rest(
     return ops + _plan_kind(adapter, env, scope, kind, rest, owned - keys)
 
 
+#: How often one kind is planned when its items keep changing meanwhile.
+_TRIES = 3
+
+
+def _plan_owned(
+    adapter: ToolAdapter,
+    env: Env,
+    scope: Scope,
+    kind: Kind,
+    state: DesiredState,
+    owned: frozenset[str],
+    baselines: Mapping[tuple[str, str, str], object],
+) -> tuple[list[Op], dict[ItemRef, Observation], dict[ItemRef, str]]:
+    """The ops of one core kind, what they were planned from, and the links that may not change.
+
+    The items that may not change are planned around, and that reads the tool a second time. What
+    was compared with the baselines must still be there then, or an edit from in between would count
+    as what `sync` itself left.
+    """
+    for _ in range(_TRIES):
+        planned = _plan_kind(adapter, env, scope, kind, state, owned)
+        seen = _observe(adapter, env, scope, kind, state, owned)
+        problems = _unproven(adapter, env, scope, planned, seen, baselines)
+        links_of = {ref for op in planned if isinstance(op, Link) for ref in _changed_refs(op)}
+        held = {ref: problems.pop(ref) for ref in links_of & problems.keys()}
+        if not problems:
+            return planned, seen, held
+        planned = _plan_rest(adapter, env, scope, kind, state, owned, planned, problems)
+        if _observe(adapter, env, scope, kind, state, owned) == seen:
+            return planned, seen, held
+    raise PlanError(
+        f"the {kind.value} items of {adapter.id} keep changing while they are compared; "
+        f"{preflight.AGAIN}"
+    )
+
+
 def _baselines_to_record(
     items: Mapping[ItemRef, Observation],
     baselines: Mapping[tuple[str, str, str], object],
@@ -323,6 +360,8 @@ def build_plan(
     work. The plan keeps what it read of the owned items (`Plan.observed`), so nobody reads them
     again.
 
+    Raises `PlanError` when the items of a tool keep changing while they are read.
+
     Pure: reads the ledger and the tools' current state, writes nothing. A second call right
     after a successful apply returns an empty plan when there are no conflicts (idempotence is
     part of the adapter contract).
@@ -343,19 +382,14 @@ def build_plan(
             if kind in _CORE_KINDS and getattr(state, kind.value) is None:
                 continue
             owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
-            planned_ops = _plan_kind(adapter, env, scope, kind, state, owned)
             if kind in _CORE_KINDS:
-                seen = _observe(adapter, env, scope, kind, state, owned)
+                planned_ops, seen, blocked = _plan_owned(
+                    adapter, env, scope, kind, state, owned, baselines
+                )
                 items.update(seen)
-                problems = _unproven(adapter, env, scope, planned_ops, seen, baselines)
-                links_of = {
-                    ref for op in planned_ops if isinstance(op, Link) for ref in _changed_refs(op)
-                }
-                held.update((ref, problems.pop(ref)) for ref in links_of & problems.keys())
-                if problems:
-                    planned_ops = _plan_rest(
-                        adapter, env, scope, kind, state, owned, planned_ops, problems
-                    )
+                held.update(blocked)
+            else:
+                planned_ops = _plan_kind(adapter, env, scope, kind, state, owned)
             if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in planned_ops):
                 planned_ops = _hold_back(planned_ops, adapter.id, kind)
             ops.extend(planned_ops)

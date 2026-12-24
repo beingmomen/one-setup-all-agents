@@ -374,13 +374,16 @@ def revert_owned(state_dir: Path, delta: dict | None) -> None:
     update_ledger(state_dir, mutate)
 
 
-def _set_index_status(ledger: dict, op_id: str, status: str, **fields) -> None:
+def _set_index_status(
+    ledger: dict, op_id: str, status: str, *, missing: Mapping[str, object] | None = None, **fields
+) -> None:
+    """Set the status and `fields` of one row. `missing`: what a row that is new holds as well."""
     for item in ledger["operations"]:
         if item["id"] == op_id:
             item["status"] = status
             item.update(fields)
             return
-    entry = {"id": op_id, "status": status}
+    entry = {"id": op_id, "status": status, **(missing or {})}
     entry.update(fields)
     ledger["operations"].append(entry)
 
@@ -398,8 +401,19 @@ def list_undoable(state_dir: Path) -> list[dict]:
     return [
         op
         for op in list_operations(state_dir)
-        if op.get("status") == DONE and op.get("kind", "apply") != "undo"
+        if op.get("status") == DONE and _is_apply(state_dir, op)
     ]
+
+
+def _is_apply(state_dir: Path, row: dict) -> bool:
+    """False for an undo. A row without its kind was written by the recovery of an older version;
+    then the journal says it, and what nobody can tell is no apply."""
+    if "kind" in row:
+        return row["kind"] != "undo"
+    try:
+        return load(state_dir, row.get("id")).kind != "undo"
+    except JournalError:
+        return False
 
 
 # -- one operation -----------------------------------------------------------------------------
@@ -474,9 +488,21 @@ class Operation:
         self.save()
         update_ledger(
             self.state_dir,
-            lambda ledger: _set_index_status(ledger, self.id, status),
+            lambda ledger: _set_index_status(ledger, self.id, status, missing=self.index_fields()),
             version=self.version,
         )
+
+    def index_fields(self) -> dict[str, object]:
+        """What the ledger index says about the operation, besides its status."""
+        fields = {
+            "label": self.label,
+            "created": self.data.get("created", ""),
+            "kind": self.kind,
+            "undoes": self.undoes,
+        }
+        if self.pinned:
+            fields["pinned"] = True
+        return fields
 
 
 def affected_pairs(pairs: Iterable[tuple[str, str]]) -> list[dict[str, str]]:
@@ -525,23 +551,9 @@ def begin(
         data["affected"] = affected_pairs(affected)
     op = Operation(state_dir, data)
     op.save()
-    fields: dict[str, object] = {
-        "label": label,
-        "created": created,
-        "kind": kind,
-        "undoes": undoes,
-    }
-    if is_pinned:
-        fields["pinned"] = True
-
     update_ledger(
         state_dir,
-        lambda ledger: _set_index_status(
-            ledger,
-            op_id,
-            OPEN,
-            **fields,
-        ),
+        lambda ledger: _set_index_status(ledger, op_id, OPEN, **op.index_fields()),
     )
     return op
 
@@ -689,7 +701,7 @@ def prune(state_dir: Path, keep: int = 20) -> list[str]:
             continue
         if not _is_terminal(state_dir, op, protected_ids):
             continue
-        if op.get("status") == DONE and op.get("kind", "apply") != "undo":
+        if op.get("status") == DONE and _is_apply(state_dir, op):
             unpinned_done_applies.append(op)
         else:
             non_done_terminals.append(op)
