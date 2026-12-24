@@ -102,6 +102,7 @@ def expand_home(text: str, home: Path) -> Path:
 #: What a double quoted text may not hold: cmd.exe or PowerShell would change it.
 _WINDOWS_SPECIAL = set('"$`%!\u201c\u201d\u201e')
 _HIDDEN_DIR = '"<your state directory>"'
+_HIDDEN_CONFIG = '"<your shared config directory>"'
 
 
 def state_dir_option(env: Env) -> str:
@@ -112,10 +113,27 @@ def state_dir_option(env: Env) -> str:
     from the output (it would be masked, or a shell would change it) is a marked placeholder.
     """
     unset = {k: v for k, v in env.environ.items() if k.upper() != ENV_STATE_DIR}
-    actual = os.path.abspath(env.state_dir)
-    default = os.path.abspath(state_dir(unset, env.platform, env.home))
-    without = state_dir(env.environ, env.platform, env.home)  # not from where a relative one leads
-    if {os.path.normcase(p) for p in (actual, default, without)} == {os.path.normcase(actual)}:
+    default = state_dir(unset, env.platform, env.home)
+    without = state_dir(env.environ, env.platform, env.home)
+    return _dir_option(env, "--state-dir", env.state_dir, default, without, _HIDDEN_DIR)
+
+
+def config_dir_option(env: Env) -> str:
+    """The same for `--config-dir`: without it the command would read another shared config."""
+    unset = {k: v for k, v in env.environ.items() if k.upper() != ENV_CONFIG_DIR}
+    default = config_dir(unset, env.platform, env.home)
+    without = config_dir(env.environ, env.platform, env.home)
+    return _dir_option(env, "--config-dir", env.config_dir, default, without, _HIDDEN_CONFIG)
+
+
+def _dir_option(
+    env: Env, flag: str, directory: Path, default: Path, without: Path, placeholder: str
+) -> str:
+    """`without`: where a command without the flag goes. It is compared as it is written, because a
+    relative one leads elsewhere from another folder."""
+    actual = os.path.abspath(directory)
+    places = (actual, os.path.abspath(default), without)
+    if {os.path.normcase(p) for p in places} == {os.path.normcase(actual)}:
         return ""
     text = mask_home(actual, env)
     if env.platform == "windows" and text.startswith("\\\\"):
@@ -126,12 +144,12 @@ def state_dir_option(env: Env) -> str:
         quoted = shlex.quote(text) if "'" not in text else None
     if (
         quoted is None
-        or mask_text(mask_fallbacks(f"--state-dir {quoted}")) != f"--state-dir {quoted}"
+        or mask_text(mask_fallbacks(f"{flag} {quoted}")) != f"{flag} {quoted}"
         or not text.isprintable()
         or os.path.normcase(expand_home(text, env.home)) != os.path.normcase(actual)
     ):
-        quoted = _HIDDEN_DIR
-    return f" --state-dir {quoted}"
+        quoted = placeholder
+    return f" {flag} {quoted}"
 
 
 def build_env(environ: Mapping[str, str] | None = None, home: Path | None = None) -> Env:

@@ -13,7 +13,8 @@ from ..model import UNKNOWN, ItemRef, ItemValue, Observation, OwnedView, Unknown
 from .clistep import CliObserver, fingerprint, is_known, look
 
 _ADVICE = (
-    "left alone. Make the tool and the shared config equal, then run `all-agents sync`"
+    "left alone. Make the tool and the shared config equal, then run `all-agents sync`; "
+    "for an MCP server, `all-agents resolve` does that"
 )
 NEVER_AGREED = (
     "it differs from the shared config, and there is no record that the two were ever equal, so it "

@@ -28,6 +28,7 @@ from .._core.mask import (
     mask_text,
     printable,
 )
+from .._core.named import Apart, mask_command
 from ..adapters.base import ToolAdapter
 from ..model import (
     EXECUTABLE_OPS,
@@ -405,6 +406,43 @@ def build_plan(
     )
 
 
+def plan_items(
+    env: Env,
+    adapter: ToolAdapter,
+    kind: Kind,
+    desired: DesiredState,
+    approved: Collection[str],
+    shown: Mapping[ItemRef, Observation],
+    *,
+    scope: Scope = Scope.GLOBAL,
+) -> Plan:
+    """The plan for the items of one tool and kind that a person decided on (docs/decisions/0026).
+
+    `approved` are the items that may be written, whether or not all-agents owns them and whatever
+    their baseline says: the person saw how they are now. `desired` holds only those of them that
+    the tool must have afterwards; the others are removed. The adapter is asked about nothing else,
+    so every other item stays as it is.
+
+    `shown` is how each chosen item was when the person decided. `PlanError` when one is not so any
+    more, because then the decision was about something else.
+    """
+    ops: list[Op] = []
+    if approved:
+        ops = _plan_kind(adapter, env, scope, kind, desired, frozenset(approved))
+        if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in ops):
+            ops = _hold_back(ops, adapter.id, kind)
+    for ref, found in shown.items():
+        if adapter.raw_member(env, scope, ref.kind, ref.key) != found.member:
+            raise PlanError(f"an item of {ref.tool} changed since it was shown; {preflight.AGAIN}")
+    tables = journal.tables(env.state_dir)
+    return Plan(
+        ops,
+        owned=frozenset(tables[journal.OWNED]),
+        baselines=tables[journal.BASELINE],
+        observed=dict(shown),
+    )
+
+
 def wanted_items(
     adapters: Iterable[ToolAdapter], desired: DesiredState | Mapping[str, DesiredState]
 ) -> dict[ItemRef, ItemValue]:
@@ -582,11 +620,11 @@ def merge_links(
 # -- rendering -----------------------------------------------------------------------------------
 
 
-def _argv(argv: Sequence[str]) -> str:
-    return shlex.join(mask_args(argv, canonical=True))
+def _argv(argv: Sequence[str], apart: Apart) -> str:
+    return shlex.join(mask_command(mask_args(argv, canonical=True), apart))
 
 
-def _describe(op: Op, number: int) -> str:
+def _describe(op: Op, number: int, apart: Apart) -> str:
     if isinstance(op, EditFile):
         how = "create" if op.expect_sha256 is None else "edit"
         tag = " [sensitive]" if op.sensitive else ""
@@ -598,8 +636,8 @@ def _describe(op: Op, number: int) -> str:
         return f"{number}. link {op.link} -> {op.target}{fallback}: {op.description}"
     if isinstance(op, RunCli):
         return (
-            f"{number}. run {_argv(op.argv)}: {op.description}\n"
-            f"     inverse: {_argv(op.inverse_argv)}"
+            f"{number}. run {_argv(op.argv, apart)}: {op.description}\n"
+            f"     inverse: {_argv(op.inverse_argv, apart)}"
         )
     if isinstance(op, Transfer):
         return f"{number}. no change on disk at {op.link}: {op.description}"
@@ -611,6 +649,12 @@ def _describe(op: Op, number: int) -> str:
             f"the shared config: {names}"
         )
     raise TypeError(f"not an executable op: {type(op).__name__}")
+
+
+def work_lines(plan: Plan) -> list[str]:
+    """Every file, link and command of `plan`, in the order they run. Not masked yet."""
+    apart = Apart()  # for all lines: an inverse can hold the value that another step replaces
+    return [_describe(op, i, apart) for i, op in enumerate(plan.work, 1)]
 
 
 def render_plan(plan: Plan) -> str:
@@ -628,7 +672,7 @@ def render_plan(plan: Plan) -> str:
     ]
     if executable:
         lines.append("To run:")
-        lines.extend(f"  {_describe(op, i)}" for i, op in enumerate(executable, 1))
+        lines.extend(f"  {line}" for line in work_lines(plan))
     if conflicts:
         lines.append("Conflicts (left alone, not changed):")
         for op in conflicts:

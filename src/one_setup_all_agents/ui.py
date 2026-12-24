@@ -66,6 +66,35 @@ def confirm(ctx: CommandContext, question: str) -> bool:
     return ans in ("y", "yes")
 
 
+def choose_many(
+    ctx: CommandContext, question: str, options: Sequence[str]
+) -> list[int] | None:
+    """Ask the user to choose any number of options from a 1-based numbered list.
+
+    Accepts numbers and ranges (`1,3` or `2-4`) and `all`. Returns None when nothing was chosen, or
+    when a part of the answer is not understood: a half-read answer must not decide anything.
+    """
+    if not ctx.is_interactive or not options:
+        return None
+    say(ctx, question)
+    for i, opt in enumerate(options, 1):
+        say(ctx, f"  {i}. {opt}")
+    answer = ctx.read_line("Numbers (for example 1,3 or 2-4), or all; Enter for none: ").strip()
+    if answer.lower() == "all":
+        return list(range(1, len(options) + 1))
+    chosen: set[int] = set()
+    for part in answer.replace(",", " ").split():
+        first, dash, last = part.partition("-")
+        ends = (first, last) if dash else (first, first)
+        if not all(end.isascii() and end.isdigit() for end in ends):
+            return None
+        low, high = (int(end) for end in ends)
+        if not 1 <= low <= high <= len(options):
+            return None
+        chosen.update(range(low, high + 1))
+    return sorted(chosen) or None
+
+
 def choose(ctx: CommandContext, question: str, options: Sequence[str]) -> int | None:
     """Ask the user to choose from a 1-based numbered list of options."""
     if not ctx.is_interactive or not options:

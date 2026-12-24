@@ -2,7 +2,7 @@
 
 **One setup for all your AI coding agents.** A shared agent config for Claude Code, Codex, OpenCode and Antigravity: write your config once, give every agent the same setup, and use one journal for recovery and undo.
 
-> **Status: pre-alpha.** The four public commands (`init`, `sync`, `status`, `undo`) are implemented with full engine safety guarantees (atomic writes, journaled operations, backups, and undo). Real-world verification against live tool environments is in progress. Do not install it expecting a finished production release.
+> **Status: pre-alpha.** The five public commands (`init`, `sync`, `status`, `resolve`, `undo`) are implemented with full engine safety guarantees (atomic writes, journaled operations, backups, and undo). Real-world verification against live tool environments is in progress. Do not install it expecting a finished production release.
 
 ## Why
 
@@ -133,11 +133,35 @@ undone operation 20261110T024601Z-3b2f (sync)
 
 ## When `sync` Leaves an Item Alone
 
-`sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this. To settle it:
+`sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this.
 
-- **Instructions or an MCP server, keep the version of the tool:** put it into the shared `instructions.md` or `mcp.jsonc`, then run `all-agents sync`.
-- **Instructions or an MCP server, keep the version of the shared config:** make the tool's version equal to it by hand, then run `all-agents sync`.
-- **A skill, or a server you want to set up again:** take it out on both sides and run `all-agents sync`. In the tool, delete or rename the entry; in the shared config, remove it, or for a skill list it in `skills_exclude` of that tool. Then put it back into the shared config and run `all-agents sync` once more.
+For an MCP server, run `resolve` in a terminal and name the tool:
+
+```bash
+all-agents resolve --tool codex
+```
+
+It lists the items that differ. For each MCP server you choose what to do:
+
+| Action | What it does |
+|---|---|
+| `apply-shared` | Replaces the version in the tool with the shared one. If the shared config does not have the server for this tool, it removes it from the tool. |
+| `promote` | Puts the version of the tool into the shared config. What the tool cannot store, such as `description`, keeps its shared value. |
+| `install` | Writes a shared server into the tool that does not have it. |
+| `import` | Adds a server that only the tool has to the shared config. |
+| `delete-local` | Deletes a server that only the tool has, and that `all-agents` did not write, from the tool. |
+| `remove-shared` | Removes a server from the shared config. It also leaves this tool if `all-agents` wrote it there. |
+| `skip` | Leaves it as it is. |
+
+Before anything is written, `resolve` shows every file and command and every value that changes (secrets masked), and asks once. Only the tool you named and the shared config are written. A change of the shared config reaches the other tools with the next `all-agents sync`, and the preview says what that will do. `all-agents undo` reverses the whole run. `apply-shared`, `delete-local` and `remove-shared` delete what the tool has; the preview shows every value and comment that goes away. `import` and `promote` are not offered when the shared config would not get the whole version, or when a value looks like a secret, and `resolve` says why.
+
+`--item` limits the run to one item, by its name or its id (repeatable). `--preview` only shows what was found, and so does a run without a terminal; `--preview --json` prints it as JSON.
+
+`resolve` cannot change instructions and skills yet. Settle these by hand:
+
+- **Instructions, keep the version of the tool:** put it into the shared `instructions.md`, then run `all-agents sync`.
+- **Instructions, keep the version of the shared config:** make the tool's version equal to it, then run `all-agents sync`.
+- **A skill:** delete or rename the entry in the tool, list it in `skills_exclude` of that tool, and run `all-agents sync`. Then take it off that list and run `all-agents sync` once more.
 
 To keep an item in one tool only, give it a name there that the shared config never used.
 
@@ -212,7 +236,7 @@ CI runs the tests on Windows, Linux and macOS.
 
 ## Roadmap
 
-- **v0.1**: The four public commands (`init`, `sync`, `status`, `undo`), global scope, for instructions, MCP servers, and skills.
+- **v0.1**: The five public commands (`init`, `sync`, `status`, `resolve`, `undo`), global scope, for instructions, MCP servers, and skills.
 - **v0.2**: Project scope, including safety and permissions for shared repositories you do not own.
 - **Later**: Hooks, granular tool permissions, memory, and accounts.
 

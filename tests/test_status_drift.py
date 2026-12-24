@@ -449,7 +449,7 @@ class BlockedTests(StatusCase):
         for tool in TOOLS:
             with self.subTest(tool=tool):
                 blocked = rows[(tool, "mcp", "mine")]
-                self.assertEqual(brief(blocked), ("different", False, "none", "inspect"))
+                self.assertEqual(brief(blocked), ("different", False, "none", "resolve"))
                 self.assertEqual(len(blocked["blockers"]), 1)
                 self.assertEqual(
                     brief(rows[(tool, "mcp", "new")]), ("shared_only", False, "add", "sync")
@@ -457,7 +457,7 @@ class BlockedTests(StatusCase):
         self.sync(expect=3)
         left = {key: brief(row) for key, row in self.rows().items()}
         self.assertEqual(
-            left, {(t, "mcp", "mine"): ("different", False, "none", "inspect") for t in TOOLS}
+            left, {(t, "mcp", "mine"): ("different", False, "none", "resolve") for t in TOOLS}
         )
 
     def test_a_missing_cli_blocks_the_change_and_quiet_does_not_say_sync(self):
@@ -465,7 +465,7 @@ class BlockedTests(StatusCase):
         self.env.environ["ALL_AGENTS_CLAUDE_BIN"] = str(self.root / "gone")
         self.env.environ["PATH"] = ""
         row = self.rows("--tool", "claude")[("claude", "mcp", "a")]
-        self.assertEqual(brief(row), ("shared_only", False, "none", "inspect"))
+        self.assertEqual(brief(row), ("shared_only", False, "none", "resolve"))
         self.assertIn("CLI was not found", row["blockers"][0])
         self.source(servers={"a": {"command": "a", "tools": ["claude"]}}, text=None)
         code, out, err = self.run_command("status", "--quiet")

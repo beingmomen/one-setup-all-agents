@@ -115,6 +115,7 @@ from ..model import (
     Instructions,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Op,
     Owned,
@@ -134,9 +135,11 @@ from ._common import (
     entry_view,
     find_binary,
     json_bytes,
+    left_out,
     parse_jsonc,
     parse_version,
     plan_whole_file_instructions,
+    planned_in_file,
     read_skill_dir,
     sha256_hex,
     skill_problem,
@@ -226,15 +229,21 @@ class _Config:
 def load_config(path: Path) -> _Config:
     """Parse the file (read-only). Raises `ConfigUnreadable` with a reason that has no content."""
     path = Path(path)
-    if not path.is_file():
+    return parse_config(path, path.read_bytes() if path.is_file() else None)
+
+
+def parse_config(path: Path, raw: bytes | None) -> _Config:
+    """What `raw` holds, as the content of the file at `path`; None: there is no such file."""
+    if raw is None:
         return _Config(path, None, {}, False)
-    raw = path.read_bytes()
     if not raw.strip():
         return _Config(path, raw, {}, False)
     try:
         doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ConfigUnreadable(f"cannot parse {path.name} as JSON with comments ({exc})") from exc
+    except RecursionError as exc:
+        raise ConfigUnreadable(f"cannot parse {path.name}: it is nested too deep") from exc
     if not isinstance(doc, dict):
         raise ConfigUnreadable(f"{path.name}: the top level is not an object")
     if "mcpServers" not in doc:
@@ -363,6 +372,14 @@ def _owned_view(entry: Mapping) -> dict:
         "env": {} if entry.get("env") is None else entry["env"],  # a bad value stays visible
         "cwd": entry.get("cwd"),
         "disabled": _switch(entry.get("disabled")),
+    }
+
+
+def _read_view(entry: Mapping) -> dict:
+    """The owned keys for `mcp_left_out`, with two that are never read: `httpUrl`, and headers, also
+    those that name a variable (`import_notes` is silent about them, docs/decisions/0021)."""
+    return {
+        **_owned_view(entry), "httpUrl": entry.get("httpUrl"), "headers": entry.get("headers")
     }
 
 
@@ -534,6 +551,8 @@ def load_manifest(path: Path) -> _Manifest:
         doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ManifestUnreadable(f"cannot parse {path.name} as JSON ({exc})") from exc
+    except RecursionError as exc:
+        raise ManifestUnreadable(f"cannot parse {path.name}: it is nested too deep") from exc
     if not isinstance(doc, dict):
         raise ManifestUnreadable(f"{path.name}: the top level is not an object")
     entries = doc.get("entries", [])
@@ -843,6 +862,13 @@ class AntigravityAdapter(ToolAdapter):
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
 
+    def planned_member(
+        self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
+    ) -> bytes | None | Unknown:
+        path = self.paths(env, scope).mcp
+        ref = ItemRef(self.id, Kind.MCP, name)
+        return planned_in_file(path, ref, ops, lambda path, raw: parse_config(path, raw).members)
+
     def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
         if kind is Kind.SKILLS and scope is Scope.GLOBAL:
             return _stored_skill_names(env)
@@ -1103,6 +1129,19 @@ class AntigravityAdapter(ToolAdapter):
                 server = replace(server, headers=())
             out[name] = server
         return out
+
+    def mcp_stored_fields(self, server: McpServer, env: Env) -> frozenset[str]:
+        if server.url:
+            return frozenset({"url", "enabled"})
+        return frozenset({"command", "args", "env", "cwd", "enabled"})
+
+    def mcp_left_out(self, env: Env, scope: Scope, name: str) -> LeftOut | None:
+        path = self.paths(env, scope).mcp
+        entry = None if path is None else load_config(path).members.get(name)
+        if not isinstance(entry, Mapping):
+            return None
+        fresh = encode_server(decode_server(name, entry), windows=env.platform == "windows")
+        return left_out(entry, fresh, _OWNED_KEYS | {"headers"}, _read_view)
 
     def notes(self) -> list[str]:
         return [

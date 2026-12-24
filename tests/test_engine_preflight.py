@@ -331,6 +331,7 @@ class StaleTests(PreflightCase):
                 self.env, plan, label="t", run_cli=move, observer=self.fake.observer
             )
         self.assertTrue(ctx.exception.reverted)
+        self.assertTrue(ctx.exception.stale)
         for folder in folders:
             self.assertEqual((folder / "a.txt").read_bytes(), b"same bytes")
 

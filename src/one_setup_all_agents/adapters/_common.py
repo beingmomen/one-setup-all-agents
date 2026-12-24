@@ -37,6 +37,7 @@ from ..model import (
     Env,
     ItemRef,
     Kind,
+    LeftOut,
     Link,
     Op,
     Owned,
@@ -273,6 +274,63 @@ def stored_member(
     if found is UNKNOWN:
         return UNKNOWN
     return json_bytes(found[key]) if key in found else None
+
+
+def planned_in_file(
+    path: Path | None,
+    ref: ItemRef,
+    ops: Iterable[Op],
+    members: Callable[[Path, bytes | None], Mapping[str, object]],
+) -> bytes | None | Unknown:
+    """`ToolAdapter.planned_member` for a tool whose `ops` edit the one file that holds its MCP
+    servers. `members` finds them in the bytes of that file."""
+    raw = stored_bytes(path)
+    if raw is UNKNOWN:
+        return UNKNOWN
+    try:
+        for op in ops:
+            if isinstance(op, EditFile) and ref in (*op.claims, *op.releases):
+                if op.expect_sha256 != (None if raw is None else sha256_hex(raw)):
+                    return UNKNOWN  # the file is not the one the op was planned for
+                raw = op.transform(raw)
+        found = members(path, raw)
+    except (OSError, ValueError, RecursionError):
+        return UNKNOWN
+    return json_bytes(found[ref.key]) if ref.key in found else None
+
+
+def left_out(
+    entry: Mapping, fresh: Mapping, own: Collection[str], view: Callable[[Mapping], Mapping]
+) -> LeftOut:
+    """`ToolAdapter.mcp_left_out` for a stored `entry`. `fresh` is the entry the adapter writes for
+    what it read of it, `own` the keys that hold fields of the shared config, and `view` those keys
+    in a form where the same meaning is equal."""
+    others = {key: value for key, value in entry.items() if key not in own}
+    # An empty value says nothing in a field of the shared config. In one that only the tool knows
+    # it can mean "none at all", such as an empty list of allowed tools.
+    unread = [name for name, value in _missing(view(entry), view(fresh)) if value or value == 0]
+    own_settings = _missing(others, fresh)
+    return LeftOut(
+        tuple(unread),
+        tuple(name for name, _value in own_settings),
+        tuple(name for name, value in own_settings if value is False),
+        tuple(name for name, value in own_settings if value == []),
+    )
+
+
+def _missing(
+    stored: object, kept: object, path: tuple[str, ...] = ()
+) -> list[tuple[str, object]]:
+    """The values in `stored` that `kept` does not have, each with its dotted name. A null says
+    nothing, so it is not missed."""
+    if stored is None:
+        return []
+    if isinstance(stored, Mapping) and (stored or not path):
+        inside = kept if isinstance(kept, Mapping) else {}
+        return [n for k, v in stored.items() for n in _missing(v, inside.get(k), (*path, str(k)))]
+    if json_bytes(_whole_numbers(stored)) == json_bytes(_whole_numbers(kept)):
+        return []
+    return [(".".join(mask_name(part) for part in path), stored)]
 
 
 def stored_skill(directory: Path | None, name: str) -> bytes | None | Unknown:

@@ -24,7 +24,7 @@ from ..engine.preflight import show_refusals
 from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
-from ._drift import ToolView, details, drift_records, excluded_keys
+from ._drift import details, drift_records, tool_views
 
 #: One row of `changes`, with its details when they were asked for.
 Row = tuple[Record, report.Details | None]
@@ -274,16 +274,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except (journal.JournalError, PlanError) as exc:
         return report_error(exc)
 
-    views = {
-        a.id: ToolView(
-            adapter=a,
-            reading=readings_by_tool[a.id],
-            desired=desired[a.id],
-            owned=ledger.get(a.id, {}),
-            excluded=excluded_keys(source_config, a.id, desired[a.id]),
-        )
-        for a in active_adapters
-    }
+    views = tool_views(source_config, active_adapters, readings, desired, ledger)
     shown_ids = set(only_tools or adapters_by_id)
     records = [
         record

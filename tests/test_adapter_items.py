@@ -13,6 +13,7 @@ from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from one_setup_all_agents import adapters
+from one_setup_all_agents.adapters._common import left_out
 from one_setup_all_agents.adapters.claude_code import RESERVED_SKILL_DIRS
 from one_setup_all_agents.drift.model import item_id
 from one_setup_all_agents.engine import fsops
@@ -23,6 +24,7 @@ from one_setup_all_agents.model import (
     HeaderRef,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Scope,
     SkillRef,
@@ -434,6 +436,38 @@ class HeldBackCommandTests(StatusCase):
         self.assertEqual(row["id"], item_id(ItemRef("claude", Kind.MCP, name)))
         self.assertEqual((row["state"], row["sync_action"]), ("local_only", "none"))
         self.assertEqual(len(row["blockers"]), 1)
+
+
+class LeftOutTests(unittest.TestCase):
+    """`_common.left_out`: what of a stored entry the shared config would not get."""
+
+    def left_out(self, entry: dict, fresh: dict | None = None) -> LeftOut:
+        def view(held):
+            return {key: value for key, value in held.items() if key.startswith("own")}
+
+        return left_out(entry, fresh or {}, ("own_a", "own_b"), view)
+
+    def test_a_field_of_the_shared_config(self):
+        for value in (0, False, 5, "x", ["x"], {"b": 0}):
+            with self.subTest(value=value):
+                name = "own_a.b" if isinstance(value, dict) else "own_a"
+                self.assertEqual(self.left_out({"own_a": value}), LeftOut(unread=(name,)))
+                self.assertEqual(self.left_out({"own_a": value}, {"own_a": value}), LeftOut())
+        for value in (None, "", [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(self.left_out({"own_a": value}), LeftOut())
+                self.assertEqual(self.left_out({"own_a": value}, {"own_a": 5}), LeftOut())
+
+    def test_a_setting_that_only_the_tool_knows(self):
+        for value in ("", {}, 0, 5, True, "x", [0]):
+            with self.subTest(value=value):
+                self.assertEqual(self.left_out({"x": value}), LeftOut(tool_only=("x",)))
+        self.assertEqual(self.left_out({"x": []}), LeftOut(tool_only=("x",), empty=("x",)))
+        self.assertEqual(self.left_out({"x": False}), LeftOut(tool_only=("x",), off=("x",)))
+        nested = self.left_out({"x": {"y": [], "z": None}})
+        self.assertEqual(nested, LeftOut(tool_only=("x.y",), empty=("x.y",)))
+        self.assertEqual(self.left_out({"x": None}), LeftOut())
+        self.assertEqual(self.left_out({}), LeftOut())
 
 
 if __name__ == "__main__":

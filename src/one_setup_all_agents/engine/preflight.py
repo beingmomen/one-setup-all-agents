@@ -395,7 +395,7 @@ def check_batch(
     touched = sorted({ref for op in ops for ref in _refs(op)}, key=_triple)
     if plan.owned is not None:
         now_baselines = tables[journal.BASELINE]
-        for item in map(_triple, touched):
+        for item in map(_triple, (*touched, *adopt, *disown)):
             if (item in plan.owned) != (item in recorded) or (
                 plan.baselines.get(item) != now_baselines.get(item)
             ):

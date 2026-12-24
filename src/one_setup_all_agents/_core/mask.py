@@ -26,6 +26,8 @@ _TOKEN_SHAPES = re.compile(
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{16,}"
     r"|nfp_[A-Za-z0-9]{16,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"
     r"|sk-[A-Za-z0-9_-]{16,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
@@ -33,6 +35,8 @@ _TOKEN_SHAPES = re.compile(
 )
 _LONG_TOKEN = re.compile(r"^[A-Za-z0-9_+=.-]{32,}$")
 _SIMPLE_NAME = re.compile(r"[\w.()+-]+")
+_QUERY = re.compile(r"(?<=[?&#])([\w.-]+)=([\w+=.~%/-]{16,})")
+_HEX = re.compile(r"[0-9A-Fa-f-]+")
 _URL_USERINFO = re.compile(r"(://[^/\s:@]+):([^@/\s]+)@")
 _ASSIGNMENT = re.compile(r"(?<![\w.-])(?P<name>[\w.-]+)=")
 _BEARER = re.compile(r"(?i)\b(?:bearer|basic)\s+")
@@ -54,6 +58,8 @@ SECRET_NAME = re.compile(
     r"|auth[_.-]?key)"
 )
 _HEADER_KEY = re.compile(r"(?i)authorization|cookie")
+_NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_SECRET_WORD = re.compile(r"(?!bypass|compass)[a-z]*pass|passphrase|pat|auth|(?:app|ssh)?key")
 _PWD_KEY = re.compile(r"(?i)pwd")
 
 ENV_REF = re.compile(
@@ -240,19 +246,48 @@ def _userinfo(text: str) -> _Analysis[str]:
     return _Analysis(shown, sensitive)
 
 
+def _random_parameter(name: str, value: str) -> bool:
+    """A long value of a URL parameter that is random, not words, a version or an id. Under a name
+    such as `key` it need not be that long, and there it can be an id by its form."""
+    joined = value.replace("-", "") if _HEX.fullmatch(value) else value  # a UUID is one run
+    runs = [run for run in re.findall(r"[A-Za-z0-9]+", joined) if re.search(r"\d", run)]
+    longest = max(runs, key=len, default="")
+    if name_says_secret(name):
+        return len(longest) >= 16
+    # hexadecimal alone is the id of an account or a commit
+    return len(value) >= 32 and len(longest) >= 20 and not _HEX.fullmatch(longest)
+
+
+def _queries(text: str) -> _Analysis[str]:
+    sensitive = False
+
+    def replace_value(match):
+        nonlocal sensitive
+        if not _random_parameter(match[1], match[2]):
+            return match[0]
+        sensitive = True
+        return f"{match[1]}={MASK}"
+
+    shown = _QUERY.sub(replace_value, text)
+    return _Analysis(shown, sensitive)
+
+
 def _analyze_text(text: str, *, in_argument: bool = False) -> _Analysis[str]:
     fallback = _fallbacks(text)
     references = _reference_names(fallback.shown)
     shown, tokens = _TOKEN_SHAPES.subn(MASK, references.shown)
-    schemes = _pairs(shown, _BEARER)
+    queries = _queries(shown)
+    schemes = _pairs(queries.shown, _BEARER)
     url = _userinfo(schemes.shown)
     assignments = _pairs(url.shown, _ASSIGNMENT)
     headers = _headers(assignments.shown, in_argument=in_argument)
     opaque = _opaque_token(headers.shown)
+    # `queries` is a guess, so it only masks: a config that holds such a value is not refused
     return _Analysis(
         MASK if opaque else headers.shown,
         bool(opaque or tokens or any(
-            part.sensitive for part in (fallback, references, schemes, url, assignments, headers)
+            part.sensitive
+            for part in (fallback, references, schemes, url, assignments, headers)
         )),
     )
 
@@ -264,6 +299,12 @@ def mask_text(text):
 
 def has_secret_text(text: str) -> bool:
     return _analyze_text(text).sensitive
+
+
+def has_random_parameter(text: str) -> bool:
+    """Whether a URL in `text` has a parameter with a random value, which `has_secret_text` does
+    not count: it could be harmless."""
+    return _queries(text).sensitive
 
 
 def looks_like_credential(name):
@@ -293,6 +334,13 @@ def is_header_credential_key(name: str) -> bool:
 
 def is_secret_key(name: str) -> bool:
     return bool(SECRET_NAME.search(name)) or is_header_credential_key(name)
+
+
+def name_says_secret(name: str) -> bool:
+    """Whether a name is one of a credential, also by its last word alone (`DB_PASS`, `--pat`,
+    `sortKey`). That is a weak sign, so it is no reason to refuse what a person wrote."""
+    words = _NAME_WORD.findall(name)
+    return is_secret_key(name) or bool(words and _SECRET_WORD.fullmatch(words[-1].lower()))
 
 
 def _reference_value(value: str, *, allow_scheme: bool) -> bool:

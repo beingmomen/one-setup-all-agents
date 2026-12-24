@@ -38,7 +38,9 @@ def default_context(args: argparse.Namespace | None = None) -> CommandContext:
     """Build the standard runtime context from OS environment and CLI arguments."""
     env = build_env()
     if args is not None and getattr(args, "config_dir", None):
-        env = dataclasses.replace(env, config_dir=Path(args.config_dir).resolve())
+        # `~` is what a printed command shows (`paths.config_dir_option`)
+        config_dir = expand_home(args.config_dir, env.home).resolve()
+        env = dataclasses.replace(env, config_dir=config_dir)
     if args is not None and getattr(args, "state_dir", None):
         state_dir = Path(os.path.abspath(expand_home(args.state_dir, env.home)))
         env = dataclasses.replace(env, state_dir=state_dir)

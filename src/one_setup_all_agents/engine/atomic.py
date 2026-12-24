@@ -36,6 +36,10 @@ class AtomicWriteError(OSError):
     """The write was refused or failed; the target is left as it was."""
 
 
+class ChangedError(AtomicWriteError):
+    """The target is not what the caller planned to replace."""
+
+
 class _Unset:
     def __repr__(self):
         return "UNSET"
@@ -114,7 +118,7 @@ def atomic_write(
         if expect_sha256 is not UNSET:
             current = _sha256(target.read_bytes())
     if expect_sha256 is not UNSET and current != expect_sha256:
-        raise AtomicWriteError(f"{target.name} changed since it was planned; nothing written")
+        raise ChangedError(f"{target.name} changed since it was planned; nothing written")
 
     new_mode = (
         existing_mode

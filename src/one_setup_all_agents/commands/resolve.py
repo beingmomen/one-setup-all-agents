@@ -1,0 +1,523 @@
+"""Implementation of the `all-agents resolve` command (docs/decisions/0026).
+
+It shows the items in which one tool differs from the shared config, lets a person choose an action
+for each, shows exactly what would be written, and writes it after one confirmation. Without a
+terminal, and with `--preview`, it only shows what it found.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+
+from .._core.named import Apart
+from ..adapters import ToolAdapter, all_adapters
+from ..adapters.base import ConfigUnreadable
+from ..config_source import (
+    SOURCE_CONFIG_NAME,
+    ServerEntry,
+    SourceConfig,
+    SourceError,
+    desired_all,
+    entry_fields,
+    load_source,
+)
+from ..context import CommandContext
+from ..detect import detect_all, mask_home
+from ..drift import preview, report
+from ..drift.model import Record, State, item_id
+from ..drift.resolve import (
+    TAKES_LOCAL,
+    WRITES_SOURCE,
+    Choice,
+    Decision,
+    Finding,
+    SelectorError,
+    common_choices,
+    select,
+)
+from ..drift.stored import entry_diff, known_values
+from ..engine import journal
+from ..engine.apply import apply_plan
+from ..engine.errors import (
+    ApplyError,
+    EngineError,
+    JournalError,
+    OpenOperationError,
+    PlaceError,
+    PlanError,
+    recovery_command,
+    undo_command,
+)
+from ..engine.plan import build_plan, work_lines
+from ..engine.preflight import show_refusals
+from ..model import Detection, ItemRef, Plan, Unsupported
+from ..paths import config_dir_option, state_dir_option
+from ..reader import read_all
+from ..ui import choose, choose_many, confirm, say, say_json, warn
+from ._cli import cli_observer
+from ._decide import Batch, World
+from ._drift import ToolView, details, observe, tool_views
+from .sync import active_tools, check_source
+
+OK, ERROR, USAGE, BLOCKED, STALE, UNFINISHED = 0, 1, 2, 3, 4, 5
+
+NOTHING_WRITTEN = "Nothing was written."
+
+
+class _Stop(Exception):
+    """The command ends here, with this exit code and state."""
+
+    def __init__(self, code: int, state: str, reason: str, *, op_id: str | None = None) -> None:
+        self.code, self.state, self.op_id = code, state, op_id
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class _Look:
+    """What was found, before anything is chosen."""
+
+    world: World
+    plan: Plan  # the plan of a plain `sync`, for the details of a row
+    findings: Sequence[Finding]  # the items to show: all that differ, or the selected ones
+    is_selected: bool  # the person named the items with `--item`
+    settled: Sequence[ItemRef] = ()  # the named items for which there is nothing to decide
+
+    @property
+    def view(self) -> ToolView:
+        return self.world.views[self.world.tool]
+
+    @property
+    def label(self) -> str:
+        return self.view.adapter.label
+
+    @property
+    def open(self) -> list[Finding]:
+        """The items for which something can be chosen."""
+        return [finding for finding in self.findings if finding.choices]
+
+    @property
+    def stuck(self) -> list[Finding]:
+        """The named items for which nothing can be chosen."""
+        return [f for f in self.findings if not f.choices] if self.is_selected else []
+
+    def details(self, record: Record) -> report.Details:
+        return details(self.world.env, self.view, self.plan, record)
+
+
+def run(args: argparse.Namespace, ctx: CommandContext) -> int:
+    """Run the resolve command: settle the differences between one tool and the shared config."""
+    as_json = bool(args.json)
+    try:
+        look = _look(args, ctx)
+        if args.preview or not ctx.is_interactive:
+            return _inspect(ctx, look, as_json=as_json)
+        return _interactive(ctx, look)
+    except (EOFError, KeyboardInterrupt):  # only before the apply, which handles its own
+        if as_json:
+            _report_stop(ctx, _Stop(ERROR, "error", "interrupted"), as_json=True)
+            return ERROR
+        say(ctx, f"\nCancelled. {NOTHING_WRITTEN}")
+        return OK
+    except (_Stop, SourceError, EngineError, OSError, ConfigUnreadable) as exc:
+        stop = _stop_for(ctx, exc)
+        _report_stop(ctx, stop, as_json=as_json)
+        return stop.code
+    except (UnicodeError, RecursionError) as exc:  # a value that this program cannot handle
+        reason = f"a config holds a value that cannot be processed ({type(exc).__name__})"
+        _report_stop(ctx, _Stop(ERROR, "error", reason), as_json=as_json)
+        return ERROR
+
+
+def _stop_for(ctx: CommandContext, exc: Exception) -> _Stop:
+    """How the command ends after `exc`: the exit codes of docs/decisions/0026."""
+    if isinstance(exc, _Stop):
+        return exc
+    if isinstance(exc, OpenOperationError):
+        return _unfinished(ctx, exc.op_ids)
+    if isinstance(exc, ApplyError):
+        if exc.reverted:
+            return _Stop(STALE if exc.stale else ERROR, "error", str(exc))
+        command = recovery_command(ctx.env, exc.op_id)
+        reason = f"{exc}\nThis run is not finished. Run `{command}`"
+        return _Stop(UNFINISHED, "needs_inspection", reason, op_id=exc.op_id)
+    if isinstance(exc, PlaceError):
+        return _Stop(BLOCKED, "blocked", str(exc))
+    if isinstance(exc, PlanError):
+        return _Stop(STALE, "error", str(exc))
+    if isinstance(exc, JournalError):
+        return _Stop(ERROR, "error", exc.advice())
+    if isinstance(exc, OSError):
+        where = exc.filename or "unknown file"
+        return _Stop(ERROR, "error", f"a file cannot be read ({type(exc).__name__}): {where}")
+    return _Stop(ERROR, "error", str(exc))
+
+
+def _report_stop(ctx: CommandContext, stop: _Stop, *, as_json: bool) -> None:
+    if not as_json:
+        (say if stop.code == OK else warn)(ctx, str(stop))
+        return
+    blockers = [] if stop.state == "noop" else [preview.blocker_json(str(stop))]
+    document = {"schema": 1, "state": stop.state, "changes": [], "blockers": blockers}
+    if stop.op_id is not None:
+        document["operation_id"] = stop.op_id
+    say_json(ctx, document)
+
+
+def _unfinished(ctx: CommandContext, op_ids: Sequence[str]) -> _Stop:
+    hint = OpenOperationError(op_ids).recovery_hint(ctx.env)
+    return _Stop(UNFINISHED, "needs_inspection", hint, op_id=op_ids[-1])  # the newest goes first
+
+
+# -- looking -------------------------------------------------------------------------------------
+
+
+def _look(args: argparse.Namespace, ctx: CommandContext) -> _Look:
+    env = ctx.env
+    adapters = {a.id: a for a in all_adapters()}
+    if args.tool not in adapters:
+        valid = ", ".join(sorted(adapters))
+        raise _Stop(USAGE, "error", f"unknown tool '{args.tool}'; valid tools: {valid}")
+    unfinished = journal.find_unfinished(env.state_dir)
+    if unfinished:
+        raise _unfinished(ctx, unfinished)
+    if not (env.config_dir / SOURCE_CONFIG_NAME).is_file():
+        reason = f"Missing {SOURCE_CONFIG_NAME}. To initialise, run `all-agents init`."
+        raise _Stop(ERROR, "error", reason)
+    source = load_source(env.config_dir, list(adapters))
+    detections = detect_all(env, versions=False)
+    if args.tool not in active_tools(source, detections):
+        raise _inactive(args, adapters[args.tool], detections)
+    return _survey(args, ctx, adapters, source, detections)
+
+
+def _inactive(
+    args: argparse.Namespace, adapter: ToolAdapter, detections: Sequence[Detection]
+) -> _Stop:
+    is_installed = any(d.tool == adapter.id and d.installed for d in detections)
+    why = "is turned off in the shared config" if is_installed else "was not found on this machine"
+    reason = f"{adapter.label} {why}, so `resolve` does not change it"
+    if args.item:
+        return _Stop(BLOCKED, "blocked", reason)
+    return _Stop(OK, "noop", reason)
+
+
+def _survey(
+    args: argparse.Namespace,
+    ctx: CommandContext,
+    adapters: Mapping[str, ToolAdapter],
+    source: SourceConfig,
+    detections: Sequence[Detection],
+) -> _Look:
+    env, active = ctx.env, active_tools(source, detections)
+    chosen = [adapters[tool] for tool in active]
+    desired = desired_all(source, active)
+    plan = show_refusals(env, build_plan(env, chosen, desired))
+    ledger = journal.owned(env.state_dir)
+    views = tool_views(source, chosen, read_all(env, chosen, detections), desired, ledger)
+    view = views[args.tool]
+    seen = observe(env, [view], plan, unfinished=False)
+    records = seen.records(plan, unfinished=False)
+    world = World(
+        env, adapters, detections, source, desired, views, args.tool, {i.ref: i for i in seen.items}
+    )
+    settled: list[ItemRef] = []
+    if args.item:
+        records, settled = _selected(args.item, view, records, list(world.items))
+    findings = [world.finding(record) for record in sorted(records, key=_order)]
+    return _Look(world, plan, findings, bool(args.item), settled)
+
+
+def _order(record: Record) -> tuple[str, str]:
+    return record.kind.value, record.ref.key if record.ref else ""
+
+
+def _selected(
+    selectors: Sequence[str], view: ToolView, records: Sequence[Record], items: Sequence[ItemRef]
+) -> tuple[list[Record], list[ItemRef]]:
+    """The records of the named items, and those of them that have none, because nothing about them
+    is to be decided."""
+    tool, hidden = view.adapter.id, []
+    for row in records:  # a kind that cannot be read: its items are known only by name
+        if row.ref is None and row.state is State.UNREADABLE:
+            keys = {*view.wanted(row.kind), *view.owned.get(row.kind.value, ())}
+            refs = [ItemRef(tool, row.kind, key) for key in sorted(keys)]
+            hidden += [
+                Record(tool, row.kind, ref, State.UNREADABLE, blockers=row.blockers)
+                for ref in refs
+                if ref not in items
+            ]
+    known = [*items, *(row.ref for row in hidden)]
+    try:
+        refs = select(selectors, known)
+    except SelectorError as exc:
+        unread = sorted({row.kind.value for row in records if row.ref is None})
+        note = f"; the {', '.join(unread)} of this tool cannot be read" if unread else ""
+        raise _Stop(USAGE, "error", f"{exc}{note}") from exc
+    rows = [row for row in [*records, *hidden] if row.ref in refs]
+    seen = {row.ref for row in rows}
+    return rows, [ref for ref in refs if ref not in seen]
+
+
+# -- showing without writing ---------------------------------------------------------------------
+
+
+def _inspect(ctx: CommandContext, look: _Look, *, as_json: bool) -> int:
+    """`--preview`, and every run without a terminal."""
+    code = BLOCKED if look.stuck else OK
+    if as_json:
+        state = "blocked" if look.findings else "noop"
+        if look.open and not look.stuck:
+            state = "selection_required"
+        document = {
+            "schema": 1,
+            "state": state,
+            "changes": [],  # nothing is chosen yet, so nothing is planned
+            "blockers": [b for f in look.findings for b in preview.blockers_json(f)],
+            "choices": [preview.choice_json(f, look.details(f.record)) for f in look.findings],
+        }
+        say_json(ctx, document)
+        return code
+    _show_findings(ctx, look, with_choices=True)
+    if look.open and not look.stuck:
+        say(ctx, "To choose, run this in a terminal:")
+        say(ctx, f"  {_command(ctx, look)}")
+    say(ctx, NOTHING_WRITTEN)
+    return code
+
+
+def _command(ctx: CommandContext, look: _Look) -> str:
+    """The command that opens the choice: ids only, because a name may hold anything."""
+    options = config_dir_option(ctx.env) + state_dir_option(ctx.env)
+    command = f"all-agents{options} resolve --tool {look.world.tool}"
+    if look.is_selected:
+        command += "".join(f" --item {item_id(f.record.ref)}" for f in look.open)
+    return command
+
+
+def _show_findings(ctx: CommandContext, look: _Look, *, with_choices: bool) -> None:
+    for ref in look.settled:
+        say(ctx, preview.settled_line(ref, look.label, is_left_out=look.world.items[ref].excluded))
+    if not look.findings:
+        what = "" if look.is_selected else f"{look.label} and the shared config are equal. "
+        say(ctx, f"{what}There is nothing to choose.")
+        return
+    say(ctx, f"{look.label}: {len(look.findings)} item(s) differ from the shared config.")
+    for finding in look.findings:
+        lines = preview.finding_lines(
+            finding, look.details(finding.record), look.label, with_choices=with_choices
+        )
+        say(ctx, "\n".join(["", *lines]))
+    say(ctx, "")
+
+
+# -- choosing ------------------------------------------------------------------------------------
+
+
+def _interactive(ctx: CommandContext, look: _Look) -> int:
+    _show_findings(ctx, look, with_choices=False)
+    if look.stuck:
+        say(ctx, NOTHING_WRITTEN)
+        return BLOCKED
+    if not look.open:
+        say(ctx, NOTHING_WRITTEN)
+        return OK
+    findings = look.open
+    if not look.is_selected and len(findings) > 1:
+        titles = [preview.title(finding.record) for finding in findings]
+        numbers = choose_many(ctx, "Which items do you want to settle now?", titles)
+        findings = [findings[number - 1] for number in numbers or ()]
+    while True:
+        batch = _choose_batch(ctx, look, findings)
+        if batch is None:
+            say(ctx, f"Nothing chosen. {NOTHING_WRITTEN}")
+            return OK
+        if not batch.blockers:
+            break
+        say(ctx, "These choices do not work together. " + NOTHING_WRITTEN)
+        for ref, reasons in batch.blockers.items():
+            name = preview.title(_record(look, ref)) if ref else "all of them"
+            say(ctx, "\n".join(f"  {name}: {reason}" for reason in reasons))
+        say(ctx, "Choose again, or skip an item.")
+    _show_preview(ctx, look, batch)
+    if not confirm(ctx, "Do this?"):
+        say(ctx, f"Cancelled. {NOTHING_WRITTEN}")
+        return OK
+    return _apply(ctx, look, batch)
+
+
+def _record(look: _Look, ref: ItemRef) -> Record:
+    return next(f.record for f in look.findings if f.record.ref == ref)
+
+
+def _choose_batch(ctx: CommandContext, look: _Look, findings: Sequence[Finding]) -> Batch | None:
+    """Ask for one action per item. None when every item is skipped."""
+    same = _choose_for_all(ctx, look, findings) if len(findings) > 1 else None
+    decisions: dict[ItemRef, Decision] = {}
+    for finding in findings:
+        choice = same or _choose_one(ctx, look, finding)
+        origin = _choose_version(ctx, look, finding, choice) if choice in TAKES_LOCAL else None
+        if choice is Choice.SKIP or (choice in TAKES_LOCAL and origin is None):
+            continue
+        decisions[finding.record.ref] = look.world.decision(choice, origin)
+    if not decisions:
+        return None
+    return look.world.batch(decisions)
+
+
+def _choose_for_all(ctx: CommandContext, look: _Look, findings: Sequence[Finding]) -> Choice | None:
+    """One action for all of `findings`, or None to choose one by one."""
+    common = common_choices(findings)
+    # the same action must also mean the same: `apply-shared` can write an item or remove it
+    if not common or len({(f.record.state, f.shared) for f in findings}) > 1:
+        return None
+    options = ["choose for each item on its own"]
+    options += [preview.meaning(choice, findings[0], look.label) for choice in common]
+    number = choose(ctx, f"One action for all {len(findings)} items?", options)
+    return None if number in (None, 1) else common[number - 2]
+
+
+def _choose_one(ctx: CommandContext, look: _Look, finding: Finding) -> Choice:
+    choices = [*finding.choices, Choice.SKIP]
+    options = [preview.meaning(choice, finding, look.label) for choice in choices]
+    number = choose(ctx, f"{preview.title(finding.record)}: what do you want to do?", options)
+    if number is None:
+        say(ctx, "No number from the list, so it is skipped.")
+        return Choice.SKIP
+    return choices[number - 1]
+
+
+def _choose_version(
+    ctx: CommandContext, look: _Look, finding: Finding, choice: Choice
+) -> str | None:
+    """The tool whose version the shared config gets. Asked only when other tools hold another one.
+    None: the person chose none of them."""
+    world, ref = look.world, finding.record.ref
+    tools, blocked = [world.tool], []
+    for tool in world.variants(ref):
+        batch = world.batch({ref: world.decision(choice, tool)})
+        if batch.blockers:
+            reasons = [reason for texts in batch.blockers.values() for reason in texts]
+            blocked.append(f"  {_label(world, tool)}: {'; '.join(reasons)}")
+        else:
+            tools.append(tool)
+    if len(tools) == 1 and not blocked:
+        return world.tool
+    name = preview.title(finding.record)
+    say(ctx, f"Other tools have their own version of {name}:")
+    apart = Apart()  # for all versions
+    for tool in tools:
+        server = world.server(tool, ref.key)
+        lines = report.server_lines(server, lambda t: mask_home(t, ctx.env), apart)
+        say(ctx, "\n".join([f"  {_label(world, tool)}:", *(f"  | {line}" for line in lines)]))
+    if blocked:
+        say(ctx, "\n".join(["These cannot be used:", *blocked]))
+    options = [f"the version of {_label(world, tool)}" for tool in tools]
+    number = choose(ctx, "Which version should the shared config get?", options)
+    if number is None:
+        say(ctx, "No number from the list, so it is skipped.")
+        return None
+    return tools[number - 1]
+
+
+def _label(world: World, tool: str) -> str:
+    return world.adapters[tool].label
+
+
+# -- the exact preview ---------------------------------------------------------------------------
+
+
+def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
+    world = look.world
+    labels = {tool: adapter.label for tool, adapter in world.adapters.items()}
+    later: dict[str, list[str]] = {}
+    for tool, name, effect in world.later(batch):
+        line = f"{labels[tool]} is not changed now. The next `all-agents sync` {effect}."
+        later.setdefault(name, []).append(line)
+    effects = []
+    for ref, decision in batch.decisions.items():
+        lines = list(later.get(ref.key, ()))
+        if decision.choice is Choice.REMOVE_SHARED:
+            lines += [f"{labels[tool]}: {what}." for tool, what in world.inactive(ref.key)]
+        effects.append(
+            preview.ItemEffect(
+                next(f for f in look.findings if f.record.ref == ref),
+                decision,
+                in_source=_source_diff(look, batch, ref),
+                in_tool=_tool_diff(look, batch, ref),
+                is_given_up=ref in batch.disown,
+                stays_behind=batch.stays_behind.get(ref, ()),
+                later=tuple(lines),
+            )
+        )
+    gaps = [op.reason for op in batch.plan.ops if isinstance(op, Unsupported)]
+    steps = work_lines(batch.plan)
+    lines = preview.preview_lines(effects, steps, gaps, labels, look.label)
+    lines += preview.comment_lines(batch.lost_comments, "the shared config")
+    lines += preview.comment_lines(batch.lost_in_tool, f"the file of {look.label}")
+    say(ctx, "\n".join(lines))
+
+
+def _source_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
+    if batch.decisions[ref].choice not in WRITES_SOURCE:
+        return ()
+
+    def stored(entry: ServerEntry | None) -> bytes | None:
+        return None if entry is None else json.dumps(entry_fields(entry), sort_keys=True).encode()
+
+    now, after = (config.servers.get(ref.key) for config in (look.world.source, batch.source))
+    sides = ("shared config now", "shared config after")
+    return tuple(entry_diff(stored(now), stored(after), sides, _home(look)))
+
+
+def _home(look: _Look) -> Callable[[str], str]:
+    return lambda text: mask_home(text, look.world.env)
+
+
+def _tool_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
+    """The change of the tool's own entry with all that it holds, or nothing when no step touches
+    it."""
+    if ref not in batch.stored:
+        return ()
+    shared = batch.source.servers.get(ref.key)
+    known = known_values([look.world.server(ref.tool, ref.key), shared and shared.server])
+    sides = (f"{look.label} now", f"{look.label} after")
+    return tuple(entry_diff(*batch.stored[ref], sides, _home(look), known))
+
+
+# -- writing -------------------------------------------------------------------------------------
+
+
+def _apply(ctx: CommandContext, look: _Look, batch: Batch) -> int:
+    world, env = look.world, ctx.env
+    observer = cli_observer(env)
+
+    def check() -> None:
+        check_source(env, world.adapters, world.desired)
+        world.check_again(batch, observer)
+
+    try:
+        op_id = apply_plan(
+            env,
+            batch.plan,
+            label="resolve",
+            adopt=batch.adopt,
+            disown=batch.disown,
+            delete_authority=batch.grants,
+            run_cli=ctx.run_cli,
+            warn=lambda message: warn(ctx, message),
+            observer=observer,
+            check_source=check,
+            wanted=lambda: world.read_back(batch, observer),
+        )
+        say(ctx, f"applied operation {op_id}")
+        say(ctx, f"To reverse it, run `{undo_command(env)}`.")
+    except KeyboardInterrupt:
+        unfinished = journal.find_unfinished(env.state_dir)
+        if unfinished:
+            raise _unfinished(ctx, unfinished) from None
+        reason = "interrupted; run `all-agents status` to see how things are now"
+        raise _Stop(ERROR, "error", reason) from None
+    return OK

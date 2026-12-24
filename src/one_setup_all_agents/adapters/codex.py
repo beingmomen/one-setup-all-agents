@@ -103,6 +103,7 @@ from ..model import (
     Instructions,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Op,
     Owned,
@@ -121,10 +122,12 @@ from ._common import (
     entry_view,
     find_binary,
     is_absolute,
+    left_out,
     linked_skill_view,
     parse_version,
     plan_skill_links,
     plan_whole_file_instructions,
+    planned_in_file,
     read_skill_dir,
     sha256_hex,
     stored_item,
@@ -222,15 +225,21 @@ def _parse(raw: bytes, name: str) -> dict:
         doc = tomllib.loads(text)
     except (UnicodeDecodeError, ValueError) as exc:  # TOMLDecodeError is a ValueError
         raise ConfigUnreadable(f"cannot parse {name} as TOML ({exc})") from exc
+    except RecursionError as exc:
+        raise ConfigUnreadable(f"cannot parse {name} as TOML (it is nested too deep)") from exc
     return doc
 
 
 def load_config(path: Path) -> _Config:
     """Parse the file (read-only). Raises `ConfigUnreadable` with a reason that has no content."""
     path = Path(path)
-    if not path.is_file():
+    return parse_config(path, path.read_bytes() if path.is_file() else None)
+
+
+def parse_config(path: Path, raw: bytes | None) -> _Config:
+    """What `raw` holds, as the content of the file at `path`; None: there is no such file."""
+    if raw is None:
         return _Config(path, None, {}, {})
-    raw = path.read_bytes()
     if not raw.strip():
         return _Config(path, raw, {}, {})
     doc = _parse(raw, path.name)
@@ -476,6 +485,15 @@ def _canon_entry(entry: Mapping, *, timeout: bool) -> dict:
         # a boolean is no timeout (`true == 1` in Python must not make it equal)
         out["startup_timeout_sec"] = None if isinstance(raw, bool) else raw
     return out
+
+
+def _read_view(entry: Mapping) -> dict:
+    """The owned keys for `mcp_left_out`: also what `_canon_entry` does not compare counts."""
+    return {
+        **_canon_entry(entry, timeout=False),
+        "args": entry.get("args"),
+        "startup_timeout_sec": entry.get("startup_timeout_sec"),
+    }
 
 
 def _list_or_none(value: object) -> bool:
@@ -777,6 +795,13 @@ class CodexAdapter(ToolAdapter):
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).servers)
 
+    def planned_member(
+        self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
+    ) -> bytes | None | Unknown:
+        path = self.paths(env, scope).mcp
+        ref = ItemRef(self.id, Kind.MCP, name)
+        return planned_in_file(path, ref, ops, lambda path, raw: parse_config(path, raw).servers)
+
     def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
         paths = self.paths(env, scope)
         return stored_keys(paths, kind, lambda path: load_config(path).servers)
@@ -940,6 +965,8 @@ class CodexAdapter(ToolAdapter):
         """
         out = {}
         for name, server in servers.items():
+            if _fatal(name, server):
+                continue
             server = replace(_canon_server(server), auth=None)
             timeout = server.startup_timeout_sec
             if timeout is not None:
@@ -951,6 +978,20 @@ class CodexAdapter(ToolAdapter):
                 server = replace(server, headers=())
             out[name] = server
         return out
+
+    def mcp_stored_fields(self, server: McpServer, env: Env) -> frozenset[str]:
+        common = {"enabled", "startup_timeout_sec"}
+        if server.url:
+            return frozenset({"url", "headers", *common})
+        return frozenset({"command", "args", "env", "env_vars", "cwd", *common})
+
+    def mcp_left_out(self, env: Env, scope: Scope, name: str) -> LeftOut | None:
+        path = self.paths(env, scope).mcp
+        entry = None if path is None else load_config(path).servers.get(name)
+        if not isinstance(entry, Mapping):
+            return None
+        fresh = encode_server(decode_server(name, entry), windows=env.platform == "windows")
+        return left_out(entry, fresh, _OWNED_KEYS, _read_view)
 
     def notes(self) -> list[str]:
         return [

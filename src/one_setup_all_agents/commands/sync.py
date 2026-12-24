@@ -33,13 +33,13 @@ from ._cli import cli_observer
 from ._state import is_real_run, protect_existing_state
 
 
-def _active_ids(source: SourceConfig, detections: Sequence[Detection]) -> list[str]:
+def active_tools(source: SourceConfig, detections: Sequence[Detection]) -> list[str]:
     """The tools that are both installed and enabled in the shared config, in plan order."""
     installed = {d.tool for d in detections if d.installed}
     return sorted(tool for tool, s in source.tools.items() if s.enabled and tool in installed)
 
 
-def _check_source(
+def check_source(
     env: Env,
     adapters_by_id: Mapping[str, ToolAdapter],
     desired: Mapping[str, DesiredState],
@@ -52,7 +52,7 @@ def _check_source(
         source = load_source(env.config_dir, list(adapters_by_id))
     except SourceError as exc:
         raise PlanError(f"the shared config changed: {exc}; nothing was written") from exc
-    active = _active_ids(source, detect_all(env, versions=False))
+    active = active_tools(source, detect_all(env, versions=False))
     if desired_all(source, active) != desired:  # it has one key per active tool
         raise PlanError(f"the shared config or the set of tools changed; {AGAIN}")
 
@@ -84,7 +84,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     # (3) Detections and tool filtering
     detections = detect_all(ctx.env, versions=False)
-    active_ids = _active_ids(source_config, detections)
+    active_ids = active_tools(source_config, detections)
     candidate_ids = set(active_ids)
 
     if getattr(args, "tool", None):
@@ -174,7 +174,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
             observer=cli_observer(ctx.env),
-            check_source=lambda: _check_source(ctx.env, adapters_by_id, desired),
+            check_source=lambda: check_source(ctx.env, adapters_by_id, desired),
             wanted_links=lambda: link_consumers(ctx.env, consumers, desired),
         )
     except EngineLockedError as exc:

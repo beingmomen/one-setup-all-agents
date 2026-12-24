@@ -1,6 +1,6 @@
-"""Command-line entry point: `all-agents init|sync|status|undo`.
+"""Command-line entry point: `all-agents init|sync|status|resolve|undo`.
 
-The four public commands (`init`, `sync`, `status`, `undo`) are implemented.
+The five public commands (`init`, `sync`, `status`, `resolve`, `undo`) are implemented.
 
 Exit codes (ADR 0018 §3):
 
@@ -21,6 +21,15 @@ Exit codes (ADR 0018 §3):
        unreadable ledger / state error).
   - 2: Changes `sync` would make, conflicts, unreadable tool configuration, or unfinished
        operations (ADR 0024).
+- all-agents resolve:
+  - 0: Applied, nothing to do, cancelled, or only shown (`--preview`, or no terminal).
+  - 1: Error (uninitialised, shared config or state that cannot be read, engine locked, or a
+       failed apply that was put back).
+  - 2: Usage error, an unknown tool or item included.
+  - 3: Blocked: nothing can be chosen for an item named with `--item`, or the confirmed changes
+       meet in one place.
+  - 4: Something changed after it was shown; nothing is left half done.
+  - 5: Unfinished operation; the message names the `undo --recover` command.
 - all-agents undo:
   - 0: Successful recovery, successful revert, or nothing to undo.
   - 1: Refusal, error, unforced drift detected, or inverse command was skipped
@@ -35,6 +44,8 @@ Behavior of each command (v0.1, global scope only):
             detected tool. Shows a dry run by default.
     status  Show, per tool, kind and item, whether the tool matches the source config.
             Writes nothing.
+    resolve Settle, item by item, where one tool and the shared config differ. Writes
+            nothing without a choice and a confirmation in a terminal.
     undo    Recover unfinished work or reverse the last completed operation.
 """
 
@@ -70,6 +81,14 @@ def _cmd_status(args: argparse.Namespace, ctx: CommandContext) -> int:
     return status.run(args, ctx)
 
 
+def _cmd_resolve(args: argparse.Namespace, ctx: CommandContext) -> int:
+    from .commands import resolve
+
+    if args.json and not args.preview:
+        args.usage_error("--json needs --preview")
+    return resolve.run(args, ctx)
+
+
 def _cmd_undo(args: argparse.Namespace, ctx: CommandContext) -> int:
     from .commands import undo
 
@@ -83,7 +102,7 @@ def _hidden_run(argv: list[str]) -> int:
     return runner.main(argv)
 
 
-# Internal subcommands: not listed in --help and not part of the four public commands.
+# Internal subcommands: not listed in --help and not part of the public commands.
 HIDDEN: dict[str, Callable[[list[str]], int]] = {"_run": _hidden_run}
 
 
@@ -187,6 +206,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--details", action="store_true", help="show each item with its paths and masked diff"
     )
     status.set_defaults(func=_cmd_status, usage_error=status.error)
+
+    resolve = sub.add_parser(
+        "resolve",
+        help="choose, item by item, what to do where one tool differs from the shared config",
+        description="Show where one tool differs from the shared config and settle it item by "
+        "item. In a terminal you choose, see exactly what would be written, and confirm. MCP "
+        "servers only for now.",
+    )
+    resolve.add_argument("--tool", required=True, metavar="TOOL", help="the tool to settle")
+    resolve.add_argument(
+        "--item",
+        action="append",
+        metavar="ID|NAME",
+        help="only this item, by its id or its exact name (repeatable)",
+    )
+    resolve.add_argument(
+        "--preview", action="store_true", help="only show what was found, write nothing"
+    )
+    adv_resolve = resolve.add_argument_group("advanced options")
+    adv_resolve.add_argument(
+        "--json", action="store_true", help="machine-readable output; needs --preview"
+    )
+    resolve.set_defaults(func=_cmd_resolve, usage_error=resolve.error)
 
     undo = sub.add_parser(
         "undo",
