@@ -27,8 +27,8 @@ docs/decisions/0009-adapter-interface-v1.md:
 Required: `detect`, `paths`, `read_*`, `plan_instructions`, `plan_mcp`, `plan_skills`.
 Optional, for a `status` per item: `raw_member` and `owned_view` (docs/decisions/0024), and
 `raw_keys` (docs/decisions/0037).
-Optional, for `resolve`: `planned_member`, `mcp_stored_fields` and `mcp_left_out`
-(docs/decisions/0026).
+Optional, for `resolve`: `planned_member`, `mcp_stored_fields`, `mcp_left_out` and
+`instructions_refusal` (docs/decisions/0026).
 Optional (hooks, permissions, memory): the defaults below return an `Unsupported`
 op so the plan shows the gap as lossy instead of silently skipping it.
 
@@ -235,6 +235,15 @@ class ToolAdapter(ABC):
         empty. A file that exists, is not owned and differs from `desired` is a `Conflict`; so
         is a `desired` text over the tool's size limit (ADR 0003).
         """
+
+    def instructions_refusal(self, text: str) -> str | None:
+        """Why the tool cannot hold `text` as its instructions; None: it can. Pure.
+
+        `resolve` asks every enabled tool, installed or not, before it changes the shared
+        instructions (docs/decisions/0026). An adapter with a limit refuses the same text in
+        `plan_instructions`.
+        """
+        return None
 
     @abstractmethod
     def plan_mcp(

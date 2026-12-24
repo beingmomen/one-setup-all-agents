@@ -403,7 +403,7 @@ class SourceTests(ActionCase):
 class SecretTests(ActionCase):
     def refused(self, tool: str, entry: dict, name: str = "mine", action: str = "import") -> str:
         """The reason why `entry` cannot go into the shared config."""
-        self.source()
+        self.source(text=None)
         self.write_servers(tool, {name: entry})
         before = self.everything()
         code, out, err = self.run_command("resolve", "--tool", tool, "--preview", "--json")
@@ -466,7 +466,7 @@ class SecretTests(ActionCase):
         """The journal of the run would hold the name."""
 
         def check(tool):
-            self.source()
+            self.source(text=None)
             self.set_commands(tool, {SECRET: "x"})
             before = self.everything()
             code, out, err = self.resolve(tool)
@@ -593,10 +593,10 @@ class RefusalTests(ActionCase):
                 self.reasons("codex", "change", "remove-shared"),
             )
 
-    def test_instructions_and_skills_are_shown_and_not_changed(self):
-        self.source(skills=("demo",))
+    def test_skills_are_shown_and_not_changed(self):
+        self.source(text=None, skills=("demo",))
         data = self.preview("codex")
-        self.assertEqual({row["kind"] for row in data["choices"]}, {"instructions", "skills"})
+        self.assertEqual({row["kind"] for row in data["choices"]}, {"skills"})
         for row in data["choices"]:
             self.assertEqual(row["actions"], ["skip"])
             self.preview("codex", "--item", row["id"], expect=3)
@@ -772,7 +772,7 @@ class InspectionTests(ActionCase):
             self.assertIn("There is nothing to choose.", out)
 
     def test_nothing_that_can_be_chosen_without_an_item(self):
-        self.source(skills=("demo",))
+        self.source(text=None, skills=("demo",))
         self.assertEqual(self.preview("codex")["state"], "blocked")
         code, out, _err = self.resolve("codex")
         self.assertEqual(code, 0)

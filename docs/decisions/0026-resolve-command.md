@@ -5,8 +5,8 @@ Status: Accepted
 This adds a fifth public command to [0018](0018-commands-sync-status-undo.md). It acts on the
 records of [0024](0024-drift-model-and-status.md) and writes through the engine of
 [0027](0027-engine-v1-1.md). It is implemented by #17; the disable actions come with #18 and `defer`
-with #19. Implemented so far: the command and all actions for MCP servers (part 17a). Instructions
-and skills are listed and can only be skipped; their actions and propagation come with part 17b.
+with #19. Implemented so far: the command, and all actions for MCP servers and for instructions.
+Skills are listed and can only be skipped; their actions and propagation come later.
 
 ## Context
 
@@ -65,6 +65,17 @@ Propagation is off by default: immediate tool writes are limited to the selected
 plus unavoidable shared physical effects named in the preview. With propagation, the batch expands
 to the eligible confirmed consumers.
 
+One such effect is a shared instructions file. When the file of the selected tool is a link, is in
+a linked folder, or is also the file of another tool, the findings, the preview and `--json`
+(`linked_file: {changes, also_read_by}` in a choice) say which file changes and which tools read it.
+
+Two files can never be settled, so every action for them is refused: one that leads into the shared
+config folder, and one that another active tool also reads while the two tools need other
+instructions (their appendices differ).
+
+`status` and `resolve` recommend `resolve` for instructions only when one of its actions works
+there, and `inspect` otherwise.
+
 **Action matrix.** `L` is the selected tool's item, `S` the effective shared item. `skip` (no
 effect) is available everywhere. `unreadable` items allow only inspection and `skip`.
 
@@ -119,6 +130,16 @@ and checks that every unselected member is unchanged.
   formatting;
 - in skill imports: `.env` and credential-looking files, non-regular entries, members that escape
   the tree or are links or reparse points, and unreadable or oversize trees.
+
+In instructions, which are prose, only a value that looks like a real secret blocks: a known token
+shape, a private key, a password in a web address, or a value behind a secret name with a part of 16
+characters or more, between the marks of a path or a name, that is random by itself. Every other
+line that is shown with something hidden is listed as a warning before the approval. A number of up
+to 6 digits and one lowercase word of up to 8 letters are shown, except behind the name of a
+password: it holds `password`, `passwd`, `passphrase`, `passcode` or `pwd`, has `pass`, `pin` or
+`secret` as a part, or ends in `pass` or `secret` (`bypass` and `compass` are not passwords). The
+scan and the mask also read a line without its backticks and `*`, and a table cell that is a secret
+name followed by a cell of one word as `name: value`.
 
 Unrelated literal values elsewhere in a tool file only give a warning: whole-file backups stay
 private under [0005](0005-journal-backup-ledger.md) and

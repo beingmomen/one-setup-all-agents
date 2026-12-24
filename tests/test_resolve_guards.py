@@ -243,7 +243,7 @@ class OriginTests(ActionCase):
         for tool, field in more.items():
             with self.subTest(tool=tool):
                 self.setUp()
-                self.source(servers={"mine": OLD})
+                self.source(text=None, servers={"mine": OLD})
                 self.set_commands(tool, {"mine": "x"})
                 self.write_servers("codex", {"mine": {**stdio("codex", "x"), **field}})
                 before = self.raw(tool, "mine")

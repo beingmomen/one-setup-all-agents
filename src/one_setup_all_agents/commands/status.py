@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import replace
 
 from .._core.mask import mask_name, mask_text
 from ..adapters import all_adapters
+from ..adapters.base import ConfigUnreadable
 from ..config_source import (
     SOURCE_CONFIG_NAME,
     SourceError,
@@ -16,15 +18,16 @@ from ..config_source import (
 from ..context import CommandContext
 from ..detect import detect_all, mask_home, render_detections
 from ..drift import report
-from ..drift.model import Record, State
+from ..drift.model import Recommendation, Record, State
 from ..engine import journal
-from ..engine.errors import PlanError, recovery_command
+from ..engine.errors import EngineError, PlanError, recovery_command
 from ..engine.plan import build_plan
 from ..engine.preflight import show_refusals
 from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
-from ._drift import details, drift_records, tool_views
+from ._decide import World
+from ._drift import details, drift_records, observe, tool_views
 
 #: One row of `changes`, with its details when they were asked for.
 Row = tuple[Record, report.Details | None]
@@ -133,6 +136,19 @@ def _warn_quietly(ctx: CommandContext, records: Sequence[Record]) -> None:
         warn(ctx, f"items that need your decision ({tools(blocked)}): {look}")
     elif pending:
         warn(ctx, f"drift detected ({tools(pending)}): run `all-agents sync`")
+
+
+def _checked(record: Record, world: World, plan: Plan) -> Record:
+    """`resolve` is recommended for instructions only when it has an action that works there, so
+    each one is tried as `resolve` tries it."""
+    if record.kind is not Kind.INSTRUCTIONS or record.recommendation is not Recommendation.RESOLVE:
+        return record
+    try:
+        seen = observe(world.env, [world.views[record.tool]], plan, unfinished=False)
+        items = {item.ref: item for item in seen.items}
+        return replace(world, tool=record.tool, items=items).finding(record).record
+    except (EngineError, SourceError, ConfigUnreadable, OSError, UnicodeError, RecursionError):
+        return replace(record, recommendation=Recommendation.INSPECT)  # `resolve` would stop too
 
 
 def _render_rows(rows: Sequence[Row]) -> list[str]:
@@ -276,8 +292,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     views = tool_views(source_config, active_adapters, readings, desired, ledger)
     shown_ids = set(only_tools or adapters_by_id)
+    world = World(ctx.env, adapters_by_id, detections, source_config, desired, views, "", {})
     records = [
-        record
+        _checked(record, world, plan)
         for record in drift_records(
             ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
         )
