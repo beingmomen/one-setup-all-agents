@@ -20,6 +20,7 @@ from ..drift.model import Record, State
 from ..engine import journal
 from ..engine.errors import recovery_command
 from ..engine.plan import build_plan
+from ..engine.preflight import show_refusals
 from ..model import Kind, Plan, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
@@ -265,6 +266,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     desired = desired_all(source_config, active_ids)
     try:
         plan = build_plan(ctx.env, active_adapters, desired) if active_adapters else Plan()
+        plan = show_refusals(ctx.env, plan)
         ledger = journal.owned(ctx.env.state_dir)
     except journal.JournalError as exc:
         return report_error(exc)

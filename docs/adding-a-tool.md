@@ -83,8 +83,19 @@ When planning operations, every adapter must adhere to the following rules:
 2. **Mandatory Inverse for CLI Commands**:
    - Every `RunCli` operation must specify `inverse_argv`.
    - Without an inverse command, the engine cannot undo changes.
+   - The adapter must override `raw_member` and `owned_view`. The engine reads the item through them right before and after every command and every inverse.
+   - One command changes one item. Name it in `subject`, also in a step that neither claims nor releases it (the removal half of a replacement).
+   - `storage` is the file that holds the item. It must be the path that `paths()` returns for that kind.
+   - `before` is `fingerprint(member)` from `engine/clistep.py`, where `member` is what `raw_member` returns for the state the plan was made from (`None` when the item is absent).
+   - `wanted` is the neutral value the item must have afterwards, or `None` when it must be gone. It is compared through `owned_view`.
+   - `keeps` is optional: a pure function that says whether the stored item still has the fields you promised to carry over.
+   - A command that fails, or an item that does not read back as wanted, needs manual recovery. Do not plan a command whose result the tool stores in another form than `owned_view` accepts.
 3. **Conflict Over Overwrite**:
    - Never overwrite existing, unowned configuration. If a user already created a server or file that differs from `desired`, yield a `Conflict` op instead of replacing it.
+
+4. **One Op per Place**:
+   - Combine all changes of one file into one `EditFile`. Two ops that meet in one file or folder are refused, also through a link or another spelling, and so is a file or link op on the `storage` of a command.
+   - The order of the ops within your adapter is kept, but all commands of a run come first, then the shared source files, then the files and links of the tools.
 
 ## Testing and Contract Suite
 

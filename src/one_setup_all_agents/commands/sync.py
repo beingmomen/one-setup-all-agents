@@ -25,9 +25,11 @@ from ..engine.errors import (
     PlanError,
     StateDirError,
 )
-from ..engine.plan import build_plan, link_consumers, render_plan
-from ..model import Conflict, Detection, Env, Kind, Plan, WantedLink
+from ..engine.plan import DesiredState, build_plan, link_consumers, render_plan
+from ..engine.preflight import AGAIN, finalize
+from ..model import Conflict, Detection, Env, Kind, Plan
 from ..ui import confirm, say, warn
+from ._cli import cli_observer
 from ._state import is_real_run, protect_existing_state
 
 
@@ -37,14 +39,22 @@ def _active_ids(source: SourceConfig, detections: Sequence[Detection]) -> list[s
     return sorted(tool for tool, s in source.tools.items() if s.enabled and tool in installed)
 
 
-def _wanted_links_now(env: Env, adapters_by_id: Mapping[str, ToolAdapter]) -> list[WantedLink]:
-    """The skill links that every active tool wants, read again while the engine holds the lock."""
+def _check_source(
+    env: Env,
+    adapters_by_id: Mapping[str, ToolAdapter],
+    desired: Mapping[str, DesiredState],
+) -> None:
+    """Refuse when the shared config, or the set of active tools, is not what the plan came from.
+
+    The engine calls it while it holds the lock.
+    """
     try:
         source = load_source(env.config_dir, list(adapters_by_id))
     except SourceError as exc:
         raise PlanError(f"the shared config changed: {exc}; nothing was written") from exc
     active = _active_ids(source, detect_all(env, versions=False))
-    return link_consumers(env, [adapters_by_id[t] for t in active], desired_all(source, active))
+    if desired_all(source, active) != desired:  # it has one key per active tool
+        raise PlanError(f"the shared config or the set of tools changed; {AGAIN}")
 
 
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
@@ -52,7 +62,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     try:
         unfinished = journal.find_unfinished(ctx.env.state_dir)
     except JournalError as exc:
-        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        warn(ctx, exc.advice())
         return 1
     if unfinished:
         warn(ctx, OpenOperationError(unfinished).recovery_hint())
@@ -114,12 +124,16 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     consumers = [adapters_by_id[tid] for tid in active_ids]
 
     def make_plan() -> Plan:
-        return build_plan(ctx.env, active_adapters, desired, kinds=kinds, consumers=consumers)
+        plan = build_plan(ctx.env, active_adapters, desired, kinds=kinds, consumers=consumers)
+        return finalize(ctx.env, plan)
 
     try:
         plan = make_plan()
     except JournalError as exc:
-        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        warn(ctx, exc.advice())
+        return 1
+    except PlanError as exc:
+        warn(ctx, str(exc))
         return 1
 
     # (7) Print plan
@@ -161,7 +175,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             label="sync",
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
-            wanted_links=lambda: _wanted_links_now(ctx.env, adapters_by_id),
+            observer=cli_observer(ctx.env),
+            check_source=lambda: _check_source(ctx.env, adapters_by_id, desired),
+            wanted_links=lambda: link_consumers(ctx.env, consumers, desired),
         )
     except EngineLockedError as exc:
         warn(ctx, str(exc))
@@ -173,7 +189,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
     except JournalError as exc:
-        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        warn(ctx, exc.advice())
         return 1
 
     if op_id:
@@ -183,7 +199,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     try:
         re_plan = make_plan()
     except JournalError as exc:
-        warn(ctx, f"{exc}; restore from backup or reinitialise")
+        warn(ctx, exc.advice())
+        return 1
+    except PlanError as exc:
+        warn(ctx, str(exc))
         return 1
     if re_plan.executable:
         warn(ctx, f"warning: {len(re_plan.executable)} change(s) still pending after apply")

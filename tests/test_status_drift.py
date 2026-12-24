@@ -831,7 +831,15 @@ class AttributionTests(StatusCase):
         plan = Plan(
             [
                 EditFile(path, bytes, None, "add a; remove b", releases=(refs["a"],)),
-                RunCli(["x"], ["y"], "remove b", claims=(refs["b"],)),
+                RunCli(
+                    ["x"],
+                    ["y"],
+                    "remove b",
+                    claims=(refs["b"],),
+                    subject=refs["b"],
+                    storage=self.env.home / "demo.json",
+                    wanted="b",
+                ),
             ]
         )
         with mock.patch("one_setup_all_agents.commands.status.build_plan", return_value=plan):

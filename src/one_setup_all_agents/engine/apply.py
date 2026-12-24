@@ -2,19 +2,20 @@
 
 Order of events for one run (docs/decisions/0005, 0010):
 
-    1. take the engine lock (engine/lock.py); a second run fails fast
-    2. refuse to start if an earlier operation is unfinished (`recover_operation` fixes it), or
-       if a link is no longer right for every tool that uses it (docs/decisions/0027)
-    3. open a new operation in the journal
-    4. for each executable op, in order:
+    1. put the ops in order and refuse two that meet in one place (engine/preflight.py)
+    2. take the engine lock (engine/lock.py); a second run fails fast
+    3. refuse to start if an earlier operation is unfinished (`recover_operation` fixes it), or if
+       anything the plan was made from changed: nothing is written then (docs/decisions/0027)
+    4. open a new operation in the journal, after an older ledger is upgraded
+    5. for each executable op, in order:
          capture the "before" state and write the backup payload (fsynced)
          save the entry as `planned`          <- write-ahead: from here a crash can be put right
-         execute it (atomic write, link, or the CLI through the runner)
+         check it again, execute it (atomic write, link, or the CLI through the runner)
          verify it against the expected "after", save the entry as `done`
-    5. record the ownership delta, update the ledger, mark the operation `done`
-    6. on ANY failure: revert the entries already done in this run, newest first, mark the
+    6. record the ownership delta, update the ledger, mark the operation `done`
+    7. on ANY failure: revert the entries already done in this run, newest first, mark the
        operation `failed`, keep the journal, and raise `ApplyError`
-    7. release the lock
+    8. release the lock
 
 `Unsupported` and `Conflict` entries are never executed. The engine never reads or edits the
 adapters' source of truth; it only runs the ops it is given.
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from pathlib import Path
 
 from .._core.mask import mask_name, mask_text
@@ -39,12 +41,12 @@ from ..model import (
     RunCli,
     WantedLink,
 )
-from . import backup, fsops, journal, links
+from . import backup, clistep, fsops, journal, links, preflight
 from .atomic import atomic_write, resolve_target
 from .errors import (
     ApplyError,
     EngineError,
-    LinkError,
+    NotLaunchedError,
     OpenOperationError,
     PlanError,
     RevertError,
@@ -84,24 +86,6 @@ def _validate(ops: list) -> None:
                 raise PlanError(f"EditFile '{mask_text(op.description)}' has no transform")
 
 
-def _check_links(
-    env: Env, ops: Sequence[Op], wanted_links: Callable[[], Iterable[WantedLink]] | None
-) -> None:
-    """Refuse the whole run, before its operation is opened, when a `Link` is stale."""
-    chosen = [op for op in ops if isinstance(op, Link)]
-    if not chosen:
-        return
-    now = None if wanted_links is None else links.by_place(wanted_links())
-    owned = journal.owned_items(env.state_dir)
-    for op in chosen:
-        try:
-            links.check_shared(op, owned, now)
-        except LinkError as exc:
-            raise PlanError(
-                f"{exc}; nothing was written. Run the command again to see the new plan"
-            ) from exc
-
-
 class _Run:
     """The state of one apply run: the open operation, the runner and the working ownership."""
 
@@ -111,11 +95,14 @@ class _Run:
         op: journal.Operation,
         runner: Runner,
         adopt: Sequence[ItemRef] = (),
+        observer: clistep.CliObserver | None = None,
     ) -> None:
         self.env = env
         self.state_dir = env.state_dir
         self.op = op
         self.runner = runner
+        self.observer = observer
+        self.left: dict[ItemRef, str] = {}  # the state in which the last CLI step left each item
         self.initial_owned = journal.owned_items(env.state_dir)
         self.owned = set(self.initial_owned)
         for ref in adopt:
@@ -151,17 +138,24 @@ class _Run:
 
     # -- the three executable ops ------------------------------------------------------------
 
-    def execute(self, op) -> None:
+    def execute(self, op, place: preflight.Place) -> None:
+        """Run `op`, which must still act on `place`."""
         if isinstance(op, EditFile):
-            self._edit(op)
+            self._edit(op, place)
         elif isinstance(op, Link):
-            self._link(op)
+            self._link(op, place)
         else:
-            self._run_cli(op)
+            self._run_cli(op, place)
 
-    def _edit(self, op: EditFile) -> None:
+    @staticmethod
+    def _check_place(op: Op, place: preflight.Place) -> None:
+        if preflight.place(op) != place:
+            raise EngineError("the path leads to another place than in the plan; nothing written")
+
+    def _edit(self, op: EditFile, place: preflight.Place) -> None:
         entry = self._entry("edit_file", op, path=str(op.path))
         try:
+            self._check_place(op, place)
             real = resolve_target(Path(op.path))  # follows a symlink; a dangling one is an error
             entry["real_path"] = str(real)
             before = backup.capture(self.state_dir, self.op.id, real, entry["seq"])
@@ -208,9 +202,10 @@ class _Run:
             raise
         self._done(entry, op)
 
-    def _link(self, op: Link) -> None:
+    def _link(self, op: Link, place: preflight.Place) -> None:
         entry = self._entry("link", op, path=str(op.link))
         try:
+            self._check_place(op, place)
             current = backup.describe(Path(op.link))
             links.check(op, current, self.owned)
             entry["before"] = backup.capture(
@@ -246,7 +241,7 @@ class _Run:
             raise
         self._done(entry, op)
 
-    def _run_cli(self, op: RunCli) -> None:
+    def _run_cli(self, op: RunCli, place: preflight.Place) -> None:
         entry = self._entry(
             "run_cli",
             op,
@@ -254,12 +249,30 @@ class _Run:
             inverse_argv=list(op.inverse_argv),
             before=None,
             after=None,
+            subject=_refs((op.subject,))[0],
+            storage=clistep.storage_id(op.storage),
+            before_fingerprint=self.left.get(op.subject, op.before),
+            after_fingerprint=None,
         )
         if op.affected:
             entry["affected"] = [{"tool": tool, "kind": kind.value} for tool, kind in op.affected]
         self.op.append(entry)
+        try:  # after the write-ahead, so that nothing slow comes between this look and the launch
+            self._check_place(op, place)  # so `storage` is the identity that the plan had
+            seen = clistep.observe(self.observer, op.subject)
+            problem = clistep.mismatch(seen, entry["storage"], entry["before_fingerprint"])
+            if problem:
+                raise VerificationError(f"CLI entry {entry['seq']} was not run: {problem}")
+        except BaseException as exc:
+            entry["effect"] = "none"  # never launched, so there is nothing to put back
+            self._fail_entry(entry, exc)
+            raise
         try:
             code = self.runner(list(op.argv))
+        except NotLaunchedError as exc:
+            entry["effect"] = "none"
+            self._fail_entry(entry, exc)
+            raise
         except BaseException as exc:  # the exception can contain full argv and captured output
             error = VerificationError(f"CLI entry {entry['seq']} raised {type(exc).__name__}")
             self._fail_entry(entry, error)
@@ -271,6 +284,16 @@ class _Run:
             error = VerificationError(f"CLI entry {entry['seq']} exited with code {code}")
             self._fail_entry(entry, error)
             raise error
+        try:
+            seen = clistep.observe(self.observer, op.subject)
+            entry["after_fingerprint"] = seen.state
+            problem = clistep.unverified(self.observer, op, seen, entry["storage"])
+            if problem:
+                raise VerificationError(f"CLI entry {entry['seq']} is not verified: {problem}")
+        except BaseException as exc:
+            self._fail_entry(entry, exc)
+            raise
+        self.left[op.subject] = seen.state
         self._done(entry, op)
 
     # -- the end of a successful run ---------------------------------------------------------
@@ -295,18 +318,21 @@ def apply_plan(
     pinned: bool = False,
     warn: Callable[[str], None] | None = None,
     wanted_links: Callable[[], Iterable[WantedLink]] | None = None,
+    observer: clistep.CliObserver | None = None,
+    check_source: Callable[[], None] | None = None,
 ) -> str | None:
     """Execute `plan` and return the id of the journal operation that records it.
 
     Returns None, and records nothing, when the plan has nothing to execute and no items to
     adopt. Raises: `EngineLockedError` if another run holds the lock, `OpenOperationError` if an
-    earlier run is unfinished, `PlanError` for a plan that cannot run, and `ApplyError` if an op
-    failed (the entries already done were reverted; `ApplyError.reverted` says whether that
-    finished).
+    earlier run is unfinished, `PlanError` for a plan that cannot run or that no longer fits the
+    current state (nothing was written then), and `ApplyError` if an op failed (the entries already
+    done were reverted; `ApplyError.reverted` says whether that finished).
 
-    `wanted_links` reads again, under the lock, which links all enabled and installed tools want
-    (`plan.link_consumers`). It is called only for a plan with a `Link`, which is refused with
-    `PlanError` when the answer is not the one the plan was made with.
+    `check_source` raises `PlanError` when the shared config is not the one the plan was made from.
+    `wanted_links` says which links all enabled and installed tools want (`plan.link_consumers`);
+    it is called only for a plan with a `Link`. `observer` reads the items of the CLI steps; a plan
+    with a `RunCli` is refused without it. All three are called under the lock.
     """
     new_ops: list[Op] = []
     secret_refusal: str | None = None
@@ -333,26 +359,39 @@ def apply_plan(
     if secret_refusal is not None:
         raise PlanError(secret_refusal)
 
-    working_plan = Plan(new_ops)
+    working_plan = Plan(new_ops, owned=plan.owned, places=plan.places)
     ops = working_plan.executable
     if not ops and not adopt:
         return None
-    if ops:
-        _validate(ops)
+    _validate(ops)
+    previewed = working_plan.places
+    working_plan = preflight.finalize(env, working_plan)
+    if previewed is not None:  # the places that the person confirmed, not the ones of just now
+        working_plan.places = previewed
+    ops = working_plan.executable
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         unfinished = journal.find_unfinished(env.state_dir)
         if unfinished:
             raise OpenOperationError(unfinished)
-        _check_links(env, ops, wanted_links)
+        if check_source is not None:
+            check_source()
+        preflight.check_batch(
+            ops,
+            working_plan,
+            journal.owned_items(env.state_dir),
+            adopt,
+            observer=observer,
+            wanted_links=wanted_links,
+        )
         op = journal.begin(env.state_dir, label, pinned=pinned)
-        run = _Run(env, op, runner, adopt=adopt)
+        run = _Run(env, op, runner, adopt=adopt, observer=observer)
         try:
-            for item in ops:
-                run.execute(item)
+            for item, place in zip(ops, working_plan.places, strict=True):
+                run.execute(item, place)
             run.finish()
         except BaseException as exc:
-            _fail_run(env, op, runner, exc)
+            _fail_run(env, op, runner, exc, observer)
         prune_warnings = journal.prune(env.state_dir)
         if warn:
             for w in prune_warnings:
@@ -360,7 +399,13 @@ def apply_plan(
         return op.id
 
 
-def _fail_run(env: Env, op: journal.Operation, runner: Runner, exc: BaseException) -> None:
+def _fail_run(
+    env: Env,
+    op: journal.Operation,
+    runner: Runner,
+    exc: BaseException,
+    observer: clistep.CliObserver | None,
+) -> None:
     """Revert what this run did, mark the operation failed, and raise (always raises)."""
     last_entry = op.entries[-1] if op.entries else {}
     if last_entry.get("type") == "run_cli" and last_entry["status"] == journal.ENTRY_FAILED:
@@ -369,7 +414,7 @@ def _fail_run(env: Env, op: journal.Operation, runner: Runner, exc: BaseExceptio
         reason = mask_text(f"{type(exc).__name__}: {exc}")
     where = f"operation {op.id} failed ({reason})"
     try:
-        revert_entries(env, op, runner)
+        revert_entries(env, op, runner, observer=observer)
     except Exception as revert_exc:
         op.set_status(journal.FAILED, error=reason, pending_revert=True)
         recovery_hint = f". Run `{recovery_command(op.id)}` to resume recovery"
@@ -456,9 +501,18 @@ def _recapture_safety_copies(env: Env, op: journal.Operation, target_op: journal
 
 
 def recover_locked(
-    env: Env, runner: Runner, *, force: bool = False, recover_id: str | None = None,
+    env: Env,
+    runner: Runner,
+    *,
+    force: bool = False,
+    recover_id: str | None = None,
+    observer: clistep.CliObserver | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> list[str]:
-    """Recover unfinished operations, or just the requested one, under the caller's lock."""
+    """Recover unfinished operations, or just the requested one, under the caller's lock.
+
+    This never upgrades the state directory: a format-1 operation is finished in its own format.
+    """
     unfinished = journal.find_unfinished(env.state_dir)
     if recover_id is not None:
         if recover_id not in unfinished:
@@ -469,14 +523,16 @@ def recover_locked(
             )
         unfinished = [recover_id]
     recovered = []
+    revert = partial(revert_locked, env, runner=runner, force=force, observer=observer, warn=warn)
     for op_id in reversed(unfinished):
         op = journal.load(env.state_dir, op_id)
         if op.kind == "undo" and op.undoes:
             target_op = journal.load(env.state_dir, op.undoes)
             settle_interrupted(target_op)
             if target_op.status == journal.UNDONE or _all_entries_reverted(env, target_op):
-                if target_op.status != journal.UNDONE:
-                    target_op.set_status(journal.UNDONE, reverted_at=journal.now_iso())
+                # Also when it is `undone` already: the crash can have come before the ledger index.
+                reverted_at = target_op.data.get("reverted_at") or journal.now_iso()
+                target_op.set_status(journal.UNDONE, reverted_at=reverted_at)
                 journal.revert_owned(env.state_dir, target_op.data.get("owned_delta"))
                 target_op.data["pending_revert"] = False
                 target_op.save()
@@ -487,19 +543,24 @@ def recover_locked(
             else:
                 if force:
                     _recapture_safety_copies(env, op, target_op)
-                revert_locked(env, target_op, runner, force=force, recovery_id=op.id)
+                revert(target_op, recovery_id=op.id)
                 op.set_status(journal.DONE)
                 op.data["pending_revert"] = False
                 op.save()
                 recovered.append(op_id)
         else:
-            revert_locked(env, op, runner, force=force, recovery_id=op.id)
+            revert(op, recovery_id=op.id)
             recovered.append(op_id)
     return recovered
 
 
 def recover_operation(
-    env: Env, *, force: bool = False, run_cli: Runner | None = None, lock_timeout: float = 0.0
+    env: Env,
+    *,
+    force: bool = False,
+    run_cli: Runner | None = None,
+    lock_timeout: float = 0.0,
+    observer: clistep.CliObserver | None = None,
 ) -> list[str]:
     """Put right every unfinished operation (a crash left it `open`), newest first.
 
@@ -509,4 +570,4 @@ def recover_operation(
     """
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout):
-        return recover_locked(env, runner, force=force)
+        return recover_locked(env, runner, force=force, observer=observer)

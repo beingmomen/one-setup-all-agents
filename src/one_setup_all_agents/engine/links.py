@@ -161,15 +161,20 @@ def _require_owned(op: Link, owned: set[tuple[str, str, str]], what: str) -> Non
         raise LinkError(f"refusing to {what} {op.link}: the ledger does not record it as owned")
 
 
-def check(op: Link, current: dict, owned: set[tuple[str, str, str]]) -> None:
-    """Refuse the op (LinkError) unless it may act on what is at the link path now."""
+def check(
+    op: Link, current: dict, owned: set[tuple[str, str, str]], *, target_comes: bool = False
+) -> None:
+    """Refuse the op (LinkError) unless it may act on what is at the link path now.
+
+    `target_comes`: an earlier op of the same batch makes the target, so it may be missing still.
+    """
     if op.transfer:
         _check_transfer(op, owned)
         return
     state = current["state"]
     if state == "file":
         raise LinkError(f"{op.link} is a regular file; refusing to replace it with a link")
-    if op.target is not None and not os.path.isdir(fsops.os_path(op.target)):
+    if op.target is not None and not target_comes and not os.path.isdir(fsops.os_path(op.target)):
         raise LinkError(f"link target {op.target} is not an existing folder")
     if state == "absent":
         return

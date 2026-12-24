@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adapters: the optional methods `raw_member`, `raw_keys` and `owned_view`. An adapter without `raw_member` is still reported per kind (#15).
 
 ### Changed
+- The state directory has a new format, 2. The first `init`, `sync` or `undo` of this version that writes an operation upgrades it. From then on 0.1.2 and older refuse `status`, `sync` and `undo` there, and change nothing. Run `all-agents sync` before you upgrade. Commands that only read or preview, and a cancelled or refused run, never upgrade; while an operation of the older version is unfinished, `sync` refuses and names the `undo --recover` command that finishes it (#16).
+- A state directory that a newer version wrote is refused with a message that says so, instead of the advice to reinitialise (#16).
+- `sync` runs the commands of the tools first, then writes shared source files, then files and links of the tools. When the first command fails, no file has changed (#16).
+- `sync` checks everything again after the confirmation and before it opens an operation: the shared config, the ownership record, every file, link and MCP server it is about to change, and where each path leads. If one of them changed, it writes nothing. Before, a changed file was noticed half way and the run was reverted (#16).
+- `sync` refuses two changes that meet in one file or folder, also through a link, for example two tools whose instructions files are links to one file. `status` shows them as blocked (#16).
+- Claude Code: `sync` reads each MCP server right before and after the command that changes it. A server that changed after the preview is left alone. A command that exits with 0 but does not leave the wanted server needs manual recovery (#16).
+- Claude Code: `sync` reports a conflict, and writes nothing for that server, when it would replace or remove an entry with a field that the Claude CLI drops or rewrites, for example `cwd` or a missing `args`. Before, such an entry could not be put back as it was (#16).
+- When the program of a tool command is not found, nothing ran: `sync` puts back what it changed, and `undo` works again as soon as the program is back, without `--force` (#16).
+- `undo` stops before it restores anything when an MCP server that a tool command wrote has changed since, cannot be read, or is kept in another place now. `--force` does not override this. It only confirms that you put the server back by hand, and `undo` checks that you did (#16).
+- `undo` of an operation of 0.1.2 or older works as before, with a warning when it has tool commands, because their result cannot be checked (#16).
+- Adapters: a `RunCli` op must say which item it changes (`subject`, `storage`, `before`, `wanted`, and `keeps` for fields to carry over), and its adapter must override `raw_member` and `owned_view` (#16).
 - `status` exits 2 only when `sync` would change an item's content, an item is blocked, a file cannot be read, or an operation is unfinished. A change of only the ownership record no longer causes exit 2 (#15).
 - `status` treats an installed tool that `config.toml` does not list as disabled, as `sync` already did (#15).
 - When one tool withdraws a skill link that another tool still wants, the preview says who releases and who keeps it, or takes it over, and that nothing changes on disk (#16).
@@ -26,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Document the Python module workaround for Windows 11 Smart App Control blocking the CLI launchers (#21).
 
 ### Fixed
+- `undo`: when the process was killed just before the record of the undone operation was updated, the next `undo` finishes it. Before, every later `undo` failed with "there is nothing to revert" (#16).
+- `init` takes one snapshot of a file that two tools share through a link (#16).
 - `sync --tool` no longer removes a skill link that another enabled tool still uses, for example the folder that Codex and OpenCode share. This also holds when the skills folder of one tool is itself a link to the folder of another (#16).
 - A shared skill that was copied instead of linked is no longer replaced by a link when one tool withdraws it, and a copy that is out of date no longer counts as what the other tool wants (#16).
 - `undo` of an ownership change of a shared skill link leaves the link alone. Before, it was refused when the link had changed since, and `--force` rewrote it (#16).

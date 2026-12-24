@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import re
@@ -14,14 +13,13 @@ from unittest.mock import patch
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from claude_support import FakeClaudeCli, make_fake_binary
 from engine_support import EngineCase, FakeRunner
+from format1_support import Format1
 from one_setup_all_agents._core.jsonc import loads as load_jsonc
 from one_setup_all_agents.cli import main
 from one_setup_all_agents.config_source import MCP_NAME, SOURCE_CONFIG_NAME
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import journal
-from one_setup_all_agents.engine.apply import apply_plan
-from one_setup_all_agents.engine.errors import ApplyError, BackupError
-from one_setup_all_agents.model import EditFile, Plan, RunCli
+from one_setup_all_agents.engine.errors import BackupError
 
 TESTS = Path(__file__).resolve().parent
 
@@ -167,6 +165,15 @@ class CliRecoveryTests(EngineCase):
         self.claude_file.write_text(json.dumps(before), encoding="utf-8")
         calls_before = len(self.claude.calls)
         code, out, err = self.call("undo", "--force")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("its item is in another state", err)
+        self.assertEqual(self.document(), before)
+        self.assertEqual(journal.find_unfinished(self.state), [op_id])
+
+        # The entry of the user is put aside: the item is as it was before the failed step.
+        del before["mcpServers"]["demo-server"]
+        self.claude_file.write_text(json.dumps(before), encoding="utf-8")
+        code, out, err = self.call("undo", "--force")
         self.assertEqual(code, 0, err)
         self.assertIn(f"acknowledged manual recovery for operation {op_id}, CLI entry", out)
         self.assertIn("2 more can be undone", out)
@@ -311,18 +318,14 @@ class CliRecoveryTests(EngineCase):
         self.assertNotIn(f"all-agents undo --recover {target_id}", out)
 
     def test_acknowledgement_keeps_drift_and_verified_inverse_checks(self):
+        """A format-1 operation: only there can a file edit come before a failed CLI step."""
         path = self.write(self.home / "demo.txt", b"original")
-        plan = Plan([
-            EditFile(
-                path, lambda _: b"changed", hashlib.sha256(b"original").hexdigest(),
-                "change demo file",
-            ),
-            RunCli(["tool", "do"], ["tool", "undo"], "verified CLI step"),
-            RunCli(["tool", "fail"], ["tool", "unsafe"], "unverified CLI step"),
-        ])
-        with self.assertRaises(ApplyError):
-            apply_plan(self.env, plan, label="sync", run_cli=FakeRunner(fail_on=[["tool", "fail"]]))
-        (op_id,) = journal.find_unfinished(self.state)
+        old = Format1(self.env)
+        old.edit(path, b"changed")
+        old.cli(["tool", "do"], ["tool", "undo"], "verified CLI step")
+        old.cli(["tool", "fail"], ["tool", "unsafe"], "unverified CLI step", code=1)
+        op_id = old.write("failed")
+        self.assertEqual(journal.find_unfinished(self.state), [op_id])
         code, out, _ = self.call("status", "--json")
         self.assertEqual(code, 2)
         (unfinished,) = json.loads(out)["unfinished_operations"]

@@ -6,12 +6,13 @@ import os
 import stat
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
-from engine_support import POSIX, EngineCase, FakeRunner
+from engine_support import POSIX, EngineCase, FakeRunner, can_make_dir_link
 from one_setup_all_agents.adapters import all_adapters
-from one_setup_all_agents.engine import journal
+from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.engine.apply import apply_plan
 from one_setup_all_agents.engine.backup import payload_path
 from one_setup_all_agents.engine.journal import op_dir
@@ -104,6 +105,21 @@ class SnapshotTests(EngineCase):
         report = revert_operation(self.env, op_id, run_cli=FakeRunner())
         self.assertEqual(report.op_id, op_id)
         self.assertEqual(self.listing(self.home), before_listing)
+
+    def test_a_file_that_two_tools_share_through_a_link_gets_one_snapshot(self):
+        if not can_make_dir_link(self.root):
+            self.skipTest("this machine cannot create a directory link")
+        adapters = all_adapters()[:2]
+        real = self.write(self.home / "real" / "AGENTS.md", b"shared\n")
+        fsops.create_dir_link(self.home / "alias", real.parent)
+        found = {adapters[0].id: [real], adapters[1].id: [self.home / "alias" / "AGENTS.md"]}
+        by_id = {
+            tool: SimpleNamespace(id=tool, label=tool, snapshot_files=lambda _e, _s, p=paths: p)
+            for tool, paths in found.items()
+        }
+        ops, messages = snapshot_ops(self.env, by_id, self._installed_detections(adapters))
+        self.assertEqual((len(ops), messages), (1, []))
+        self.assertIsNotNone(apply_plan(self.env, Plan(tuple(ops)), label="snapshot"))
 
     def test_planted_secret_not_in_journal_json_or_plan(self):
         adapter = all_adapters()[0]

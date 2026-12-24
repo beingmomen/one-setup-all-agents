@@ -24,14 +24,13 @@ from one_setup_all_agents.cli import main
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import apply, fsops, journal
 from one_setup_all_agents.engine import undo as undo_mod
-from one_setup_all_agents.engine.errors import RevertError
+from one_setup_all_agents.engine.errors import ApplyError, RevertError
 from one_setup_all_agents.model import (
     EditFile,
     ItemRef,
     Kind,
     Link,
     Plan,
-    RunCli,
     Scope,
 )
 
@@ -324,20 +323,17 @@ class UndoMatrixLinkTests(EngineCase):
 class UndoMatrixRunCliTests(EngineCase):
     def setUp(self):
         super().setUp()
-        self.runner = FakeRunner()
+        self.runner = self.tool()
+
+    def apply(self, plan, label):
+        return apply.apply_plan(
+            self.env, plan, label=label, run_cli=self.runner, observer=self.runner.observer
+        )
 
     def test_inverses_run_through_runner_in_reverse_order(self):
-        op1 = RunCli(
-            argv=("tool", "add", "first"),
-            inverse_argv=("tool", "remove", "first"),
-            description="add first",
-        )
-        op2 = RunCli(
-            argv=("tool", "add", "second"),
-            inverse_argv=("tool", "remove", "second"),
-            description="add second",
-        )
-        op_id = apply.apply_plan(self.env, Plan([op1, op2]), label="run-cli", run_cli=self.runner)
+        op1 = self.runner.step(["tool", "add", "first"], ["tool", "remove", "first"], "add first")
+        op2 = self.runner.step(["tool", "add", "second"], ["tool", "remove", "second"], "add second")
+        op_id = self.apply(Plan([op1, op2]), label="run-cli")
         self.assertIsNotNone(op_id)
         self.assertEqual(
             self.runner.calls,
@@ -345,7 +341,7 @@ class UndoMatrixRunCliTests(EngineCase):
         )
 
         self.runner.calls.clear()
-        res = undo_mod.undo(self.env, run_cli=self.runner)
+        res = undo_mod.undo(self.env, run_cli=self.runner, observer=self.runner.observer)
         self.assertIsNotNone(res)
         self.assertEqual(
             self.runner.calls,
@@ -353,17 +349,9 @@ class UndoMatrixRunCliTests(EngineCase):
         )
 
     def test_failing_inverse_raises_revert_error_with_partial_state(self):
-        op1 = RunCli(
-            argv=("tool", "add", "1"),
-            inverse_argv=("tool", "remove", "1"),
-            description="add 1",
-        )
-        op2 = RunCli(
-            argv=("tool", "add", "2"),
-            inverse_argv=("tool", "remove", "2"),
-            description="add 2",
-        )
-        apply.apply_plan(self.env, Plan([op1, op2]), label="run-cli-fail", run_cli=self.runner)
+        op1 = self.runner.step(["tool", "add", "1"], ["tool", "remove", "1"], "add 1")
+        op2 = self.runner.step(["tool", "add", "2"], ["tool", "remove", "2"], "add 2")
+        self.apply(Plan([op1, op2]), label="run-cli-fail")
 
         # Runner returns exit code 1 when attempting inverse of op2
         def failing_runner(argv: list[str]) -> int:
@@ -372,7 +360,9 @@ class UndoMatrixRunCliTests(EngineCase):
             return 0
 
         with self.assertRaises(RevertError) as ctx:
-            undo_mod.undo(self.env, run_cli=failing_runner)
+            undo_mod.undo(
+                self.env, run_cli=failing_runner, observer=self.runner.observer
+            )
 
         self.assertFalse(ctx.exception.partial)
         loaded = journal.load(self.state, journal.list_operations(self.state)[0]["id"])
@@ -381,45 +371,29 @@ class UndoMatrixRunCliTests(EngineCase):
 
     def test_failed_command_is_not_inverted(self):
         # A plan with two commands, second one fails during apply
-        op1 = RunCli(
-            argv=("tool", "add", "ok"),
-            inverse_argv=("tool", "remove", "ok"),
-            description="add ok",
-        )
-        op2 = RunCli(
-            argv=("tool", "add", "fail"),
-            inverse_argv=("tool", "remove", "fail"),
-            description="add fail",
-        )
+        op1 = self.runner.step(["tool", "add", "ok"], ["tool", "remove", "ok"], "add ok")
+        op2 = self.runner.step(["tool", "add", "fail"], ["tool", "remove", "fail"], "add fail")
 
-        def runner_fail_on_second(argv: list[str]) -> int:
-            if "fail" in argv:
-                return 42
-            return 0
-
-        with self.assertRaises(Exception):
-            apply.apply_plan(
-                self.env, Plan([op1, op2]), label="cli-fail", run_cli=runner_fail_on_second
-            )
-
-        # Loaded journal should show op1 inverted and op2 skipped
+        self.runner.fail_on.append(["tool", "add", "fail"])
+        with self.assertRaises(ApplyError) as ctx:
+            self.apply(Plan([op1, op2]), label="cli-fail")
+        self.assertFalse(ctx.exception.reverted)
+        self.assertEqual(self.runner.calls, [["tool", "add", "ok"], ["tool", "add", "fail"]])
         loaded_ops = journal.list_operations(self.state)
         self.assertEqual(len(loaded_ops), 1)
         self.assertEqual(loaded_ops[0]["status"], journal.FAILED)
 
     def test_runner_exception_text_dropped_in_revert_error(self):
-        op = RunCli(
-            argv=("tool", "config"),
-            inverse_argv=("tool", "config"),
-            description="set-token config",
-        )
-        apply.apply_plan(self.env, Plan([op]), label="secret-op", run_cli=self.runner)
+        op = self.runner.step(["tool", "config"], ["tool", "restore"], "set-token config")
+        self.apply(Plan([op]), label="secret-op")
 
         def runner_raises(argv: list[str]) -> int:
             raise RuntimeError("sensitive internal failure detail: token 12345")
 
         with self.assertRaises(RevertError) as ctx:
-            undo_mod.undo(self.env, run_cli=runner_raises)
+            undo_mod.undo(
+                self.env, run_cli=runner_raises, observer=self.runner.observer
+            )
 
         err_msg = str(ctx.exception)
         self.assertIn("could not run (RuntimeError)", err_msg)

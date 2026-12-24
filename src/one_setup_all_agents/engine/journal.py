@@ -16,6 +16,10 @@ folders (docs/decisions/0002); on Windows the folders have a private ACL that th
 
 `owned` in the ledger is `{tool: {kind: [item key, ...]}}`. Inside the engine an item is the
 triple `(tool, kind value, key)`.
+
+Versions (docs/decisions/0027): format 1 and 2 are read, format 2 is written. `begin` upgrades the
+ledger just before it opens an operation. Everything else keeps the version of the file it changes,
+so a targeted recovery of a format-1 operation does not upgrade.
 """
 
 from __future__ import annotations
@@ -30,12 +34,14 @@ from pathlib import Path
 
 from . import fsops
 from .atomic import atomic_write
-from .errors import JournalError
+from .errors import JournalError, NewerFormatError
 
 JOURNAL_FORMAT = "one-setup-all-agents/journal"
-JOURNAL_VERSION = 1
+JOURNAL_VERSION = 2
 LEDGER_FORMAT = "one-setup-all-agents/ledger"
-LEDGER_VERSION = 1
+LEDGER_VERSION = 2
+#: The format of 0.1.2 and older: its CLI entries do not say which item they change.
+LEGACY_VERSION = 1
 
 OPEN, DONE, FAILED, UNDONE = "open", "done", "failed", "undone"
 STATUSES = (OPEN, DONE, FAILED, UNDONE)
@@ -116,16 +122,22 @@ def _read_json(path: Path, fmt: str, version: int) -> dict:
         raise JournalError(f"cannot read {path.name}: {type(exc).__name__}") from exc
     if not isinstance(doc, dict) or doc.get("format") != fmt:
         raise JournalError(f"{path.name} is not a {fmt} file")
-    if doc.get("version") != version:
-        raise JournalError(f"{path.name} has version {doc.get('version')}; expected {version}")
+    found = doc.get("version")
+    if type(found) is int and found > version:
+        raise NewerFormatError(
+            f"{path.name} was written by a newer version of all-agents (format {found}; this "
+            f"version knows up to {version}). Use that newer version with this state directory"
+        )
+    if type(found) is not int or found < LEGACY_VERSION:
+        raise JournalError(f"{path.name} has an unknown version")
     return doc
 
 
 # -- the ledger --------------------------------------------------------------------------------
 
 
-def _empty_ledger() -> dict:
-    return {"format": LEDGER_FORMAT, "version": LEDGER_VERSION, "owned": {}, "operations": []}
+def _empty_ledger(version: int = LEDGER_VERSION) -> dict:
+    return {"format": LEDGER_FORMAT, "version": version, "owned": {}, "operations": []}
 
 
 def read_ledger(state_dir: Path) -> dict:
@@ -141,11 +153,28 @@ def write_ledger(state_dir: Path, ledger: dict) -> None:
     _write_json(ledger_path(state_dir), ledger)
 
 
-def update_ledger(state_dir: Path, mutate: Callable[[dict], None]) -> None:
-    """Read the ledger, let `mutate` change it, write it back atomically."""
-    ledger = read_ledger(state_dir)
+def update_ledger(
+    state_dir: Path, mutate: Callable[[dict], None], *, version: int = LEDGER_VERSION
+) -> None:
+    """Read the ledger, let `mutate` change it, write it back atomically in the format it had.
+
+    `version` is the format of a ledger that does not exist yet.
+    """
+    if ledger_path(state_dir).is_file():
+        ledger = read_ledger(state_dir)
+    else:
+        ledger = _empty_ledger(version)
     mutate(ledger)
     write_ledger(state_dir, ledger)
+
+
+def upgrade_ledger(state_dir: Path) -> None:
+    """Bring the ledger to the current format. From here on 0.1.2 refuses this state directory.
+
+    The caller holds the lock and has checked that no operation is unfinished.
+    """
+    if read_ledger(state_dir)["version"] != LEDGER_VERSION:
+        update_ledger(state_dir, lambda ledger: ledger.__setitem__("version", LEDGER_VERSION))
 
 
 def owned(state_dir: Path) -> dict[str, dict[str, list[str]]]:
@@ -258,6 +287,10 @@ class Operation:
         return self.data["status"]
 
     @property
+    def version(self) -> int:
+        return self.data["version"]
+
+    @property
     def label(self) -> str:
         return self.data["label"]
 
@@ -300,7 +333,11 @@ class Operation:
         self.data["status"] = status
         self.data.update(fields)
         self.save()
-        update_ledger(self.state_dir, lambda ledger: _set_index_status(ledger, self.id, status))
+        update_ledger(
+            self.state_dir,
+            lambda ledger: _set_index_status(ledger, self.id, status),
+            version=self.version,
+        )
 
 
 def begin(
@@ -312,9 +349,10 @@ def begin(
     pinned: bool = False,
     now: datetime | None = None,
 ) -> Operation:
-    """Open a new operation (status `open`) and return it."""
+    """Open a new operation (status `open`) and return it. Upgrades an older ledger first."""
     state_dir = Path(state_dir)
     ensure_state_dir(state_dir)
+    upgrade_ledger(state_dir)
     fsops.ensure_private_dir(ops_dir(state_dir))
     while True:
         op_id = new_op_id(now)

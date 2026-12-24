@@ -21,7 +21,7 @@ A new tool is:
    - `detect(env)`: is the tool installed, where is its binary and config, which version.
    - `paths(env, scope)`: where it keeps instructions, MCP servers and skills, per OS. Honor the tool's own override variables.
    - `read_instructions`, `read_mcp`, `read_skills`: what is configured now.
-   - `plan_instructions`, `plan_mcp`, `plan_skills`: pure functions that return `Op` objects (`EditFile`, `RunCli`, `Link`). Touch only entries the tool owns (the `owned` argument, a `frozenset` of item keys: server names, skill names, or `instructions`). List the items an op creates in `claims` and the ones it removes in `releases`. Report an existing, unowned entry that is in the way as a `Conflict` instead of writing. Every `RunCli` needs an inverse command.
+   - `plan_instructions`, `plan_mcp`, `plan_skills`: pure functions that return `Op` objects (`EditFile`, `RunCli`, `Link`). Touch only entries the tool owns (the `owned` argument, a `frozenset` of item keys: server names, skill names, or `instructions`). List the items an op creates in `claims` and the ones it removes in `releases`. Report an existing, unowned entry that is in the way as a `Conflict` instead of writing. Every `RunCli` needs an inverse command, and the item it changes with its storage, its state before and the wanted value (see `docs/adding-a-tool.md`).
    - Kinds the tool cannot express need no code: the base class reports them as `Unsupported` so the plan shows the gap.
    - If the tool cannot store a field of the neutral model, override `normalize_mcp` (or `normalize_instructions`) to say exactly which.
    - `notes()`: known limits worth showing to the user.

@@ -267,7 +267,7 @@ class CmdSyncTests(EngineCase):
         (op_id,) = journal.find_unfinished(self.state)
         self.assertIn(f"`all-agents undo --recover {op_id} --force`", err.getvalue())
         self.assertNotIn(f"`all-agents undo --recover {op_id}`", err.getvalue())
-        self.assertNotEqual(self.listing(self.home), before_home)
+        self.assertEqual(self.listing(self.home), before_home, "the CLI step runs before any file")
 
     def test_j_source_error_bad_version_exits_one_and_writes_nothing(self):
         config_file = self.env.config_dir / SOURCE_CONFIG_NAME

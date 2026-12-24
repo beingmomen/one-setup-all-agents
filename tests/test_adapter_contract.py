@@ -268,10 +268,19 @@ class CliWithoutInverse(ExampleCliAdapter):
 class CliWithWrongInverse(ExampleCliAdapter):
     """The inverse of a removal runs but does not bring the server back as it was."""
 
-    @staticmethod
-    def _remove(name, existing, description, releases=()):
-        op = ExampleCliAdapter._remove(name, existing, description, releases)
+    def _remove(self, path, name, existing, description, releases=()):
+        op = super()._remove(path, name, existing, description, releases)
         return replace(op, inverse_argv=["example-cli", "mcp", "add", name, "{}"])
+
+
+class CliWithoutSubject(ExampleCliAdapter):
+    """Runs a command without saying which item it changes."""
+
+    def plan_mcp(self, env, scope, desired, owned):
+        return [
+            replace(op, subject=None, storage=None) if isinstance(op, RunCli) else op
+            for op in super().plan_mcp(env, scope, desired, owned)
+        ]
 
 
 class ObservesItems(ExampleAdapter):

@@ -8,7 +8,7 @@ import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import POSIX, WINDOWS, EngineCase, can_make_dir_link
 from one_setup_all_agents.engine import fsops, journal
 from one_setup_all_agents.engine.apply import apply_plan
-from one_setup_all_agents.engine.errors import ApplyError
+from one_setup_all_agents.engine.errors import ApplyError, PlanError
 from one_setup_all_agents.engine.revert import revert_operation
 from one_setup_all_agents.model import ItemRef, Kind, Link, Plan
 
@@ -84,9 +84,9 @@ class NativeLinkTests(LinkCase):
         self.assertEqual(entry["before"], {**entry["after"]})
 
     def test_the_target_must_be_an_existing_folder(self):
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.link(target=self.home / "no-such-folder"))
-        self.assertIn("not an existing folder", str(ctx.exception.__cause__))
+        self.assertIn("not an existing folder", str(ctx.exception))
         self.assertFalse(os.path.lexists(self.dest))
 
 
@@ -111,22 +111,22 @@ class RemovalTests(LinkCase):
         fsops.make_dirs(self.dest.parent)
         fsops.create_dir_link(self.dest, self.src)  # the user's own link
         before = self.listing()
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.remove())
-        self.assertIn("does not record it as owned", str(ctx.exception.__cause__))
+        self.assertIn("does not record it as owned", str(ctx.exception))
         self.assertEqual(self.listing(), before)
 
     def test_a_removal_that_names_no_released_item_is_refused(self):
         self.apply(self.link())
         before = self.listing()
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.remove(releases=()))
-        self.assertIn("does not say which owned item", str(ctx.exception.__cause__))
+        self.assertIn("does not say which owned item", str(ctx.exception))
         self.assertEqual(self.listing(), before)
 
     def test_releasing_another_item_than_the_one_owned_is_refused(self):
         self.apply(self.link())
-        with self.assertRaises(ApplyError):
+        with self.assertRaises(PlanError):
             self.apply(self.remove(releases=(OTHER,)))
         self.assertTrue(os.path.lexists(self.dest))
 
@@ -135,16 +135,16 @@ class RemovalTests(LinkCase):
         journal.set_owned(self.state, "example", "skills", ["demo-skill"])  # even if "owned"
         before = self.listing()
         for op in (self.remove(), self.link()):
-            with self.assertRaises(ApplyError):
+            with self.assertRaises(PlanError):
                 self.apply(op)
             self.assertEqual(self.listing(), before)
 
     def test_a_regular_file_is_never_replaced_by_a_link(self):
         self.write(self.dest, b"a file where the link should go")
         before = self.listing()
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.link())
-        self.assertIn("regular file", str(ctx.exception.__cause__))
+        self.assertIn("regular file", str(ctx.exception))
         self.assertEqual(self.listing(), before)
 
     def test_removing_something_already_gone_is_a_harmless_no_op(self):
@@ -203,9 +203,9 @@ class CopyFallbackTests(LinkCase):
         with self.fail_linking():
             self.apply(self.link(allow_copy_fallback=True))
         self.write(self.dest / "SKILL.md", b"edited by the user\n")
-        with self.assertRaises(ApplyError) as ctx:
+        with self.assertRaises(PlanError) as ctx:
             self.apply(self.remove())
-        self.assertIn("edited after", str(ctx.exception.__cause__))
+        self.assertIn("edited after", str(ctx.exception))
         self.assertEqual((self.dest / "SKILL.md").read_bytes(), b"edited by the user\n")
 
     def test_undo_refuses_to_delete_a_copy_that_changed_since(self):

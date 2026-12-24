@@ -328,6 +328,11 @@ class RunCli:
     """Run a tool's own CLI because the tool owns the file (for example to edit its MCP list).
 
     `inverse_argv` is required: undo runs it. An op without an inverse is not allowed.
+
+    The engine also refuses to run an op that does not say which item it changes and what must
+    become of it (docs/decisions/0027). It reads the item right before and after the command
+    through the adapter's `raw_member` and `owned_view`, and an undo runs the inverse only when the
+    item is still as the command left it.
     """
 
     argv: Sequence[str]
@@ -336,6 +341,17 @@ class RunCli:
     claims: tuple[ItemRef, ...] = ()
     releases: tuple[ItemRef, ...] = ()
     affected: tuple[tuple[str, Kind], ...] = ()  # provenance without an ownership change
+    #: The one item this command changes, also when it neither claims nor releases it.
+    subject: ItemRef | None = None
+    #: The file of the tool that holds the item.
+    storage: Path | None = None
+    #: `clistep.fingerprint` of the stored item that the plan was made from. For a later step on
+    #: the same item the engine uses what the step before it left.
+    before: str | None = None
+    #: The neutral value the item must have afterwards; None: it must be gone.
+    wanted: str | McpServer | SkillRef | None = None
+    #: True when the stored item still has the fields that the adapter promised to carry over. Pure.
+    keeps: Callable[[bytes], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -397,9 +413,17 @@ EXECUTABLE_OPS = (EditFile, RunCli, Link)
 
 @dataclass
 class Plan:
-    """An ordered list of operations produced by the adapters, ready for review or apply."""
+    """An ordered list of operations produced by the adapters, ready for review or apply.
+
+    `owned` and `places` are what the engine knew when it made the plan. It compares them with the
+    state under the lock, before it writes anything (docs/decisions/0027).
+    """
 
     ops: list[Op] = field(default_factory=list)
+    #: The `(tool, kind value, key)` triples that the ledger recorded as owned.
+    owned: frozenset[tuple[str, str, str]] | None = field(default=None, repr=False, compare=False)
+    #: One identity per executable op (`preflight.places`).
+    places: tuple | None = field(default=None, repr=False, compare=False)
 
     @property
     def executable(self) -> list[Op]:

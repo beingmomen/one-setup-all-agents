@@ -39,7 +39,9 @@ plans `RunCli` ops (the proven behaviour of the prototype this project comes fro
 never touched. Changing an owned server is a remove followed by an add (the CLI has no update):
 two ops, so the engine's revert puts the old entry back if the add fails (ADR 0010). The file is
 only READ here, to compare; a torn read (a session writing at that moment) is retried once.
-Because the engine cannot re-read a file it does not know, "verified" means exit code 0 (ADR 0010).
+Every step names the server it changes, `.claude.json` as its storage and the state it was planned
+from. The engine reads that one server right before and after each command (`raw_member`,
+`owned_view`), so a server that a session changed in between is never overwritten (ADR 0027).
 
 The CLI is found through `ALL_AGENTS_CLAUDE_BIN` (a path to the binary; the prototype's variable)
 or else `PATH`. Without it the MCP changes cannot run: each affected server becomes a `Conflict`
@@ -55,7 +57,11 @@ MCP entry format
 A secret is referenced by variable name only, in Claude Code's own `${NAME}` syntax (it expands
 `${VAR}` and `${VAR:-default}` in command, args, env, url and headers). `type` is always written:
 an entry with a `url` and no `type` is a configuration error in Claude Code. Keys of an owned
-entry that this adapter does not own (`oauth`, `headersHelper`, ...) survive a change.
+entry that this adapter does not own (`timeout`, `oauth`, `headersHelper`, ...) survive a change.
+
+`claude mcp add-json` drops or rewrites a field that it does not know for that transport, without an
+error. An owned entry with such a field could not be put back, so a change or a removal of it is a
+`Conflict` (`_STORED_FIELDS`, `_not_stored`).
 
 What Claude Code cannot store is reported as `Unsupported` (never dropped silently): `cwd` (not a
 documented key), `startup_timeout_sec` (only the global `MCP_TIMEOUT`), and for an http server
@@ -90,7 +96,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import ClassVar
 
@@ -103,6 +109,7 @@ from .._core.mask import (
     looks_like_credential,
     mask_name,
 )
+from ..engine.clistep import fingerprint
 from ..model import (
     HEADER_SCHEME_PATTERN,
     HEADER_SCHEME_RE,
@@ -132,6 +139,7 @@ from ._common import (
     entry_view,
     find_binary,
     is_absolute,
+    json_bytes,
     linked_skill_view,
     parse_version,
     plan_skill_links,
@@ -174,6 +182,23 @@ _HEADER_REF = re.compile(
     rf"^(?:(?P<scheme>{HEADER_SCHEME_PATTERN}) )?\$\{{(?P<var>[A-Za-z_][A-Za-z0-9_]*)\}}\Z"
 )
 _HTTP_TYPES = frozenset({"http", "sse", "streamable-http"})
+
+#: What `claude mcp add-json ... -s user` stores unchanged, per transport: field -> JSON type.
+#: Checked with Claude Code 2.1.357, which drops every other field without an error. A field that is
+#: not listed counts as not stored, so one that a newer version adds is a conflict, never a loss.
+_STORED_ANYWHERE = {"type": str, "timeout": int, "alwaysLoad": bool}
+_STORED_REMOTE = {
+    **_STORED_ANYWHERE, "url": str, "headers": dict, "headersHelper": str, "oauth": dict,
+}
+_STORED_FIELDS = {
+    "stdio": {**_STORED_ANYWHERE, "command": str, "args": list, "env": dict},
+    "http": _STORED_REMOTE,
+    "sse": _STORED_REMOTE,
+}
+_STORED_OAUTH = {"clientId": str, "callbackPort": int}
+#: The fields an entry must have: without `args` it is stored with an empty list, without the other
+#: two it is refused.
+_REQUIRED_FIELDS = {"stdio": ("command", "args"), "http": ("url",), "sse": ("url",)}
 
 
 def _credential_in_ref(match: re.Match) -> bool:
@@ -485,6 +510,12 @@ def _patched(old: Mapping, fresh: Mapping) -> dict:
     return new
 
 
+def _has_fields(kept: Mapping, member: bytes) -> bool:
+    """Does the stored entry `member` still have the fields of the old entry in `kept`?"""
+    entry = json.loads(member)
+    return isinstance(entry, dict) and all(k in entry and entry[k] == v for k, v in kept.items())
+
+
 #: A plain `${NAME}` (no `${NAME:-fallback}`, whose fallback may be a literal secret).
 _REFERENCE_ONLY = re.compile(
     rf"(?:(?P<scheme>{HEADER_SCHEME_PATTERN}) )?\$\{{(?P<var>[A-Za-z_][A-Za-z0-9_]*)\}}"
@@ -561,6 +592,42 @@ def _unsafe_field(entry: Mapping) -> str | None:
         if _is_literal_header(value):
             return f"headers.{mask_name(name)}"
     return None
+
+
+def _not_stored(entry: Mapping) -> str | None:
+    """The first field that `claude mcp add-json` would not store as it is in `entry`, if any."""
+    kind = entry.get("type", "stdio")  # a missing type stays missing, and means stdio
+    known = _STORED_FIELDS.get(kind) if isinstance(kind, str) else None
+    if known is None or ("type" not in entry and "url" in entry):
+        return "type"
+    for field in _REQUIRED_FIELDS[kind]:
+        if field not in entry:
+            return field
+    for field, value in entry.items():
+        if type(value) is not known.get(field):  # exact, because True is an int
+            return field
+    for field, value in entry.get("oauth", {}).items():
+        if type(value) is not _STORED_OAUTH.get(field):
+            return f"oauth.{mask_name(field)}"
+    for field in ("args", "env", "headers"):
+        value = entry.get(field, [])
+        items = value.values() if isinstance(value, dict) else value
+        if not all(isinstance(item, str) for item in items):
+            return field
+    return None
+
+
+def _not_stored_reason(name: str, field: str, entry: Mapping) -> str:
+    if field == "args" and field not in entry:
+        problem = "the entry has no args, and the claude CLI would store it with an empty list"
+        advice = 'add `"args": []` to the entry'
+    else:
+        problem = f"the claude CLI does not store {mask_name(field)} as it is in this entry"
+        advice = (
+            "change or remove this server by hand "
+            f"(`claude mcp remove {mask_name(name)} -s {MCP_SCOPE}`)"
+        )
+    return f"{problem}, so a change could not be undone; {advice}; left alone"
 
 
 def _secret_reason(field: str) -> str:
@@ -749,12 +816,23 @@ class ClaudeCodeAdapter(ToolAdapter):
         disabled: set[str] = set()
         steps: list[tuple[str, list[RunCli]]] = []  # (server name, its ops in order)
 
-        def add_op(name: str, entry: dict) -> RunCli:
+        def state(name: str) -> str:
+            return fingerprint(json_bytes(config.members[name]) if name in config.members else None)
+
+        def add_op(
+            name: str, server: McpServer, entry: dict, old: Mapping | None = None
+        ) -> RunCli:
+            kept = {k: v for k, v in (old or {}).items() if k not in _OWNED_KEYS}
             return RunCli(
                 argv=[*cli, "add-json", name, _compact(entry), *scope_args],
                 inverse_argv=[*cli, "remove", name, *scope_args],
                 description=f"add MCP server {mask_name(name)} to Claude Code",
                 claims=(ItemRef(self.id, Kind.MCP, name),),
+                subject=ItemRef(self.id, Kind.MCP, name),
+                storage=path,
+                before=fingerprint(None),  # a replacement removes the old entry first
+                wanted=server,
+                keeps=partial(_has_fields, kept) if kept else None,
             )
 
         def remove_op(name: str, old: dict, *, release: bool, why: str) -> RunCli:
@@ -764,6 +842,9 @@ class ClaudeCodeAdapter(ToolAdapter):
                 description=f"{why} MCP server {mask_name(name)} in Claude Code",
                 releases=(ItemRef(self.id, Kind.MCP, name),) if release else (),
                 affected=() if release else ((self.id, Kind.MCP),),
+                subject=ItemRef(self.id, Kind.MCP, name),
+                storage=path,
+                before=state(name),
             )
 
         for name, server in desired.items():
@@ -795,7 +876,7 @@ class ClaudeCodeAdapter(ToolAdapter):
                 refused.append(Conflict(self.id, Kind.MCP, name, _secret_reason(leaked), path))
                 continue
             if name not in config.members:
-                steps.append((name, [add_op(name, fresh)]))
+                steps.append((name, [add_op(name, server, fresh)]))
                 continue
             old = config.members[name]
             if not isinstance(old, dict):
@@ -812,12 +893,19 @@ class ClaudeCodeAdapter(ToolAdapter):
             if leaked:
                 refused.append(Conflict(self.id, Kind.MCP, name, _secret_reason(leaked), path))
                 continue
+            new = _patched(old, fresh)
+            # `new` too: with another transport, a field that is kept may have no place any more
+            lossy = _not_stored(old) or _not_stored(new)
+            if lossy:
+                reason = _not_stored_reason(name, lossy, old)
+                refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
+                continue
             steps.append(
                 (
                     name,
                     [
                         remove_op(name, old, release=False, why="replace (remove old)"),
-                        add_op(name, _patched(old, fresh)),
+                        add_op(name, server, new, old),
                     ],
                 )
             )
@@ -832,6 +920,11 @@ class ClaudeCodeAdapter(ToolAdapter):
             leaked = _unsafe_field(old)
             if leaked:
                 refused.append(Conflict(self.id, Kind.MCP, name, _secret_reason(leaked), path))
+                continue
+            lossy = _not_stored(old)
+            if lossy:
+                reason = _not_stored_reason(name, lossy, old)
+                refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
                 continue
             steps.append((name, [remove_op(name, old, release=True, why="remove")]))
 
@@ -892,9 +985,8 @@ class ClaudeCodeAdapter(ToolAdapter):
             "MCP goes through `claude mcp add-json/remove -s user` because running sessions also "
             "write ~/.claude.json; the claude CLI must be on PATH (or set ALL_AGENTS_CLAUDE_BIN), "
             "otherwise the MCP changes are reported as conflicts and skipped",
-            "the file is only read: a server added by Claude Code between the plan and the apply "
-            "can make the add fail and require manual inspection; changes are not detected "
-            "(a RunCli has no drift check)",
+            "the file is only read: a server that was changed after the preview, or after the sync "
+            "that an undo reverses, stops the command instead of being replaced",
             "MCP: cwd and startup_timeout_sec cannot be stored; a remote server cannot carry "
             "args, env, env_vars or cwd; OAuth is Claude Code's default and is not written",
             "MCP: a server disabled in the source (enabled=false) is not written, because Claude "
@@ -903,6 +995,9 @@ class ClaudeCodeAdapter(ToolAdapter):
             "MCP: a secret is referenced as ${NAME}; a literal secret in the user's own entry "
             "is never read into the neutral model, and an owned entry that holds one is not "
             "removed or replaced (it would reach a command line and the journal): a conflict",
+            "MCP: an owned entry with a field that the claude CLI drops or rewrites (cwd, "
+            "disabled, a missing args, ...; checked with 2.1.357) is not removed or replaced, "
+            "because it could not be put back: a conflict",
             "CLAUDE_CONFIG_DIR (absolute) moves CLAUDE.md, skills and .claude.json; a relative "
             "value is ignored (relocation of .claude.json verified on Windows; the rest, and "
             "Linux and macOS, unverified)",
