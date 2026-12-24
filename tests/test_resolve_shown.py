@@ -20,21 +20,21 @@ HIDDEN = {
     "agy": {
         "command": "old",
         "env": {"DEMO_TOKEN": SECRET, "NOTE": "x"},
-        "headers": {"X-Demo": "private"},
-        "extra": {"deep": ["private too", 7]},
+        "headers": {"X-Demo": "demo-hidden"},
+        "extra": {"deep": ["demo-hidden too", 7]},
     },
     "claude": {"type": "stdio", "command": "old", "args": [], "env": {"NOTE": "${DEMO_NAME}"}},
     "codex": {
         "command": "old",
         "env": {"DEMO_TOKEN": SECRET, "NOTE": "x"},
-        "http_headers": {"X-Demo": "private"},
-        "enabled_tools": ["private too"],
+        "http_headers": {"X-Demo": "demo-hidden"},
+        "enabled_tools": ["demo-hidden too"],
     },
     "opencode": {
         "type": "local",
         "command": ["old"],
         "environment": {"DEMO_TOKEN": SECRET, "NOTE": "{env:DEMO_NAME}"},
-        "extra": {"deep": ["private too", 7]},
+        "extra": {"deep": ["demo-hidden too", 7]},
     },
 }
 #: A server with a setting that only this tool knows, and the name of the setting.
@@ -82,7 +82,7 @@ class StoredValueTests(ActionCase):
         self.assertIn('"NOTE": ', shown)
         if tool != "claude":
             self.assertRegex(shown, r'- +"DEMO_TOKEN": "\*\*\*')
-        for text in (SECRET, "private"):
+        for text in (SECRET, "demo-hidden"):
             self.assertNotIn(text, shown)
 
     def test_when_the_hidden_part_is_the_only_difference(self):
