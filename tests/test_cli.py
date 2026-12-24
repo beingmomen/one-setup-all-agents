@@ -1,4 +1,4 @@
-"""The CLI entry point runs and lists exactly the four commands."""
+"""The CLI entry point runs and lists exactly the five commands."""
 
 import contextlib
 import io
@@ -14,7 +14,7 @@ import one_setup_all_agents.cli as cli_mod
 from one_setup_all_agents import __version__
 from one_setup_all_agents.cli import build_parser, main
 
-COMMANDS = ("init", "sync", "status", "undo")
+COMMANDS = ("init", "sync", "status", "resolve", "undo")
 
 
 def _run_main(argv):
@@ -28,13 +28,13 @@ def _run_main(argv):
 
 
 class HelpTests(unittest.TestCase):
-    def test_help_lists_the_four_commands(self):
+    def test_help_lists_the_five_commands(self):
         code, out, _ = _run_main(["--help"])
         self.assertEqual(code, 0)
         for command in COMMANDS:
             self.assertIn(command, out)
 
-    def test_parser_has_exactly_the_four_commands(self):
+    def test_parser_has_exactly_the_five_commands(self):
         parser = build_parser()
         subparsers = [a for a in parser._actions if a.dest == "command"][0]
         self.assertEqual(tuple(subparsers.choices), COMMANDS)
@@ -129,7 +129,7 @@ class CliExitCodesDocTests(unittest.TestCase):
         commands_in_doc = re.findall(
             r"- (General \(argparse\)|all-agents \w+):\s*\n((?:\s+- \d+: .*\n)+)", doc
         )
-        self.assertEqual(len(commands_in_doc), 5)
+        self.assertEqual(len(commands_in_doc), 6)
 
         for cmd, codes_block in commands_in_doc:
             self.assertIn(cmd, adr_section_3, f"Command {cmd} missing in ADR 0018 §3")

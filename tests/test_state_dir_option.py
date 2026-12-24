@@ -20,7 +20,7 @@ from one_setup_all_agents.context import default_context
 from one_setup_all_agents.engine import journal
 from one_setup_all_agents.engine.errors import OpenOperationError, recovery_command, undo_command
 from one_setup_all_agents.model import Env
-from one_setup_all_agents.paths import build_env, state_dir_option
+from one_setup_all_agents.paths import build_env, config_dir_option, state_dir_option
 from status_support import StatusCase
 
 PLACEHOLDER = '"<your state directory>"'
@@ -67,6 +67,7 @@ class PrecedenceTests(OptionCase):
         )
         for text, expected in (("~/st ate", self.home / "st ate"), ("~", self.home)):
             self.assertEqual(self.context_env("--state-dir", text, "status").state_dir, expected)
+            self.assertEqual(self.context_env("--config-dir", text, "status").config_dir, expected)
         other = self.context_env("--state-dir", "~somebody", "status").state_dir
         self.assertEqual(other.name, "~somebody", "that is a name, not the home folder")
 
@@ -170,6 +171,15 @@ class HintTests(OptionCase):
             with self.subTest(path=path):
                 hint = state_dir_option(replace(env, state_dir=path))
                 self.assertEqual(hint, f" --state-dir {PLACEHOLDER}")
+
+    def test_the_shared_config_has_the_same_rules(self):
+        self.assertEqual(config_dir_option(self.context_env("status")), "")
+        chosen = self.context_env("--config-dir", str(self.home / "my config"), "status")
+        option = config_dir_option(chosen)
+        self.assertNotIn(str(self.home), option)
+        self.assertEqual(self.context_env(*split(option), "status").config_dir, chosen.config_dir)
+        odd = replace(chosen, config_dir=self.root / "tab\there")
+        self.assertEqual(config_dir_option(odd), ' --config-dir "<your shared config directory>"')
 
     def test_the_message_about_an_unfinished_operation(self):
         env = self.context_env("--state-dir", str(self.root / "state"), "status")

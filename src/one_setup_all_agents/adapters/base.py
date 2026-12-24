@@ -27,6 +27,8 @@ docs/decisions/0009-adapter-interface-v1.md:
 Required: `detect`, `paths`, `read_*`, `plan_instructions`, `plan_mcp`, `plan_skills`.
 Optional, for a `status` per item: `raw_member` and `owned_view` (docs/decisions/0024), and
 `raw_keys` (docs/decisions/0037).
+Optional, for `resolve`: `planned_member`, `mcp_stored_fields` and `mcp_left_out`
+(docs/decisions/0026).
 Optional (hooks, permissions, memory): the defaults below return an `Unsupported`
 op so the plan shows the gap as lossy instead of silently skipping it.
 
@@ -51,6 +53,7 @@ from ..model import (
     Instructions,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Op,
     Owned,
@@ -140,6 +143,19 @@ class ToolAdapter(ABC):
 
         Default: `UNKNOWN`. `status` then reports the tool per kind, from its plan and its reader
         problems, instead of per item (docs/decisions/0024).
+        """
+        return UNKNOWN
+
+    def planned_member(
+        self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
+    ) -> bytes | None | Unknown:
+        """What `raw_member` returns for the MCP server `name` once `ops` have run. This adapter
+        planned them from the files as they are now. Read-only, and nothing is run.
+
+        `resolve` compares it with the present member to show every value that a step adds, changes
+        or deletes, also those that `read_mcp` skips (docs/decisions/0026).
+
+        Default: `UNKNOWN`. `resolve` then refuses the action, because it cannot be shown.
         """
         return UNKNOWN
 
@@ -289,7 +305,8 @@ class ToolAdapter(ABC):
     def normalize_mcp(
         self, servers: Mapping[str, McpServer], env: Env | None = None
     ) -> dict[str, McpServer]:
-        """What `read_mcp` returns for these servers after they were written.
+        """What `read_mcp` returns for these servers after they were written. A server that this
+        tool cannot hold at all is not in the result.
 
         Default: unchanged. Override it for exactly the fields this tool cannot store (for
         example reset `startup_timeout_sec` to None). Anything the override does not list must
@@ -297,6 +314,29 @@ class ToolAdapter(ABC):
         existing global config file (for example an older layout) answer for that file.
         """
         return dict(servers)
+
+    def mcp_stored_fields(self, server: McpServer, env: Env) -> frozenset[str]:
+        """The `McpServer` fields this tool keeps for a server like `server` (http or stdio).
+
+        `resolve` asks when a person takes the tool's version of a server into the shared config: a
+        field that is not listed keeps its shared value, because the tool cannot say anything about
+        it (docs/decisions/0026). It must fit `normalize_mcp`: a listed field survives a round trip.
+        `env` is for a tool whose format depends on its existing config file.
+
+        Default: empty, which means not known. That action is then not offered for the tool.
+        """
+        return frozenset()
+
+    def mcp_left_out(self, env: Env, scope: Scope, name: str) -> LeftOut | None:
+        """What the stored entry `name` holds and `read_mcp` does not carry over. Read-only.
+
+        `resolve` asks when a person takes the tool's version into the shared config. It refuses a
+        version that was not read whole (`unread`), and it names the settings that stay behind
+        because only this tool knows them (`tool_only`) (docs/decisions/0026).
+
+        Default: `None`, which means not known. That action is then not offered for the tool.
+        """
+        return None
 
     # -- documentation -----------------------------------------------------
 

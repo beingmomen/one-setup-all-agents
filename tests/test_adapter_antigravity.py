@@ -770,6 +770,11 @@ class UnreadableConfigTests(Base):
 
 
 class SkillTests(Base):
+    def test_a_manifest_that_is_nested_too_deep_is_unreadable(self):
+        self.write(self.manifest_file, '{"a":' * 100_000 + "1" + "}" * 100_000)
+        with self.assertRaises(ConfigUnreadable):
+            self.adapter.read_skills(self.env, G)
+
     def test_a_new_manifest_lists_the_source_folder_with_forward_slashes_and_claims_it(self):
         skill = self.source("demo-skill-a")
         (op,) = self.plan_skills([skill])

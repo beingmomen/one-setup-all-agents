@@ -107,7 +107,7 @@ class ActionTests(unittest.TestCase):
         found = {r.ref.key: r for r in rows([blocked, free], conflict, edit(claims=(free.ref,)))}
         self.assertEqual(found["a"].blockers, ("demo reason",))
         self.assertIs(found["a"].action, Action.NONE)
-        self.assertIs(found["a"].recommendation, Recommendation.INSPECT)
+        self.assertIs(found["a"].recommendation, Recommendation.RESOLVE)
         self.assertIs(found["b"].action, Action.ADD)
         self.assertEqual(found["b"].blockers, ())
 

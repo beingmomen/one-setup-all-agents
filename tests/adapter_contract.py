@@ -60,6 +60,7 @@ from one_setup_all_agents.model import (
     Env,
     HeaderRef,
     Kind,
+    LeftOut,
     Link,
     McpServer,
     Plan,
@@ -445,6 +446,37 @@ class AdapterContract:
                             want = Path(os.path.realpath(skill.path))
                             self.assertEqual(link_target(got.path), want)
 
+    def test_a_field_the_tool_says_it_stores_survives_a_round_trip(self):
+        """`resolve` takes these fields from the tool into the shared config."""
+        h = Harness(self, False)
+        if Kind.MCP not in self.caps(h):
+            self.skipTest("this tool has no MCP servers")
+        full = (
+            McpServer(
+                name="demo-full",
+                command="demo-cmd",
+                args=("1",),
+                env=(("DEMO_LEVEL", "info"),),
+                env_vars=("DEMO_VAR",),
+                cwd="/demo",
+                startup_timeout_sec=7,
+            ),
+            McpServer(name="demo-full", url="https://example.test/mcp", startup_timeout_sec=7),
+        )
+        for server in full:
+            with self.subTest(transport="http" if server.url else "stdio"):
+                stored = h.adapter.mcp_stored_fields(server, h.env)
+                self.assertIsInstance(stored, frozenset)
+                self.assertLessEqual(stored, set(McpServer.__dataclass_fields__) - {"name"})
+                held = h.adapter.normalize_mcp({server.name: server}, h.env)[server.name]
+                for field in McpServer.__dataclass_fields__:
+                    if field in stored:
+                        self.assertEqual(getattr(held, field), getattr(server, field), field)
+                    elif stored and getattr(server, field) not in (None, (), True, server.name):
+                        self.assertNotEqual(
+                            getattr(held, field), getattr(server, field), f"{field} is kept too"
+                        )
+
     def test_every_declared_kind_acts_on_an_empty_home(self):
         h = Harness(self, False)
         d = h.desired()
@@ -704,6 +736,46 @@ class AdapterContract:
             self.assertEqual(read[kind] - keys, set(), "raw_keys misses items the reader returns")
             for key in keys:
                 self.assertIsNotNone(h.member(kind, key), f"raw_keys names an absent item: {key}")
+
+    def test_the_planned_member_is_what_the_tool_holds_afterwards(self):
+        """`resolve` shows it to a person before anything runs."""
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                h = self.item_harness(seed)
+                a = h.adapter
+                if type(a).planned_member is ToolAdapter.planned_member:
+                    self.skipTest("the adapter does not override planned_member")
+                d = h.desired()
+                for desired in (d, h.changed(d), h.reduced(d)):
+                    names = {*d.mcp, *a.read_mcp(h.env, Scope.GLOBAL)}
+                    before = h.snap()
+                    ops = h.plan(desired).ops
+                    planned = {n: a.planned_member(h.env, Scope.GLOBAL, n, ops) for n in names}
+                    self.assertEqual(h.snap(), before, "asking for it changed the home")
+                    h.sync(desired)
+                    self.assertEqual(planned, {n: h.member(Kind.MCP, n) for n in names})
+
+    def test_a_server_that_no_plan_would_write_is_not_in_normalize_mcp(self):
+        h = Harness(self, False)
+        for server in (
+            McpServer(name="demo"),
+            McpServer(name="demo", url="https://example.test/mcp", headers=(HeaderRef("X Demo", "DEMO"),)),
+        ):
+            with self.subTest(server=server):
+                ops = h.adapter.plan_mcp(h.env, Scope.GLOBAL, {"demo": server}, frozenset())
+                if not any(op.claims for op in ops if isinstance(op, (EditFile, RunCli))):
+                    self.assertEqual(h.adapter.normalize_mcp({"demo": server}, h.env), {})
+
+    def test_nothing_is_left_out_of_what_a_plan_wrote(self):
+        h = Harness(self, False)
+        if type(h.adapter).mcp_left_out is ToolAdapter.mcp_left_out:
+            self.skipTest("the adapter does not override mcp_left_out")
+        d = h.desired()
+        h.sync(d)
+        for name in h.adapter.read_mcp(h.env, Scope.GLOBAL):
+            left = h.adapter.mcp_left_out(h.env, Scope.GLOBAL, name)
+            self.assertEqual(left, LeftOut(), name)
+        self.assertIsNone(h.adapter.mcp_left_out(h.env, Scope.GLOBAL, "demo-absent"))
 
     def test_unowned_existing_destination_is_a_conflict_not_an_overwrite(self):
         for seed in (False, True):

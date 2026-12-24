@@ -150,6 +150,7 @@ class ForwardTests(StepCase):
         with self.assertRaises(ApplyError) as ctx:
             self.apply(*steps, self.edit())
         self.assertTrue(ctx.exception.reverted, "a step that was never launched is not ambiguous")
+        self.assertTrue(ctx.exception.stale)
         self.assertIn("was not run", str(ctx.exception))
         self.assertEqual(self.fake.calls, [OTHER, UNOTHER])
         skipped = self.entries()[-1]
@@ -165,6 +166,7 @@ class ForwardTests(StepCase):
         with self.assertRaises(ApplyError) as ctx:
             self.apply(self.other(), *self.chain(), self.edit())
         self.assertTrue(ctx.exception.reverted)
+        self.assertFalse(ctx.exception.stale)
         self.assertIn("the program tool was not found", str(ctx.exception))
         self.assertEqual(self.fake.calls, [OTHER, REMOVE, READD, UNOTHER])
         entry = self.entries()[-1]

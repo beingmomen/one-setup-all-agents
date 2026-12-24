@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The command `all-agents resolve --tool TOOL` settles, item by item, where one tool and the shared config differ. For MCP servers you can write the shared version into the tool, take the version of the tool into the shared config, add or remove a server on either side, or skip it. It shows every file and command first, asks once, and `undo` reverses the whole run. Instructions and skills are listed and cannot be changed by it yet (#17).
+- `resolve --item ID|NAME` (repeatable) limits it to some items. `resolve --preview` and a run without a terminal only show what was found; `--preview --json` prints one JSON document. The exit codes are 0 to 5, see ADR 0026 (#17).
+- `resolve` edits `mcp.jsonc` in place: comments, order and all other servers stay as they are. It does not offer `import` or `promote` when the shared config could not hold the whole version, or when a value looks like a secret by its form or by its name (`DB_PASS`, `--pat`, `?key=`). A secret with an ordinary name and form is not recognised, so read the preview (#17).
+- `resolve` shows the whole stored entry before and after, with private values masked (also a value whose name says secret, such as `DB_PASS`), and names the settings that the shared config does not get and the comments that go away, in `mcp.jsonc` and in the file of the tool. It writes nothing when something changed since it was shown (#17).
+- Adapters: the optional methods `mcp_stored_fields`, `mcp_left_out` and `planned_member` (#17).
 - `status` reports every item on its own: what `sync` would add, update or remove, what is blocked and why, and what exists only in one tool. A conflict no longer hides the other changes of its kind (#15).
 - `status --details` shows the paths, blockers, recommendation and a masked diff of each item, also with `--json`. `status --tool TOOL` (repeatable) limits the output to some tools; unfinished operations are always shown (#15).
 - `status --json` adds `changes`, with one record per item (`id`, `tool`, `kind`, `name`, `state`, `owned`, `origin`, `sync_action`, `recommendation`, `blockers`, `details`). It is always present; the schema number and the existing fields stay as they were (#15).
@@ -20,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adapters: the optional method `local_view`, for a tool whose managed fields depend on the wanted value, and `affected` on `EditFile` and `Link` ops (#16).
 
 ### Changed
+- `status` recommends `resolve` instead of `inspect` for an MCP server that `resolve` can settle, and the conflict message of `sync` names the command (#17).
+- `--config-dir` expands `~`, as `--state-dir` does (#17).
+- What `status` and `sync` show has `***` for a value whose name says secret (`DB_PASS`, `--pat`, `?key=`). The files are written as before (#17).
+- More values count as secrets: `glpat-` tokens and `AKIA` and `ASIA` key ids. They are masked, and `mcp.jsonc` is refused when it holds one (#17).
+- A long random value in the query or fragment of a URL is masked. `mcp.jsonc` may hold it, but `import` and `promote` do not copy it from a tool (#17).
 - `sync` no longer overwrites or removes an item that somebody changed in the tool, also when all-agents wrote it before, and also with `--yes`. It reports a conflict, exits 3, and syncs the other items. For this it records a hash of each item when the tool and the shared config agree. The README says how to settle such a conflict (#16).
 - Only the fields that all-agents manages count for that. A field that you add in the tool to an MCP server is no conflict: it stays while `sync` updates the server, and it is removed with the server when that leaves the shared config (#16).
 - **Before you upgrade, run `all-agents sync` with the old version.** An item that differs from the shared config when this version first runs has no such record, so nobody can tell which side changed, and it becomes a conflict. Items that are equal are recorded by the first `sync`: its preview lists them as "no change in the tool" (#16).

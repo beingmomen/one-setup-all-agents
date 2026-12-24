@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from .._core.mask import mask_fallbacks, mask_json, mask_name, mask_text, printable
+from .._core.named import Apart, mask_deep, mask_named
 from ..model import McpServer
 from .model import Action, Record, State, item_id
 
@@ -41,18 +42,25 @@ def shown_path(path: object) -> str:
     return _PATH_PART.sub(lambda part: mask_name(part[0]), str(path))
 
 
-def text_lines(text: str) -> list[str]:
-    """The lines of an instructions text. A long opaque word is masked inside a line too."""
-    return [
-        _WORD.sub(lambda word: mask_name(word[0]), mask_text(line))
-        for line in mask_fallbacks(text).splitlines()
-    ]
+def text_lines(text: str, apart: Apart | None = None) -> list[str]:
+    """The lines of an instructions text. A long opaque word is masked inside a line too.
+
+    `apart` is shared by the two sides of a diff, so that two hidden values do not look equal."""
+    apart, lines = apart or Apart(), []
+    for line in mask_fallbacks(text).splitlines():
+        line = _WORD.sub(lambda word: mask_name(word[0]), mask_text(line))
+        shown = mask_named(line)
+        lines.append(line if shown == line else str(apart(line, shown)))
+    return lines
 
 
-def server_lines(server: McpServer, clean: Callable[[str], str]) -> list[str]:
+def server_lines(
+    server: McpServer, clean: Callable[[str], str], apart: Apart | None = None
+) -> list[str]:
     """An MCP server as JSON lines, with the field names of the shared config.
 
-    `clean` shortens the home folder inside a value, before JSON escapes its separators."""
+    `clean` shortens the home folder inside a value, before JSON escapes its separators.
+    `apart` as in `text_lines`."""
     headers = {h.name: f"{h.scheme} ${{{h.env_var}}}" if h.scheme else f"${{{h.env_var}}}"
                for h in server.headers}
     fields = {
@@ -67,6 +75,7 @@ def server_lines(server: McpServer, clean: Callable[[str], str]) -> list[str]:
         "enabled": None if server.enabled else False,
     }
     shown = mask_json({k: v for k, v in fields.items() if v not in (None, [], {})})
+    shown = mask_deep(shown, apart or Apart())
     return json.dumps(_clean(shown, clean), indent=2, ensure_ascii=False).splitlines()
 
 

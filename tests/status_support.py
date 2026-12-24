@@ -35,6 +35,13 @@ TOOLS = ("agy", "claude", "codex", "opencode")
 TEXT = "# Demo instructions\n"
 
 
+def toml(value: object) -> str:
+    """A value of a TOML file; an object becomes an inline table."""
+    if isinstance(value, dict):
+        return f"{{ {', '.join(f'{json.dumps(k)} = {toml(v)}' for k, v in value.items())} }}"
+    return json.dumps(value)
+
+
 class StatusCase(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="osaa-status-")).resolve()
@@ -92,7 +99,7 @@ class StatusCase(unittest.TestCase):
             lines = []
             for name, entry in servers.items():
                 lines.append(f"[mcp_servers.{json.dumps(name)}]")
-                lines += [f"{key} = {json.dumps(value)}" for key, value in entry.items()]
+                lines += [f"{key} = {toml(value)}" for key, value in entry.items()]
             path.write_text("\n".join(lines) + "\n", "utf-8")
         else:
             document = {"mcp": {"servers": servers}} if tool == "opencode" else {

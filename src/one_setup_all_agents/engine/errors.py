@@ -35,6 +35,10 @@ class PlaceError(PlanError):
         super().__init__(message)
 
 
+class StaleError(EngineError):
+    """Something is not as the confirmed plan saw it, noticed while the run was already going on."""
+
+
 class BackupError(EngineError):
     """A path is in a state the engine cannot capture or restore (for example a real folder)."""
 
@@ -139,9 +143,13 @@ class ApplyError(EngineError):
 
     `reverted` is True when every entry done in the run was put back. When it is False the
     message says why, and `recover_operation` (or `revert_operation`) can finish the job.
+    `stale` is True when the run stopped because the confirmed plan did not fit any more.
     """
 
-    def __init__(self, message: str, *, op_id: str | None, reverted: bool) -> None:
+    def __init__(
+        self, message: str, *, op_id: str | None, reverted: bool, stale: bool = False
+    ) -> None:
         self.op_id = op_id
         self.reverted = reverted
+        self.stale = stale
         super().__init__(message)

@@ -69,6 +69,7 @@ from ..model import (
     Instructions,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Op,
     Owned,
@@ -87,11 +88,13 @@ from ._common import (
     entry_view,
     find_binary,
     is_absolute,
+    left_out,
     linked_skill_view,
     parse_jsonc,
     parse_version,
     plan_skill_links,
     plan_whole_file_instructions,
+    planned_in_file,
     read_skill_dir,
     sha256_hex,
     stored_item,
@@ -239,15 +242,21 @@ class _Config:
 def load_config(path: Path) -> _Config:
     """Parse the file (read-only). Raises `ConfigUnreadable` with a reason that has no content."""
     path = Path(path)
-    if not path.is_file():
+    return parse_config(path, path.read_bytes() if path.is_file() else None)
+
+
+def parse_config(path: Path, raw: bytes | None) -> _Config:
+    """What `raw` holds, as the content of the file at `path`; None: there is no such file."""
+    if raw is None:
         return _Config(path, None, {}, None, False)
-    raw = path.read_bytes()
     if not raw.strip():
         return _Config(path, raw, {}, None, False)
     try:
         doc = parse_jsonc(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ConfigUnreadable(f"cannot parse {path.name} as JSON with comments ({exc})") from exc
+    except RecursionError as exc:
+        raise ConfigUnreadable(f"cannot parse {path.name}: it is nested too deep") from exc
     if not isinstance(doc, dict):
         raise ConfigUnreadable(f"{path.name}: the top level is not an object")
     container, v1 = _locate(doc)
@@ -514,6 +523,12 @@ def _owned_view(entry: Mapping, *, timeout: bool) -> dict:
     return view
 
 
+def _read_view(entry: Mapping) -> dict:
+    """The owned keys for `mcp_left_out`: a startup timeout that is there counts too."""
+    timeout = entry.get("timeout")
+    return _owned_view(entry, timeout=isinstance(timeout, Mapping) and "startup" in timeout)
+
+
 def _entry_diff(old: Mapping, fresh: Mapping) -> tuple[tuple, dict, tuple, tuple | None]:
     """Key-level difference that turns `old` into `fresh`, touching only keys we own.
 
@@ -740,10 +755,9 @@ class OpenCodeAdapter(ToolAdapter):
             environment = entry.get("environment")
             if isinstance(environment, Mapping):
                 for key, value in sorted(environment.items()):
-                    if isinstance(value, str):
-                        ref = _ENV_REF.match(value)
-                        if ref and ref.group(1) == key and not looks_like_credential(key):
-                            continue  # imported as env_vars
+                    ref = _ENV_REF.match(value) if isinstance(value, str) else None
+                    if ref and ref.group(1) == key and not looks_like_credential(key):
+                        continue  # imported as env_vars
                     # the same test `decode_server` drops an entry by (a non-string value too):
                     # every dropped entry gets a note, so `init` never adopts a server it could
                     # not import whole
@@ -753,7 +767,13 @@ class OpenCodeAdapter(ToolAdapter):
                         or env_value_looks_secret(str(key), value)
                     ):
                         notes.append(
-                            ImportNote(tool=self.id, server=name, field="env", name=str(key))
+                            ImportNote(
+                                tool=self.id,
+                                server=name,
+                                field="env",
+                                name=str(key),
+                                renamed=ref is not None and ref.group(1) != key,
+                            )
                         )
         return notes
 
@@ -767,6 +787,13 @@ class OpenCodeAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def planned_member(
+        self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
+    ) -> bytes | None | Unknown:
+        path = self.paths(env, scope).mcp
+        ref = ItemRef(self.id, Kind.MCP, name)
+        return planned_in_file(path, ref, ops, lambda path, raw: parse_config(path, raw).members)
 
     def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
         paths = self.paths(env, scope)
@@ -925,6 +952,8 @@ class OpenCodeAdapter(ToolAdapter):
                 v1 = False
         out = {}
         for name, server in servers.items():
+            if _fatal(server):
+                continue
             server = replace(_canon_server(server), auth=None)
             timeout = server.startup_timeout_sec
             if timeout is not None:
@@ -939,6 +968,26 @@ class OpenCodeAdapter(ToolAdapter):
                 server = replace(server, headers=())
             out[name] = server
         return out
+
+    def mcp_stored_fields(self, server: McpServer, env: Env) -> frozenset[str]:
+        common = {"enabled", "startup_timeout_sec"}
+        try:
+            if load_config(self.paths(env, Scope.GLOBAL).mcp).v1:  # as `normalize_mcp`
+                common.remove("startup_timeout_sec")
+        except ConfigUnreadable:
+            return frozenset()
+        if server.url:
+            return frozenset({"url", "headers", *common})
+        return frozenset({"command", "args", "env", "env_vars", "cwd", *common})
+
+    def mcp_left_out(self, env: Env, scope: Scope, name: str) -> LeftOut | None:
+        config = load_config(self.paths(env, scope).mcp)
+        entry = config.members.get(name)
+        if not isinstance(entry, Mapping):
+            return None
+        windows = env.platform == "windows"
+        fresh = encode_server(decode_server(name, entry), windows=windows, v1=config.v1)
+        return left_out(entry, fresh, _OWNED_KEYS, _read_view)
 
     def notes(self) -> list[str]:
         return [

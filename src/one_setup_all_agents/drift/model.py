@@ -32,6 +32,7 @@ class Action(enum.Enum):
 
 class Recommendation(enum.Enum):
     SYNC = "sync"
+    RESOLVE = "resolve"
     INSPECT = "inspect"
     RECOVER = "recover"
     NONE = "none"

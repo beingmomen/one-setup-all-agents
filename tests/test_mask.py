@@ -236,6 +236,9 @@ class MaskTests(unittest.TestCase):
             "nfp_" + "Zy9" * 8,
             "sk-" + "Qw3" * 8,
             "AIza" + "Rt5" * 9,
+            "glpat-" + "aB3" * 7,
+            "AKIA" + "Q7" * 8,
+            "ASIA" + "7Q" * 8,
             "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
         ]
         for t in shapes:
@@ -260,6 +263,45 @@ class MaskTests(unittest.TestCase):
             mask.mask_text("GITHUB_TOKEN=${GITHUB_TOKEN}"), "GITHUB_TOKEN=${GITHUB_TOKEN}"
         )
         self.assertEqual(mask.mask_text("Authorization: FAKE-RAW"), "Authorization: ***")
+
+    def test_a_random_value_in_a_url(self):
+        url = "https://example.test/mcp?x=1&{}={}"
+        for name, value in (
+            ("key", "aB3" * 6),
+            ("demo_key", "a1b2c3d4-e5f6a7b8"),
+            ("key", "123e4567-e89b-12d3-a456-426614174000"),
+            ("token", "0123456789abcdef" * 2),
+            ("t", "aB3dE5fG7hJ9kL1mN3pQ_5rS7tU9vW1xY3z"),
+        ):
+            with self.subTest(name=name, value=value):
+                text = url.format(name, value)
+                self.assertEqual(mask.mask_text(text), url.format(name, mask.MASK))
+                self.assertTrue(mask.has_random_parameter(text))
+                # a config that a person wrote is refused only for the name of a credential
+                self.assertEqual(mask.has_secret_text(text), name == "token")
+        for text in (
+            "https://example.test/mcp?key=${DEMO_KEY}",
+            "https://example.test/mcp?key=demo",
+            "https://example.test/mcp?key=demo-public-documents",
+            "https://example.test/mcp?project=abcdefghijklmnopqrst&read_only=true",
+            "https://example.test/mcp?account_id=" + "0123456789abcdef" * 2,
+            "https://example.test/mcp?ref=3f2a9c1be04d5f6a7b8c9d0e1f2a3b4c5d6e7f80",
+            "https://example.test/mcp?ref=release-3f2a9c1be04d5f6a7b8c9d0e1f2a3b4c5d6e7f80",
+            "https://example.test/mcp?project_key=my-team-project-2024",
+            "https://example.test/mcp?name=demo-server-for-documents-and-more-v2beta",
+            "https://example.test/mcp?sort_key=created_at_2024-01-01",
+            "https://example.test/mcp?id=123e4567-e89b-12d3-a456-426614174000",
+            "https://example.test/mcp?tools=read-files,write-files-2,search-in-files-3,list",
+            "https://example.test/mcp?id=demoserver20261224archive",
+            "https://example.test/mcp?name=internationalizationservice-2026-12-rc1",
+            "https://example.test/mcp?release=demo-server-with-a-long-name-2026.12.24-rc1",
+            "@demo/a-long-package-name-with-words@2026.12.24",
+            "DEMOAKIA" + "Q7" * 8,
+            "monkey=" + "aB3" * 6,
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(mask.mask_text(text), text)
+                self.assertFalse(mask.has_random_parameter(text))
 
     def test_value_after_secret_flag(self):
         self.assertEqual(

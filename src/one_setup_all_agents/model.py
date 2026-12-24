@@ -175,6 +175,21 @@ class Paths:
 
 
 @dataclass(frozen=True)
+class LeftOut:
+    """The stored values of an MCP entry that `read_mcp` does not carry over, as dotted names with
+    credentials masked. Never a value."""
+
+    #: In a field that the shared config has too: what was read is not the whole version.
+    unread: tuple[str, ...] = ()
+    #: In a field that only this tool knows.
+    tool_only: tuple[str, ...] = ()
+    #: Those of `tool_only` that are `false`: a limit such as `disabled` is then not in force.
+    off: tuple[str, ...] = ()
+    #: Those of `tool_only` that are `[]`: a list of what is forbidden then forbids nothing.
+    empty: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ImportNote:
     """A skipped secret-looking environment variable or header during import.
 
@@ -188,6 +203,8 @@ class ImportNote:
     #: the server's NAME is a credential: the server is never imported and the note never shown
     #: (set from the raw name, so a server really named `***` is not taken for a hidden one)
     server_hidden: bool = field(default=False, compare=False)
+    #: the value is a reference to a variable of another name, which cannot be written down
+    renamed: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         # a server or field name may itself be a misfiled credential: a note never carries it raw

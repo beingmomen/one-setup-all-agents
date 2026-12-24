@@ -15,6 +15,7 @@ rewrites the fields of an entry as the real CLI does (`stored_entry`).
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -30,7 +31,9 @@ def canonical_bytes(doc: dict) -> bytes:
     doc = dict(doc)
     if "mcpServers" in doc:
         doc["mcpServers"] = dict(sorted(doc["mcpServers"].items()))
-    return json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8")
+    text = json.dumps(doc, indent=2, ensure_ascii=False)
+    # half of a surrogate pair stays an escape, as `JSON.stringify` writes it
+    return re.sub("[\ud800-\udfff]", lambda m: f"\\u{ord(m[0]):04x}", text).encode("utf-8")
 
 
 def seed_claude_home(env: Env) -> None:

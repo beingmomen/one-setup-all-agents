@@ -704,6 +704,47 @@ def render_source_config(tools: Mapping[str, ToolSettings]) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def entry_fields(entry: ServerEntry) -> dict[str, object]:
+    """The fields of `entry` as `mcp.jsonc` holds them. A field with its default is left out."""
+    srv = entry.server
+    obj: dict[str, object] = {}
+
+    if entry.description is not None:
+        obj["description"] = entry.description
+
+    if srv.url is not None:
+        obj["url"] = srv.url
+    else:
+        obj["command"] = srv.command or ""
+        if srv.args:
+            obj["args"] = list(srv.args)
+        if srv.cwd:
+            obj["cwd"] = srv.cwd
+
+    if srv.env:
+        obj["env"] = dict(srv.env)
+    if srv.env_vars:
+        obj["env_vars"] = list(srv.env_vars)
+    if srv.headers:
+        headers_dict = {}
+        for h in srv.headers:
+            if h.scheme:
+                headers_dict[h.name] = f"{h.scheme} ${{{h.env_var}}}"
+            else:
+                headers_dict[h.name] = f"${{{h.env_var}}}"
+        obj["headers"] = headers_dict
+
+    if srv.startup_timeout_sec is not None:
+        obj["startup_timeout_sec"] = srv.startup_timeout_sec
+    if srv.auth is not None:
+        obj["auth"] = srv.auth
+    if not srv.enabled:
+        obj["enabled"] = False
+    if entry.tools is not None:
+        obj["tools"] = list(entry.tools)
+    return obj
+
+
 def render_mcp_source(
     entries: Mapping[str, ServerEntry], notes: Mapping[str, Sequence[str]] | None = None
 ) -> str:
@@ -718,44 +759,7 @@ def render_mcp_source(
 
     snames = sorted(entries)
     for idx, sname in enumerate(snames):
-        entry = entries[sname]
-        srv = entry.server
-        obj: dict[str, object] = {}
-
-        if entry.description is not None:
-            obj["description"] = entry.description
-
-        if srv.url is not None:
-            obj["url"] = srv.url
-        else:
-            obj["command"] = srv.command or ""
-            if srv.args:
-                obj["args"] = list(srv.args)
-            if srv.cwd:
-                obj["cwd"] = srv.cwd
-
-        if srv.env:
-            obj["env"] = dict(srv.env)
-        if srv.env_vars:
-            obj["env_vars"] = list(srv.env_vars)
-        if srv.headers:
-            headers_dict = {}
-            for h in srv.headers:
-                if h.scheme:
-                    headers_dict[h.name] = f"{h.scheme} ${{{h.env_var}}}"
-                else:
-                    headers_dict[h.name] = f"${{{h.env_var}}}"
-            obj["headers"] = headers_dict
-
-        if srv.startup_timeout_sec is not None:
-            obj["startup_timeout_sec"] = srv.startup_timeout_sec
-        if srv.auth is not None:
-            obj["auth"] = srv.auth
-        if not srv.enabled:
-            obj["enabled"] = False
-        if entry.tools is not None:
-            obj["tools"] = list(entry.tools)
-
+        obj = entry_fields(entries[sname])
         server_notes = notes.get(sname, ())
         for n in server_notes:
             escaped_n = n.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")

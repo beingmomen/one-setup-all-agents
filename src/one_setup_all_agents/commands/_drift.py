@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .._core.named import Apart
 from ..adapters.base import ToolAdapter
 from ..config_source import SourceConfig, ToolSettings
 from ..detect import mask_home
@@ -75,14 +76,49 @@ def excluded_keys(source: SourceConfig, tool: str, desired: DesiredState) -> dic
     }
 
 
+def tool_views(
+    source: SourceConfig,
+    adapters: Sequence[ToolAdapter],
+    readings: Sequence[ToolReading],
+    desired: Mapping[str, DesiredState],
+    ledger: Mapping[str, Mapping[str, Sequence[str]]],
+) -> dict[str, ToolView]:
+    """The view of every active tool, by its id."""
+    by_tool = {reading.tool: reading for reading in readings}
+    return {
+        a.id: ToolView(
+            adapter=a,
+            reading=by_tool[a.id],
+            desired=desired[a.id],
+            owned=ledger.get(a.id, {}),
+            excluded=excluded_keys(source, a.id, desired[a.id]),
+        )
+        for a in adapters
+    }
+
+
+@dataclass(frozen=True)
+class Observed:
+    """What was found in some tools: the rows for whole kinds, and every single item."""
+
+    rows: list[Record]
+    items: list[Item]
+    kinds: set[tuple[str, Kind]]  # the tools and kinds that `items` were looked for in
+
+    def records(self, plan: Plan, *, unfinished: bool) -> list[Record]:
+        return self.rows + classify(self.items, plan, kinds=self.kinds, unfinished=unfinished)
+
+
 def drift_records(
     env: Env, tools: Sequence[ToolView], plan: Plan, *, unfinished: bool
 ) -> list[Record]:
-    """The rows of `changes`, against the full plan that a plain `sync` would run.
+    """The rows of `changes`, against the full plan that a plain `sync` would run."""
+    return observe(env, tools, plan, unfinished=unfinished).records(plan, unfinished=unfinished)
 
-    `tools` are all the tools of that plan, also those that will not be shown: whether an op on a
-    shared folder entry changes it can depend on what another tool has there.
-    """
+
+def observe(env: Env, tools: Sequence[ToolView], plan: Plan, *, unfinished: bool) -> Observed:
+    """Look at the items of `tools`. `plan` is the full plan of all active tools, also those that
+    are not looked at: another tool's op can change a shared folder entry."""
     records: list[Record] = []
     items: list[Item] = []
     kinds = set()
@@ -107,7 +143,7 @@ def drift_records(
             elif kind in tool.adapter.capabilities:
                 kinds.add((tool.adapter.id, kind))
                 items += _observe(env, tool, kind, plan)
-    return records + classify(items, plan, kinds=kinds, unfinished=unfinished)
+    return Observed(records, items, kinds)
 
 
 def _planned_keys(plan: Plan, tool: str, kind: Kind, folder: Path | None) -> set[str]:
@@ -236,12 +272,14 @@ def _diff(
     wanted: ItemValue | None,
     clean: Callable[[str], str],
 ) -> list[str]:
+    apart = Apart()  # for both sides
+
     def lines(value: ItemValue) -> list[str]:
         if isinstance(value, McpServer):
-            return report.server_lines(value, clean)
+            return report.server_lines(value, clean, apart)
         if isinstance(value, SkillRef):
             return [f"skill folder: {report.shown_path(clean(_skill_source(value.path)))}"]
-        return report.text_lines(clean(value))
+        return report.text_lines(clean(value), apart)
 
     if record.state is State.UNREADABLE:
         return []

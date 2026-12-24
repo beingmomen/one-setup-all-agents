@@ -5,7 +5,7 @@ Status: Proposed
 Updated on interrupted CLI recovery by [0022](0022-interrupted-cli-recovery.md).
 Updated on `status` records, flags and exit codes by [0024](0024-drift-model-and-status.md).
 Updated on the hidden session-start command by [0025](0025-session-notice-and-host-surfaces.md).
-Updated on the `resolve` command by [0026](0026-resolve-command.md).
+Updated on the `resolve` command, the fifth public command, by [0026](0026-resolve-command.md).
 Updated on the global `--state-dir` flag by [0027](0027-engine-v1-1.md).
 
 Phase 5 implements the core public commands that maintain configurations across tools: `all-agents sync`, `all-agents status`, and `all-agents undo`.
@@ -75,6 +75,13 @@ The `all-agents sync` command reconciles the shared source configuration with ev
   - `0`: In sync (no pending operations or differences).
   - `1`: Error (uninitialised, corrupted source config / syntax error, or unreadable ledger / state error).
   - `2`: Differences, conflicts, or unreadable tool configuration files exist.
+- **`all-agents resolve`** (added by [0026](0026-resolve-command.md), which has the full table):
+  - `0`: Applied, nothing to do, cancelled, or only shown.
+  - `1`: Error (shared config or state that cannot be read, or a failed apply that was put back).
+  - `2`: Usage error, an unknown tool or item included.
+  - `3`: Blocked.
+  - `4`: Stale: something changed after it was shown.
+  - `5`: Unfinished operation.
 - **`all-agents undo`:**
   - `0`: Successful revert or nothing to undo.
   - `1`: Refusal, error, unforced drift detected, or inverse command was skipped during `undo --force`.

@@ -361,6 +361,7 @@ class AutomaticRevertTests(ApplyCase):
             with self.assertRaises(ApplyError) as ctx:
                 self.apply(self.edit(path, b"mine"))
         self.assertTrue(ctx.exception.reverted, "a refused write changed nothing: no drift")
+        self.assertTrue(ctx.exception.stale, "the confirmed plan did not fit any more")
         self.assertEqual(path.read_bytes(), b"someone else wrote this")
 
     def test_a_write_that_does_not_verify_triggers_the_revert(self):
@@ -377,6 +378,7 @@ class AutomaticRevertTests(ApplyCase):
                 self.apply(self.edit(first, b"1"), self.edit(second, b"2"))
         self.assertIn("does not match what was written", str(ctx.exception))
         self.assertTrue(ctx.exception.reverted)
+        self.assertFalse(ctx.exception.stale, "this is a failure, not another state")
         self.assertEqual(self.listing(), before)
         entry = self.entries(ctx.exception.op_id)[1]
         self.assertEqual(entry["status"], "failed")

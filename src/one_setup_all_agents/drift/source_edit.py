@@ -1,0 +1,231 @@
+"""Edit the MCP servers of the shared config without touching anything else (docs/decisions/0026).
+
+`plan_source_edit` makes one `EditFile` for all chosen servers of `mcp.jsonc`. It is edited member
+by member as text, so comments, order and unrelated members stay as they are. The result is loaded
+in memory by the rules of the real loader before anything is written, and it must hold exactly the
+old servers with the chosen changes. Reads files, writes none.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from .._core.comments import lost_comments
+from .._core.jsonc_edit import EditError, edit_object, find_object, members_of
+from ..adapters._common import decode_text, describe_items, encode_text, sha256_hex
+from ..config_source import (
+    MCP_NAME,
+    ServerEntry,
+    SourceConfig,
+    SourceError,
+    entry_fields,
+    load_source_texts,
+    render_mcp_source,
+    render_source_config,
+)
+from ..engine import fsops
+from ..engine.atomic import resolve_target
+from ..model import SOURCE_SCOPE, EditFile, Env, Kind
+from .resolve import HTTP_ONLY, STDIO_ONLY
+
+SERVERS = "servers"
+#: These hold members of their own, which are edited one by one too.
+_NESTED = ("env", "headers")
+
+
+class SourceEditError(ValueError):
+    """The shared config cannot be edited safely. The message is for a person."""
+
+
+class SourceChangedError(SourceEditError):
+    """The shared config is not the one that was shown any more, so no choice about it holds."""
+
+
+@dataclass(frozen=True)
+class SourceEdit:
+    op: EditFile
+    source: SourceConfig  # the shared config after the edit
+    lost_comments: tuple[str, ...] = ()  # those inside a value that is replaced or removed
+
+
+def plan_source_edit(
+    env: Env,
+    source: SourceConfig,
+    tool_ids: Sequence[str],
+    targets: Mapping[str, ServerEntry | None],
+) -> SourceEdit:
+    """The edit that gives each server of `targets` its new entry, or removes it (`None`).
+
+    `source` is the loaded shared config that `targets` were made from.
+    """
+    path = env.config_dir / MCP_NAME
+    raw = _read(env, path)
+    changed = SourceChangedError(f"{MCP_NAME} changed just now; run the command again")
+    if raw is None:
+        text, bom, crlf = render_mcp_source({}), False, False
+    else:
+        try:
+            text, bom, crlf = decode_text(raw)
+        except UnicodeDecodeError as exc:
+            raise SourceEditError(f"{MCP_NAME} is not UTF-8 text") from exc
+        if encode_text(text, bom, crlf) != raw:
+            raise SourceEditError(
+                f"{MCP_NAME} mixes two kinds of line endings, so an edit would change other lines; "
+                "save it with one kind"
+            )
+    try:
+        current = _servers(source, tool_ids, text)
+    except SourceEditError as exc:  # it was valid when it was loaded
+        raise changed from exc
+    if current != dict(source.servers):
+        raise changed
+    try:
+        new = _edited(text, source.servers, targets)
+        _check_the_rest(text, new, targets)
+    except EditError as exc:
+        raise SourceEditError(f"{MCP_NAME} cannot be edited safely: {exc}") from exc
+    wanted = {**source.servers, **targets}
+    servers = _servers(source, tool_ids, new)
+    if _plain(servers) != _plain({n: entry for n, entry in wanted.items() if entry is not None}):
+        raise SourceEditError(f"{MCP_NAME} cannot hold this version of the server exactly")
+    try:
+        data = encode_text(new, bom, crlf)
+    except UnicodeEncodeError as exc:
+        raise SourceEditError(
+            "the server holds a character that no text file can hold (half of a surrogate pair)"
+        ) from exc
+    op = EditFile(
+        path=path,
+        transform=lambda _old: data,  # the engine has checked that the old bytes are `raw`
+        expect_sha256=None if raw is None else sha256_hex(raw),
+        description=describe_items(
+            "update the shared MCP servers",
+            add=[n for n in sorted(targets) if n not in source.servers],
+            update=[n for n in sorted(targets) if n in source.servers and targets[n] is not None],
+            remove=[n for n in sorted(targets) if targets[n] is None],
+        ),
+        affected=((SOURCE_SCOPE, Kind.MCP),),
+    )
+    return SourceEdit(op, replace(source, servers=servers), lost_comments(text, new))
+
+
+def _plain(servers: Mapping[str, ServerEntry]) -> dict[str, ServerEntry]:
+    """`servers` without the one default that the loader does not read as absent: `"cwd": ""`."""
+    return {
+        name: replace(entry, server=replace(entry.server, cwd=entry.server.cwd or None))
+        for name, entry in servers.items()
+    }
+
+
+def _read(env: Env, path: Path) -> bytes | None:
+    """The bytes of the shared file, or None when it does not exist. It must be a real file inside
+    the shared config folder: a link that leads out of it would change a file nobody chose."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        real = resolve_target(path)
+        raw = real.read_bytes()
+    except OSError as exc:
+        raise SourceEditError(f"{MCP_NAME} cannot be edited: {type(exc).__name__}") from exc
+    root = fsops.entry_key(os.path.realpath(env.config_dir)) + os.sep
+    if not fsops.entry_key(real).startswith(root):
+        raise SourceEditError(
+            f"{MCP_NAME} is a link that leads out of the shared config folder; "
+            "`resolve` does not write there"
+        )
+    return raw
+
+
+def _servers(source: SourceConfig, tool_ids: Sequence[str], text: str) -> dict[str, ServerEntry]:
+    try:
+        loaded = load_source_texts(render_source_config(source.tools), tool_ids, mcp_jsonc=text)
+    except SourceError as exc:
+        raise SourceEditError(f"the shared config would not be valid: {exc}") from exc
+    return dict(loaded.servers)
+
+
+def _object(text: str, path: Sequence[str]) -> dict[str, tuple[int, int]]:
+    """Where the value of each member of the object at `path` is. A name that is there twice is
+    refused: an edit would change the first one and the readers use the last one."""
+    members, _close = members_of(text, find_object(text, path))
+    found = {m.key: (m.value_start, m.value_end) for m in members}
+    if len(found) != len(members):
+        where = "a server or one of its fields" if path else "a top-level name"
+        raise SourceEditError(f"{MCP_NAME} has {where} twice; remove one of them by hand")
+    return found
+
+
+def _edited(
+    text: str, old: Mapping[str, ServerEntry], targets: Mapping[str, ServerEntry | None]
+) -> str:
+    root = _object(text, ())
+    if SERVERS not in root:
+        text = edit_object(text, [], adds=[(SERVERS, {}, None)])
+        root = _object(text, ())
+    start, end = root[SERVERS]
+    _object(text, [SERVERS])
+    if text[start:end].strip("{} \t\n") == "":  # nothing in it: write it in the usual layout
+        fresh = {name: entry_fields(entry) for name, entry in sorted(targets.items()) if entry}
+        return edit_object(text, [], replaces={SERVERS: fresh}) if fresh else text
+    for name, entry in sorted(targets.items()):
+        if entry is None:
+            text = edit_object(text, [SERVERS], removes=[name])
+        elif name not in old:
+            text = edit_object(text, [SERVERS], adds=[(name, entry_fields(entry), None)])
+        else:
+            text = _edit_fields(text, name, entry_fields(old[name]), entry_fields(entry))
+    return text
+
+
+def _edit_fields(text: str, name: str, old: Mapping, new: Mapping) -> str:
+    path = [SERVERS, name]
+    stored = _object(text, path)
+    if ("url" in old) != ("url" in new):
+        # a field of the other transport may not stay, not even one that is written out empty
+        other = STDIO_ONLY if "url" in new else HTTP_ONLY
+        text = edit_object(text, path, removes=[f for f in other if f in stored and f not in old])
+    for field in sorted(old.keys() | new.keys()):
+        if old.get(field) == new.get(field):
+            continue
+        if field in _NESTED and field in old and field in new:
+            _object(text, [*path, field])
+            text = _edit_members(text, [*path, field], old[field], new[field], old[field].keys())
+        else:
+            text = _edit_members(
+                text,
+                path,
+                {field: old.get(field)} if field in old else {},
+                {field: new[field]} if field in new else {},
+                stored,  # also a field that is written out with its default value
+            )
+    return text
+
+
+def _edit_members(
+    text: str, path: Sequence[str], old: Mapping, new: Mapping, stored: Mapping | set
+) -> str:
+    return edit_object(
+        text,
+        list(path),
+        removes=[k for k in old if k not in new],
+        replaces={k: v for k, v in new.items() if k in stored and old.get(k) != v},
+        adds=[(k, v, None) for k, v in new.items() if k not in stored],
+    )
+
+
+def _check_the_rest(old: str, new: str, targets: Mapping[str, object]) -> None:
+    """Every member that was not chosen must still be there, byte for byte and in its order."""
+
+    def rest(text: str) -> list[tuple[str, str]]:
+        root = _object(text, ())
+        out = [(key, text[a:b]) for key, (a, b) in root.items() if key != SERVERS]
+        if SERVERS in root:
+            servers = _object(text, [SERVERS])
+            out += [(key, text[a:b]) for key, (a, b) in servers.items() if key not in targets]
+        return out
+
+    if rest(old) != rest(new):
+        raise SourceEditError(f"an edit of {MCP_NAME} would change more than the chosen servers")

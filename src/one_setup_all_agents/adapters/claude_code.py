@@ -123,6 +123,7 @@ from ..model import (
     Instructions,
     ItemRef,
     Kind,
+    LeftOut,
     McpServer,
     Op,
     Owned,
@@ -140,6 +141,7 @@ from ._common import (
     find_binary,
     is_absolute,
     json_bytes,
+    left_out,
     linked_skill_view,
     parse_version,
     plan_skill_links,
@@ -316,6 +318,8 @@ def load_config(path: Path) -> _Config:
             doc = _parse(path.read_bytes())
     except (OSError, ValueError) as exc:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         raise ConfigUnreadable(f"cannot parse {path.name} as JSON ({exc})") from exc
+    except RecursionError as exc:
+        raise ConfigUnreadable(f"cannot parse {path.name}: it is nested too deep") from exc
     members = doc.get("mcpServers")
     if members is None:
         return _Config(path, {})
@@ -340,7 +344,11 @@ def _kind(entry: Mapping) -> str:
     kind = entry.get("type")
     if kind is None:
         return "stdio"
-    return "http" if kind in _HTTP_TYPES else str(kind)
+    return "http" if _is_http(kind) else str(kind)
+
+
+def _is_http(kind: object) -> bool:
+    return isinstance(kind, str) and kind in _HTTP_TYPES  # a list cannot be looked up in a set
 
 
 def _entry_shaped(value: object) -> bool:
@@ -350,7 +358,7 @@ def _entry_shaped(value: object) -> bool:
 def _representable(entry: Mapping) -> bool:
     """Can the neutral model hold this entry (stdio or http)? A `ws` entry cannot."""
     kind = entry.get("type")
-    return kind is None or kind == "stdio" or kind in _HTTP_TYPES
+    return kind is None or kind == "stdio" or _is_http(kind)
 
 
 def _canon_server(server: McpServer) -> McpServer:
@@ -594,6 +602,10 @@ def _unsafe_field(entry: Mapping) -> str | None:
     return None
 
 
+#: Half of a surrogate pair. JSON can hold one as an escape, and no other text can.
+_HALF_CHARACTER = re.compile("[\ud800-\udfff]")
+
+
 def _not_stored(entry: Mapping) -> str | None:
     """The first field that `claude mcp add-json` would not store as it is in `entry`, if any."""
     kind = entry.get("type", "stdio")  # a missing type stays missing, and means stdio
@@ -605,6 +617,8 @@ def _not_stored(entry: Mapping) -> str | None:
             return field
     for field, value in entry.items():
         if type(value) is not known.get(field):  # exact, because True is an int
+            return field
+        if _HALF_CHARACTER.search(_compact({field: value})):  # no command line can carry it back
             return field
     for field, value in entry.get("oauth", {}).items():
         if type(value) is not _STORED_OAUTH.get(field):
@@ -622,7 +636,8 @@ def _not_stored_reason(name: str, field: str, entry: Mapping) -> str:
         problem = "the entry has no args, and the claude CLI would store it with an empty list"
         advice = 'add `"args": []` to the entry'
     else:
-        problem = f"the claude CLI does not store {mask_name(field)} as it is in this entry"
+        shown = mask_name(field) or "a field without a name"
+        problem = f"the claude CLI does not store {shown} as it is in this entry"
         advice = (
             "change or remove this server by hand "
             f"(`claude mcp remove {mask_name(name)} -s {MCP_SCOPE}`)"
@@ -744,10 +759,9 @@ class ClaudeCodeAdapter(ToolAdapter):
                 notes.append(ImportNote(tool=self.id, server=name, field="env", name="env"))
             if isinstance(environment, Mapping):
                 for key, value in sorted(environment.items()):
-                    if isinstance(value, str):
-                        ref = _ENV_REF.match(value)
-                        if ref and ref.group(1) == key and not looks_like_credential(key):
-                            continue  # imported as env_vars
+                    ref = _ENV_REF.match(value) if isinstance(value, str) else None
+                    if ref and ref.group(1) == key and not looks_like_credential(key):
+                        continue  # imported as env_vars
                     # the same test `decode_server` drops an entry by (a non-string value too):
                     # every dropped entry gets a note, so `init` never adopts a server it could
                     # not import whole
@@ -757,7 +771,13 @@ class ClaudeCodeAdapter(ToolAdapter):
                         or env_value_looks_secret(str(key), value)
                     ):
                         notes.append(
-                            ImportNote(tool=self.id, server=name, field="env", name=str(key))
+                            ImportNote(
+                                tool=self.id,
+                                server=name,
+                                field="env",
+                                name=str(key),
+                                renamed=ref is not None and ref.group(1) != key,
+                            )
                         )
         return notes
 
@@ -771,6 +791,17 @@ class ClaudeCodeAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def planned_member(
+        self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
+    ) -> bytes | None | Unknown:
+        steps = [op for op in ops if isinstance(op, RunCli) and op.subject.key == name]
+        if not steps:
+            return self.raw_member(env, scope, Kind.MCP, name)
+        if steps[-1].wanted is None:
+            return None
+        argv = list(steps[-1].argv)  # `mcp add-json NAME ENTRY ...` stores ENTRY as it is
+        return json_bytes(json.loads(argv[argv.index("add-json") + 2]))
 
     def raw_keys(self, env: Env, scope: Scope, kind: Kind) -> frozenset[str] | Unknown:
         paths = self.paths(env, scope)
@@ -890,14 +921,14 @@ class ClaudeCodeAdapter(ToolAdapter):
                 refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
                 continue
             leaked = _unsafe_field(old)
-            if leaked:
+            if leaked is not None:
                 refused.append(Conflict(self.id, Kind.MCP, name, _secret_reason(leaked), path))
                 continue
             new = _patched(old, fresh)
             # `new` too: with another transport, a field that is kept may have no place any more
-            lossy = _not_stored(old) or _not_stored(new)
-            if lossy:
-                reason = _not_stored_reason(name, lossy, old)
+            lossy = [f for f in (_not_stored(old), _not_stored(new)) if f is not None]
+            if lossy:  # not judged by the name itself, which can be empty
+                reason = _not_stored_reason(name, lossy[0], old)
                 refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
                 continue
             steps.append(
@@ -913,16 +944,22 @@ class ClaudeCodeAdapter(ToolAdapter):
             if name not in config.members:
                 continue
             old = config.members[name]
-            if not isinstance(old, dict) or _name_problem(name):
-                reason = "the owned entry cannot be removed safely through the CLI; left alone"
+            problem = _name_problem(name)
+            if problem is None and not isinstance(old, dict):
+                problem = "the entry is not an object"
+            if problem:
+                reason = (
+                    f"{problem}, so the entry cannot be removed safely through the CLI; remove it "
+                    "by hand; left alone"
+                )
                 refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
                 continue
             leaked = _unsafe_field(old)
-            if leaked:
+            if leaked is not None:
                 refused.append(Conflict(self.id, Kind.MCP, name, _secret_reason(leaked), path))
                 continue
             lossy = _not_stored(old)
-            if lossy:
+            if lossy is not None:
                 reason = _not_stored_reason(name, lossy, old)
                 refused.append(Conflict(self.id, Kind.MCP, name, reason, path))
                 continue
@@ -962,14 +999,15 @@ class ClaudeCodeAdapter(ToolAdapter):
     ) -> dict[str, McpServer]:
         """What `read_mcp` returns after `servers` were written (for writable servers).
 
-        A server with `enabled=False` is not written, so it is not in the result. Lost for the
-        others: `startup_timeout_sec`, `cwd` and `auth` (OAuth is the default; nothing is written
-        for it); for a remote server also command, args, env and env_vars; for a local one the
-        headers. The `.cmd` suffix of a launcher is not part of the neutral view.
+        A server with `enabled=False` is not written, so it is not in the result, like one that
+        Claude Code cannot hold. Lost for the others: `startup_timeout_sec`, `cwd` and `auth` (OAuth
+        is the default; nothing is written for it); for a remote server also command, args, env and
+        env_vars; for a local one the headers. The `.cmd` suffix of a launcher is not part of the
+        neutral view.
         """
         out = {}
         for name, server in servers.items():
-            if not server.enabled:
+            if not server.enabled or _fatal(server):
                 continue
             server = replace(_canon_server(server), startup_timeout_sec=None, auth=None, cwd=None)
             if server.url:
@@ -977,6 +1015,21 @@ class ClaudeCodeAdapter(ToolAdapter):
             else:
                 server = replace(server, headers=())
             out[name] = server
+        return out
+
+    def mcp_stored_fields(self, server: McpServer, env: Env) -> frozenset[str]:
+        if server.url:
+            return frozenset({"url", "headers"})
+        return frozenset({"command", "args", "env", "env_vars"})
+
+    def mcp_left_out(self, env: Env, scope: Scope, name: str) -> LeftOut | None:
+        path = self.paths(env, scope).mcp
+        entry = None if path is None else load_config(path).members.get(name)
+        if not isinstance(entry, Mapping):
+            return None
+        out = left_out(entry, encode_server(decode_server(name, entry)), _OWNED_KEYS, _owned_view)
+        if entry.get("type") == "sse":  # compared as http, and the shared config has only a url
+            out = replace(out, tool_only=("type", *out.tool_only))
         return out
 
     def notes(self) -> list[str]:

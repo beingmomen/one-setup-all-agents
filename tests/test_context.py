@@ -12,7 +12,7 @@ from engine_support import make_env
 from one_setup_all_agents import commands
 from one_setup_all_agents.cli import build_parser, main
 from one_setup_all_agents.context import CommandContext, default_context
-from one_setup_all_agents.ui import choose, confirm, say, warn
+from one_setup_all_agents.ui import choose, choose_many, confirm, say, warn
 
 # Planted secret shaped like a standard token recognized by mask_text at runtime
 PLANTED_SECRET = "sk-" + "a1b2c3d4" * 6
@@ -118,6 +118,31 @@ class ContextAndUITests(unittest.TestCase):
 
         ctx_not_num = self._ctx(is_interactive=True, read_line=lambda _: "abc")
         self.assertIsNone(choose(ctx_not_num, "Pick:", ["a", "b"]))
+
+    def test_choose_many(self):
+        cases = {
+            "1": [1],
+            "3,1": [1, 3],
+            "1 2": [1, 2],
+            "2-4": [2, 3, 4],
+            "1, 3-4, 3": [1, 3, 4],
+            " ALL ": [1, 2, 3, 4],
+            "": None,
+            "0": None,
+            "5": None,
+            "3-5": None,
+            "4-2": None,
+            "1,x": None,  # a half-read answer decides nothing
+            "-2": None,
+            "1-": None,
+            "\u0661": None,
+        }
+        for answer, expected in cases.items():
+            with self.subTest(answer=answer):
+                ctx = self._ctx(is_interactive=True, read_line=lambda _, a=answer: a)
+                self.assertEqual(choose_many(ctx, "Pick:", ["a", "b", "c", "d"]), expected)
+        self.assertIsNone(choose_many(self._ctx(read_line=lambda _: "all"), "Pick:", ["a"]))
+        self.assertIsNone(choose_many(ctx, "Pick:", []))
 
     def test_say_and_warn_mask_secrets_and_home_path(self):
         ctx = self._ctx()

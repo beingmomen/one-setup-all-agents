@@ -50,7 +50,7 @@ from ..model import (
     WantedLink,
 )
 from . import backup, baseline, clistep, fsops, journal, links, preflight
-from .atomic import atomic_write, resolve_target
+from .atomic import ChangedError, atomic_write, resolve_target
 from .errors import (
     ApplyError,
     BackupError,
@@ -59,6 +59,7 @@ from .errors import (
     OpenOperationError,
     PlanError,
     RevertError,
+    StaleError,
     VerificationError,
     recovery_command,
 )
@@ -205,7 +206,7 @@ class _Run:
     @staticmethod
     def _check_place(op: Op, place: preflight.Place) -> None:
         if preflight.place(op) != place:
-            raise EngineError("the path leads to another place than in the plan; nothing written")
+            raise StaleError("the path leads to another place than in the plan; nothing written")
 
     def _edit(self, op: EditFile, place: preflight.Place) -> None:
         entry = self._entry("edit_file", op, path=str(op.path))
@@ -224,7 +225,7 @@ class _Run:
             else:
                 raise VerificationError(f"{real} is not a regular file")
             if current_sha != op.expect_sha256:
-                raise EngineError(f"{real.name} changed since it was planned; nothing written")
+                raise StaleError(f"{real.name} changed since it was planned; nothing written")
             new = op.transform(old)
             if not isinstance(new, bytes):
                 raise EngineError(f"the transform for {real.name} must return bytes")
@@ -314,7 +315,7 @@ class _Run:
             seen = clistep.observe(self.observer, op.subject)
             problem = clistep.mismatch(seen, entry["storage"], entry["before_fingerprint"])
             if problem:
-                raise VerificationError(f"CLI entry {entry['seq']} was not run: {problem}")
+                raise StaleError(f"CLI entry {entry['seq']} was not run: {problem}")
         except BaseException as exc:
             entry["effect"] = "none"  # never launched, so there is nothing to put back
             self._fail_entry(entry, exc)
@@ -584,6 +585,7 @@ def _fail_run(
         f"{journal.journal_path(env.state_dir, op.id)}",
         op_id=op.id,
         reverted=True,
+        stale=isinstance(exc, (StaleError, PlanError, ChangedError)),
     ) from exc
 
 
