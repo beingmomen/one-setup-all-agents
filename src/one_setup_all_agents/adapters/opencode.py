@@ -497,6 +497,10 @@ def _without_defaults(entry: Mapping) -> dict:
     }
 
 
+def _basis(v1: bool, *, timeout: bool = False) -> str:
+    return f"opencode/mcp-{'v1' if v1 else 'v2'}/1{'+timeout' if timeout else ''}"
+
+
 def _owned_view(entry: Mapping, *, timeout: bool) -> dict:
     """The part of an entry this adapter owns, equal exactly when `_entry_diff` finds nothing.
 
@@ -786,8 +790,24 @@ class OpenCodeAdapter(ToolAdapter):
         if desired is not None and not _fatal(desired):
             fresh = encode_server(desired, windows=env.platform == "windows", v1=v1)
         timeout = fresh is not None and "timeout" in fresh
-        basis = f"opencode/mcp-{'v1' if v1 else 'v2'}/1{'+timeout' if timeout else ''}"
+        basis = _basis(v1, timeout=timeout)
         return entry_view(basis, member, fresh, lambda e: _owned_view(e, timeout=timeout))
+
+    def local_view(self, env, scope, kind, key, *, member, basis) -> bytes | None | Unknown:
+        if kind is not Kind.MCP or not isinstance(member, bytes):
+            return super().local_view(env, scope, kind, key, member=member, basis=basis)
+        try:
+            v1 = load_config(self.paths(env, scope).mcp).v1
+        except (ConfigUnreadable, OSError):
+            return UNKNOWN
+        if basis not in (_basis(v1), _basis(v1, timeout=True)):
+            return UNKNOWN  # also a rule for the other layout of the file
+        timeout = basis != _basis(v1)
+        entry = json.loads(member)
+        held = entry.get("timeout") if isinstance(entry, dict) else None
+        if not timeout and (held.get("startup") if isinstance(held, dict) else held) is not None:
+            return UNKNOWN  # the shared config sets a timeout now, for the first time
+        return entry_view(basis, member, None, lambda e: _owned_view(e, timeout=timeout)).local
 
     # -- planning ----------------------------------------------------------------------------
 

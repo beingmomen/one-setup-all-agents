@@ -16,7 +16,13 @@ from engine_support import EngineCase, FakeTool, can_make_dir_link
 from one_setup_all_agents.engine import backup, clistep, fsops, journal, undo
 from one_setup_all_agents.engine import revert as revert_module
 from one_setup_all_agents.engine.apply import apply_plan
-from one_setup_all_agents.engine.errors import ApplyError, PlanError, RevertError
+from one_setup_all_agents.engine.errors import (
+    ApplyError,
+    PlanError,
+    RevertError,
+    recovery_command,
+    undo_command,
+)
 from one_setup_all_agents.model import UNKNOWN, EditFile, ItemRef, Kind, Plan
 
 ONE, TWO = (ItemRef("example", Kind.MCP, name) for name in ("one", "two"))
@@ -172,7 +178,7 @@ class ForwardTests(StepCase):
             self.apply(self.other(), *self.chain())
         self.assertFalse(ctx.exception.reverted)
         (op_id,) = journal.find_unfinished(self.state)
-        self.assertIn(f"Run `all-agents undo --recover {op_id}` to resume", str(ctx.exception))
+        self.assertIn(f"Run `{recovery_command(self.env, op_id)}` to resume", str(ctx.exception))
         self.assertEqual(self.fake.calls, [OTHER, REMOVE])
         self.fake.not_found = []
         self.undo()
@@ -421,7 +427,7 @@ class UndoTests(StepCase):
         self.fake.put(TWO, None)
         self.file.write_bytes(b"somebody")
         error = self.refused("these paths changed since it ran", force=True)
-        self.assertEqual((error.drifted, error.resume), ([self.file], "all-agents undo --force"))
+        self.assertEqual((error.drifted, error.resume), ([self.file], undo_command(self.env, "--force")))
         self.assertEqual(len(journal.list_operations(self.state)), 1, "no undo was opened")
         self.file.write_bytes(b"changed")
         self.undo(force=True)
@@ -430,7 +436,7 @@ class UndoTests(StepCase):
     def test_ownership_is_reversed_exactly_once(self):
         self.apply(*self.chain(), self.other())
         self.assertEqual(len(journal.owned_items(self.state)), 2)
-        with mock.patch.object(journal, "revert_owned", wraps=journal.revert_owned) as spy:
+        with mock.patch.object(journal, "revert_tables", wraps=journal.revert_tables) as spy:
             self.undo()
         self.assertEqual(spy.call_count, 1)
         self.assert_initial()
@@ -462,12 +468,12 @@ class ManualRecoveryTests(StepCase):
         op = journal.load(self.state, journal.find_unfinished(self.state)[0])
         self.fake.put(ONE, b"new")
         with self.assertRaisesRegex(RevertError, "in another state"):
-            revert_module.check_cli(op, self.fake.observer, force=True)
+            revert_module.check_cli(self.env, op, self.fake.observer, force=True)
         self.fake.put(ONE, None)
-        self.assertEqual(revert_module.check_cli(op, self.fake.observer, force=True), {3})
+        self.assertEqual(revert_module.check_cli(self.env, op, self.fake.observer, force=True), {3})
         op.entries[2]["effect"] = "none"
         self.assertIsNone(revert_module._ambiguous_cli(op.entries[2]))
-        self.assertEqual(revert_module.check_cli(op, self.fake.observer), set())
+        self.assertEqual(revert_module.check_cli(self.env, op, self.fake.observer), set())
 
     def test_the_earlier_verified_steps_are_checked_first(self):
         self.fake.put(TWO, b"somebody")

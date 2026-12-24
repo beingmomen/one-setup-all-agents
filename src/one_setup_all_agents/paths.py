@@ -6,7 +6,8 @@ Decided in docs/decisions/0002-config-and-state-locations.md:
     Linux    config: $XDG_CONFIG_HOME or ~/.config        state: $XDG_STATE_HOME or ~/.local/state
     macOS    the same as Linux
 
-The overrides `ALL_AGENTS_CONFIG_DIR` and `ALL_AGENTS_STATE_DIR` beat everything.
+The overrides `ALL_AGENTS_CONFIG_DIR` and `ALL_AGENTS_STATE_DIR` beat these. The global flags
+`--config-dir` and `--state-dir` beat everything (`context.default_context`).
 The functions are pure: they take the environment mapping, the platform and the home
 directory as arguments, so tests can use a fake home and never read the real one.
 """
@@ -14,10 +15,13 @@ directory as arguments, so tests can use a fake home and never read the real one
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import sys
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePath
 
+from ._core.mask import mask_fallbacks, mask_text
 from .model import Env
 
 APP_DIR = "one-setup-all-agents"
@@ -66,6 +70,65 @@ def state_dir(environ: Mapping[str, str], platform: str, home: Path) -> Path:
     else:
         base = _absolute_env(environ, "XDG_STATE_HOME") or home / ".local" / "state"
     return base / APP_DIR
+
+
+# -- showing a path ------------------------------------------------------------------------------
+
+
+def _home_pattern(home: Path, platform: str) -> re.Pattern | None:
+    spellings = {str(home), PurePath(home).as_posix()}
+    spellings.discard("")
+    if not spellings or spellings <= {".", "/", "\\"}:
+        return None  # nothing meaningful to mask
+    flags = re.IGNORECASE if platform == "windows" else 0
+    ordered = sorted(spellings, key=len, reverse=True)
+    return re.compile("|".join(re.escape(s) for s in ordered), flags)
+
+
+def mask_home(text: str, env: Env) -> str:
+    """Replace the home folder, in either separator style, by `~` (so a report is safe to paste)."""
+    pattern = _home_pattern(Path(env.home), env.platform)
+    return pattern.sub("~", text) if pattern else text
+
+
+def expand_home(text: str, home: Path) -> Path:
+    """`text` as a path, with a leading `~` as the home folder. No shell does that inside quotes."""
+    if text == "~":
+        return Path(home)
+    seps = ("~/", "~\\") if os.sep == "\\" else ("~/",)
+    return Path(home) / text[2:] if text.startswith(seps) else Path(text)
+
+
+#: What a double quoted text may not hold: cmd.exe or PowerShell would change it.
+_WINDOWS_SPECIAL = set('"$`%!\u201c\u201d\u201e')
+_HIDDEN_DIR = '"<your state directory>"'
+
+
+def state_dir_option(env: Env) -> str:
+    """` --state-dir "..."` for a command to copy, or nothing when `env` uses the default directory
+    (docs/decisions/0027).
+
+    The home folder is shown as `~`, which the flag expands itself. A path that could not be copied
+    from the output (it would be masked, or a shell would change it) is a marked placeholder.
+    """
+    unset = {k: v for k, v in env.environ.items() if k.upper() != ENV_STATE_DIR}
+    actual = os.path.abspath(env.state_dir)
+    default = os.path.abspath(state_dir(unset, env.platform, env.home))
+    if os.path.normcase(actual) == os.path.normcase(default):
+        return ""
+    text = mask_home(actual, env)
+    if env.platform == "windows":
+        quoted = None if _WINDOWS_SPECIAL & set(text) or text.endswith("\\") else f'"{text}"'
+    else:
+        quoted = shlex.quote(text) if "'" not in text else None
+    if (
+        quoted is None
+        or mask_text(mask_fallbacks(f"--state-dir {quoted}")) != f"--state-dir {quoted}"
+        or not text.isprintable()
+        or os.path.normcase(expand_home(text, env.home)) != os.path.normcase(actual)
+    ):
+        quoted = _HIDDEN_DIR
+    return f" --state-dir {quoted}"
 
 
 def build_env(environ: Mapping[str, str] | None = None, home: Path | None = None) -> Env:

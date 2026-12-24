@@ -18,6 +18,7 @@ from one_setup_all_agents.cli import main
 from one_setup_all_agents.config_source import INSTRUCTIONS_NAME, MCP_NAME, SOURCE_CONFIG_NAME
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import journal
+from one_setup_all_agents.engine.errors import recovery_command
 from one_setup_all_agents.engine.lock import engine_lock
 from one_setup_all_agents.engine.plan import build_plan
 from one_setup_all_agents.model import EditFile, Plan, Scope
@@ -241,7 +242,7 @@ class CmdSyncTests(EngineCase):
         code = main(["sync", "--yes"], context=ctx)
         self.assertEqual(code, 1)
         self.assertIn(
-            f"all-agents undo --recover {op.id}",
+            recovery_command(self.env, op.id),
             err.getvalue(),
         )
 
@@ -265,8 +266,8 @@ class CmdSyncTests(EngineCase):
         self.assertEqual(code, 1)
         self.assertIn("outcome of the forward command for CLI entry", err.getvalue())
         (op_id,) = journal.find_unfinished(self.state)
-        self.assertIn(f"`all-agents undo --recover {op_id} --force`", err.getvalue())
-        self.assertNotIn(f"`all-agents undo --recover {op_id}`", err.getvalue())
+        self.assertIn(f"`{recovery_command(self.env, op_id, force=True)}`", err.getvalue())
+        self.assertNotIn(f"`{recovery_command(self.env, op_id)}`", err.getvalue())
         self.assertEqual(self.listing(self.home), before_home, "the CLI step runs before any file")
 
     def test_j_source_error_bad_version_exits_one_and_writes_nothing(self):

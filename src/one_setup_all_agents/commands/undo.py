@@ -72,10 +72,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             created = item.get("created", "")
             try:
                 op_obj = journal.load(ctx.env.state_dir, op_id)
-                entry_count = len(op_obj.entries)
+                size = "only records" if op_obj.is_ledger_only else f"{len(op_obj.entries)} entries"
             except Exception:
-                entry_count = 0
-            lines.append(f"{op_id}: {label} ({created}, {entry_count} entries)")
+                size = "0 entries"
+            lines.append(f"{op_id}: {label} ({created}, {size})")
         say(ctx, "\n".join(lines))
         return 0
 
@@ -97,7 +97,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         if getattr(exc, "drifted", None):
             if exc.manual_recovery:
                 command = exc.resume or recovery_command(
-                    exc.recovery_id or exc.op_id, force=exc.inspection_required,
+                    ctx.env, exc.recovery_id or exc.op_id, force=exc.inspection_required,
                 )
                 hint = "Restore the drifted paths. "
                 if exc.inspection_required:
@@ -107,7 +107,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                     )
                 hint += f"Resume CLI recovery with `{command}`."
             elif exc.recovery_id:
-                hint = f"Use `{recovery_command(exc.recovery_id, force=True)}` to override."
+                command = recovery_command(ctx.env, exc.recovery_id, force=True)
+                hint = f"Use `{command}` to override."
             else:
                 hint = "Use --force to override."
             warn(ctx, f"revert refused due to drift: {msg}. {hint}")
@@ -118,7 +119,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
     except OpenOperationError as exc:
-        warn(ctx, exc.recovery_hint())
+        warn(ctx, exc.recovery_hint(ctx.env))
         return 1
     except journal.JournalError as exc:
         warn(ctx, exc.advice())

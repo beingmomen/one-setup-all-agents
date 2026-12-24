@@ -27,7 +27,7 @@ from ..engine.errors import (
 )
 from ..engine.plan import DesiredState, build_plan, link_consumers, render_plan
 from ..engine.preflight import AGAIN, finalize
-from ..model import Conflict, Detection, Env, Kind, Plan
+from ..model import Detection, Env, Kind, Plan
 from ..ui import confirm, say, warn
 from ._cli import cli_observer
 from ._state import is_real_run, protect_existing_state
@@ -65,7 +65,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, exc.advice())
         return 1
     if unfinished:
-        warn(ctx, OpenOperationError(unfinished).recovery_hint())
+        warn(ctx, OpenOperationError(unfinished).recovery_hint(ctx.env))
         return 1
 
     # (1) Check if initialised
@@ -140,12 +140,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     say(ctx, render_plan(plan))
 
     # (8) Has conflicts
-    has_conflicts = any(
-        isinstance(op, Conflict) for op in (getattr(plan, "items", None) or plan.ops)
-    )
+    has_conflicts = bool(plan.conflicts)
 
-    # (9) Executable check
-    if not plan.executable:
+    # (9) Work check: a change of the ledger alone (docs/decisions/0027) is work too
+    if not plan.work:
         if is_real_run(args, ctx) and not protect_existing_state(ctx):
             return 1
         if has_conflicts:
@@ -164,7 +162,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         if not ctx.is_interactive:
             say(ctx, "Dry run only: not interactive; pass --yes to apply")
             return 0
-        if not confirm(ctx, f"Apply {len(plan.executable)} change(s)?"):
+        if not confirm(ctx, f"Apply {len(plan.work)} change(s)?"):
             return 0
 
     # (12) Apply plan
@@ -183,7 +181,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
     except OpenOperationError as exc:
-        warn(ctx, exc.recovery_hint())
+        warn(ctx, exc.recovery_hint(ctx.env))
         return 1
     except (PlanError, ApplyError, StateDirError) as exc:
         warn(ctx, str(exc))
@@ -204,12 +202,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except PlanError as exc:
         warn(ctx, str(exc))
         return 1
-    if re_plan.executable:
-        warn(ctx, f"warning: {len(re_plan.executable)} change(s) still pending after apply")
+    if re_plan.work:
+        warn(ctx, f"warning: {len(re_plan.work)} change(s) still pending after apply")
 
-    re_has_conflicts = has_conflicts or any(
-        isinstance(op, Conflict) for op in (getattr(re_plan, "items", None) or re_plan.ops)
-    )
-    if re_has_conflicts:
+    if has_conflicts or re_plan.conflicts:
         return 3
     return 0

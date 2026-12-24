@@ -1052,6 +1052,7 @@ class McpUnsupportedTests(Base):
                 entry = {"type": "local", "command": ["echo"]}
                 doc = {"$schema": "https://opencode.ai/config.json", "mcp": {name: entry}}
                 self.write_config(json.dumps(doc) + "\n")
+                journal.set_owned(self.env.state_dir, "opencode", "mcp", [name])
                 ops = self.plan_mcp({}, owned=(name,))
                 self.assertEqual([type(o) for o in ops], [EditFile])
                 self.applier.apply(Plan(ops))
@@ -1064,6 +1065,7 @@ class McpUnsupportedTests(Base):
             '{"mcp": {"mcp": {"other": 1}, "mcp": {"type": "local", "command": ["echo"]}}}\n'
         )
         before = self.config_file.read_bytes()
+        journal.set_owned(self.env.state_dir, "opencode", "mcp", ["mcp"])
         ops = self.plan_mcp({}, owned=("mcp",))
         with self.assertRaises(ApplyError):
             self.applier.apply(Plan(ops))

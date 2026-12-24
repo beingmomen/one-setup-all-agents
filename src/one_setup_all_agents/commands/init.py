@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from ..adapters import ADAPTERS, all_adapters
 from ..config_source import (
@@ -27,12 +27,13 @@ from ..engine.errors import (
     PlanError,
     StateDirError,
 )
-from ..engine.plan import build_plan
+from ..engine.plan import build_plan, wanted_items
 from ..importer import ImportProposal, propose, source_ops
-from ..model import Detection, EditFile, ItemRef, Link, Plan
+from ..model import Detection, EditFile, ItemRef, ItemValue, Link, Observation, Plan
 from ..reader import read_all
 from ..snapshot import snapshot_ops
 from ..ui import confirm, say, warn
+from ._cli import cli_observer, observe_items
 from ._state import is_real_run, protect_existing_state
 
 
@@ -153,6 +154,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
 
+    adopted = observe_items(ctx.env, proposal.adopt)  # before the question, to check it again after
+
     for msg in proposal.messages:
         if msg == "no instructions found":
             say(ctx, msg)
@@ -258,7 +261,18 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             shown.add(msg)
             warn(ctx, msg)
 
-    def _prepare_and_apply(proposal_to_use: ImportProposal) -> tuple[str, ImportProposal]:
+    def _written_items() -> Mapping[ItemRef, ItemValue]:
+        """What the shared config that this run has just written wants of every item."""
+        try:
+            source = load_source(ctx.env.config_dir, list(adapters_by_id))
+        except SourceError:
+            return {}  # then no baseline is recorded for the adopted items
+        installed = [adapters_by_id[tool] for tool in installed_tool_ids]
+        return wanted_items(installed, desired_all(source, installed_tool_ids))
+
+    def _prepare_and_apply(
+        proposal_to_use: ImportProposal, adopted: Mapping[ItemRef, Observation]
+    ) -> tuple[str, ImportProposal]:
         curr_src_ops = source_ops(ctx.env, proposal_to_use, installed_tool_ids)
         _validate_source_ops(curr_src_ops)
 
@@ -267,7 +281,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             warn(ctx, msg)
 
         combined_ops = list(sn_ops) + list(curr_src_ops)
-        plan = Plan(tuple(combined_ops))
+        plan = Plan(combined_ops, observed=adopted)
         curr_op_id = apply_plan(
             ctx.env,
             plan,
@@ -276,13 +290,15 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             run_cli=ctx.run_cli,
             pinned=True,
             warn=_warn_once,
+            observer=cli_observer(ctx.env),
+            wanted=_written_items,
         )
         return curr_op_id, proposal_to_use
 
     # 10. apply_plan with snapshot retry
     try:
         try:
-            op_id, final_proposal = _prepare_and_apply(proposal)
+            op_id, final_proposal = _prepare_and_apply(proposal, adopted)
         except (BackupError, ApplyError, PlanError) as exc:
             if isinstance(exc, BackupError) or "changed since it was planned" in str(exc):
                 warn(ctx, "a file changed while planning; retrying snapshot once...")
@@ -305,7 +321,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                     warn(ctx, "files changed during init")
                     return 1
 
-                op_id, final_proposal = _prepare_and_apply(retried_proposal)
+                op_id, final_proposal = _prepare_and_apply(
+                    retried_proposal, observe_items(ctx.env, retried_proposal.adopt)
+                )
             else:
                 raise
     except EngineLockedError as exc:
@@ -315,7 +333,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         warn(ctx, str(exc))
         return 1
     except OpenOperationError as exc:
-        warn(ctx, exc.recovery_hint())
+        warn(ctx, exc.recovery_hint(ctx.env))
         return 1
     except SourceError as exc:
         warn(ctx, f"proposed source is invalid: {exc}")

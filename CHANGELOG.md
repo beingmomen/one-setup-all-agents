@@ -14,8 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `status` also lists stored entries that all-agents cannot import: an MCP entry without a command or URL, a skill link whose target is missing, and an Antigravity skills manifest entry whose folder is missing (#15).
 - `status` warns about an installed tool that `config.toml` does not list, and says how to include it (#15).
 - Adapters: the optional methods `raw_member`, `raw_keys` and `owned_view`. An adapter without `raw_member` is still reported per kind (#15).
+- The global option `--state-dir DIR`, before the command, chooses the directory for the journal and the backups. It beats `ALL_AGENTS_STATE_DIR` and gets the same private permissions. Every `undo` command that a message prints now names the directory when it is not the default one (#16).
+- `status --json` fills `origin` with `local`, `shared` or `both`: which side changed since the tool and the shared config last agreed. It stays `unknown` when that is not recorded (#16).
+- `status` says what an unfinished operation affects also when that is only the shared config (`source/mcp`) or only what all-agents recorded (#16).
+- Adapters: the optional method `local_view`, for a tool whose managed fields depend on the wanted value, and `affected` on `EditFile` and `Link` ops (#16).
 
 ### Changed
+- `sync` no longer overwrites or removes an item that somebody changed in the tool, also when all-agents wrote it before, and also with `--yes`. It reports a conflict, exits 3, and syncs the other items. For this it records a hash of each item when the tool and the shared config agree. The README says how to settle such a conflict (#16).
+- **Before you upgrade, run `all-agents sync` with the old version.** An item that differs from the shared config when this version first runs has no such record, so nobody can tell which side changed, and it becomes a conflict. Items that are equal are recorded by the first `sync`: its preview lists them as "no change in the tool" (#16).
+- `sync` can now have work that changes only its own records, and it can be undone like any other run. `undo` and `undo --list` say when no tool was changed (#16).
+- `undo` compares what all-agents recorded since with what the operation left, and stops when they do not fit, as it does for a changed file. `--force` overrides it (#16).
+- Adapters: an adapter must override `raw_member` and `owned_view` before `sync` changes or removes an item it owns. Without them it only adds items. `Link.transfer` is gone (#16).
 - The state directory has a new format, 2. The first `init`, `sync` or `undo` of this version that writes an operation upgrades it. From then on 0.1.2 and older refuse `status`, `sync` and `undo` there, and change nothing. Run `all-agents sync` before you upgrade. Commands that only read or preview, and a cancelled or refused run, never upgrade; while an operation of the older version is unfinished, `sync` refuses and names the `undo --recover` command that finishes it (#16).
 - A state directory that a newer version wrote is refused with a message that says so, instead of the advice to reinitialise (#16).
 - `sync` runs the commands of the tools first, then writes shared source files, then files and links of the tools. When the first command fails, no file has changed (#16).

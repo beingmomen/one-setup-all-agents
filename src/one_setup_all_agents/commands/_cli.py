@@ -1,11 +1,11 @@
-"""The adapter callbacks that the engine needs to run and undo CLI steps (docs/decisions/0027).
+"""The adapter callbacks that the engine needs to look at the items of a tool (docs/decisions/0027).
 
 The engine imports no adapter, so the commands build them here.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from ..adapters import get_adapter
@@ -14,11 +14,11 @@ from ..engine.clistep import CliObserver
 from ..model import (
     Env,
     ItemRef,
+    ItemValue,
     Kind,
-    McpServer,
+    Observation,
     OwnedView,
     Scope,
-    SkillRef,
     Unknown,
 )
 
@@ -40,7 +40,7 @@ def cli_observer(env: Env, find: Callable[[str], ToolAdapter] = get_adapter) -> 
     def view(
         ref: ItemRef,
         stored: bytes | None | Unknown,
-        wanted: str | McpServer | SkillRef | None,
+        wanted: ItemValue | None,
     ) -> OwnedView:
         adapter = find(ref.tool)
         return adapter.owned_view(
@@ -48,3 +48,13 @@ def cli_observer(env: Env, find: Callable[[str], ToolAdapter] = get_adapter) -> 
         )
 
     return CliObserver(storage, member, view)
+
+
+def observe_items(env: Env, refs: Iterable[ItemRef]) -> dict[ItemRef, Observation]:
+    """How the tools hold `refs` now, for `Plan.observed`."""
+    observer = cli_observer(env)
+    seen = {}
+    for ref in refs:
+        member = observer.member(ref)
+        seen[ref] = Observation(member, observer.view(ref, member, None))
+    return seen

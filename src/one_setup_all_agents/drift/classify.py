@@ -9,7 +9,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import replace
 
 from ..engine.fsops import entry_key
-from ..model import UNKNOWN, Conflict, ItemRef, Kind, Link, Op, Plan
+from ..model import UNKNOWN, Conflict, ItemRef, Kind, Link, Op, Plan, Transfer
 from .model import Action, Item, Recommendation, Record, State, item_id
 
 UNUSABLE_NAME = "the name of an item holds characters that cannot be processed"
@@ -33,14 +33,21 @@ def state_of(item: Item) -> State | None:
     return None if item.view.agrees else State.DIFFERENT
 
 
+def _moves(plan: Plan) -> list[Op]:
+    """The work that changes an item or its owner."""
+    return [*plan.executable, *(op for op in plan.ops if isinstance(op, Transfer))]
+
+
 class PlanEffects:
-    """What the finalized plan does to each item, by the claims, releases and paths of its ops."""
+    """What the finalized plan does to each item, by the claims, releases and paths of its ops.
+
+    A baseline that `sync` would record is not part of it: such an item is equal on both sides."""
 
     def __init__(self, plan: Plan) -> None:
         self._claims: dict[ItemRef, Op] = {}
         self._releases: dict[ItemRef, Op] = {}
         self._places: dict[str, Link] = {}
-        for op in plan.executable:
+        for op in _moves(plan):
             self._claims.update(dict.fromkeys(op.claims, op))
             self._releases.update(dict.fromkeys(op.releases, op))
             if isinstance(op, Link):
@@ -52,7 +59,7 @@ class PlanEffects:
         ours = op is not None
         if op is None and item.place is not None:  # another tool's op on a shared folder entry
             op = self._places.get(item.place)
-        if op is None or (isinstance(op, Link) and op.transfer):  # only the ownership moves
+        if op is None or isinstance(op, Transfer):  # only the ownership moves
             return Action.NONE, ours
         writes = item.ref in op.claims or (isinstance(op, Link) and op.target is not None)
         if writes:
@@ -130,6 +137,7 @@ def classify(
             owned=item.owned,
             action=action,
             blockers=tuple(reasons),
+            origin=item.origin,
         )
         advice = _recommend(row, ownership=ownership, unfinished=unfinished)
         records.append(replace(row, recommendation=advice))
@@ -155,13 +163,13 @@ def classify_kind(
     the item keys the reader found. `None` when there is nothing to do.
     """
     actions = set()
-    for op in plan.executable:
+    for op in _moves(plan):
         for ref in op.claims:
             if (ref.tool, ref.kind) == (tool, kind):
                 actions.add(Action.UPDATE if ref.key in present else Action.ADD)
         for ref in op.releases:
             if (ref.tool, ref.kind) == (tool, kind):
-                kept = isinstance(op, Link) and op.target is not None
+                kept = isinstance(op, (Link, Transfer)) and op.target is not None
                 actions.add(Action.UPDATE if kept else Action.REMOVE)
     blockers = [c.reason for c in plan.conflicts if (c.tool, c.kind) == (tool, kind)]
     if not actions and not blockers:

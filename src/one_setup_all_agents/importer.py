@@ -27,6 +27,7 @@ from .engine import fsops
 from .engine.errors import BackupError
 from .model import (
     INSTRUCTIONS_KEY,
+    SOURCE_SCOPE,
     Conflict,
     Detection,
     EditFile,
@@ -640,6 +641,7 @@ def skill_copy_ops(config_dir: Path, proposal: SkillsProposal) -> list[EditFile]
                     expect_sha256=None,
                     description=f"create shared skill file {skill.name}/{rel_path.as_posix()}",
                     mode=mode,
+                    affected=((SOURCE_SCOPE, Kind.SKILLS),),
                 )
             )
     return ops
@@ -676,6 +678,7 @@ def source_ops(
                 transform=lambda _old, b=mcp_bytes: b,
                 expect_sha256=None,
                 description=f"create shared {MCP_NAME}",
+                affected=((SOURCE_SCOPE, Kind.MCP),),
             )
         )
 
@@ -696,6 +699,7 @@ def source_ops(
                     transform=lambda _old, b=inst_bytes: b,
                     expect_sha256=None,
                     description=f"create shared {INSTRUCTIONS_NAME}",
+                    affected=((SOURCE_SCOPE, Kind.INSTRUCTIONS),),
                 )
             )
 

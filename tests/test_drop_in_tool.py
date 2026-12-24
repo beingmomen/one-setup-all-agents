@@ -238,6 +238,7 @@ class OneConfigDirectoryTests(unittest.TestCase):
     """A tool with one config folder produces ops on its own files and nowhere else."""
 
     def test_every_op_in_every_state_names_a_path_in_its_own_folder(self):
+        self.enterContext(with_demo_registered())
         home = DropInHome(self)
         adapter = DemoToolAdapter()
         paths = adapter.paths(home.env, Scope.GLOBAL)

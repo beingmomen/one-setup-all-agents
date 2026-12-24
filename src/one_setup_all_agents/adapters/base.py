@@ -180,6 +180,31 @@ class ToolAdapter(ABC):
         wanted = None if desired is None else UNKNOWN
         return OwnedView(f"{self.id}/{kind.value}/presence/1", member, wanted)
 
+    def local_view(
+        self,
+        env: Env,
+        scope: Scope,
+        kind: Kind,
+        key: str,
+        *,
+        member: bytes | None | Unknown,
+        basis: str,
+    ) -> bytes | None | Unknown:
+        """The local side of `member` by an earlier rule, named by its `basis`. Read-only.
+
+        The engine asks when the rule that `owned_view` uses now is another one, to see whether the
+        item is still as it was recorded (docs/decisions/0027). `UNKNOWN` for a rule this adapter
+        does not know, and also when the item holds a value that only the present rule covers: that
+        value was never recorded, so somebody else set it.
+
+        Default: only a rule that `owned_view` uses for an item that nobody wants. An adapter whose
+        set of fields depends on the wanted value overrides it.
+        """
+        if member is None:
+            return None  # absent is absent by every rule
+        view = self.owned_view(env, scope, kind, key, member=member, desired=None)
+        return view.local if view.basis == basis else UNKNOWN
+
     # -- planning (pure: no writes) ----------------------------------------
 
     @abstractmethod

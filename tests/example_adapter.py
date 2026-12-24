@@ -184,6 +184,19 @@ class ExampleAdapter(ToolAdapter):
                 ops.append(Conflict(self.id, Kind.SKILLS, name, reason, dest))
         return ops
 
+    # -- one item: what the engine compares -------------------------------------
+
+    def raw_member(self, env, scope, kind, key):
+        return stored_item(self.paths(env, scope), kind, key, self._raw_servers)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        if kind is Kind.INSTRUCTIONS:
+            return whole_file_view(member, desired)
+        if kind is Kind.SKILLS:
+            return linked_skill_view(member, desired, self.paths(env, scope).skills_dir / key)
+        fresh = None if desired is None else self._encode(desired)
+        return entry_view(f"{self.id}/mcp/1", member, fresh, lambda entry: entry)
+
     # -- normalization: this tool has no startup timeout --------------------------------
 
     def normalize_mcp(
@@ -329,19 +342,6 @@ class ExampleCliAdapter(ExampleAdapter):
             storage=path,
             before=fingerprint(json_bytes(existing)),
         )
-
-    # -- one item: what the engine needs to check a CLI step ----------------------------------
-
-    def raw_member(self, env, scope, kind, key):
-        return stored_item(self.paths(env, scope), kind, key, self._raw_servers)
-
-    def owned_view(self, env, scope, kind, key, *, member, desired):
-        if kind is Kind.INSTRUCTIONS:
-            return whole_file_view(member, desired)
-        if kind is Kind.SKILLS:
-            return linked_skill_view(member, desired, self.paths(env, scope).skills_dir / key)
-        fresh = None if desired is None else self._encode(desired)
-        return entry_view("example-cli/mcp/1", member, fresh, lambda entry: entry)
 
 
 class FakeExampleCli:

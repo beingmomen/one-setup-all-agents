@@ -14,6 +14,7 @@ from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 import mask_corpus
+from adapter_contract import snapshot
 from demo_tool_adapter import DemoToolAdapter
 from one_setup_all_agents import adapters
 from one_setup_all_agents.adapters.base import ToolAdapter
@@ -69,7 +70,8 @@ class DirectionTests(StatusCase):
         self.assertEqual({item: brief(row) for item, row in rows.items()}, expected)
         for row in rows.values():
             self.assertEqual(set(row), FIELDS)
-            self.assertEqual((row["origin"], row["details"], row["blockers"]), ("unknown", None, []))
+            origin = "shared" if row["owned"] else "unknown"  # nothing is recorded for a new item
+            self.assertEqual((row["origin"], row["details"], row["blockers"]), (origin, None, []))
 
     def test_what_status_announces_is_what_sync_does(self):
         self.drift()
@@ -541,7 +543,7 @@ class QuietTests(StatusCase):
         self.assertNotIn("sync", line)
         self.leave_unfinished()
         line = self.quiet()
-        self.assertIn("all-agents undo --recover", line)
+        self.assertIn("undo --recover", line)
         self.assertNotIn("sync", line)
 
     def leave_unfinished(self) -> None:
@@ -755,6 +757,13 @@ class MaskingTests(StatusCase):
         self.assertNotIn(self.TOKEN, out + err)
 
 
+class CoarseAdapter(DemoToolAdapter):
+    """The same tool from a contributor who did not write the two optional methods yet."""
+
+    raw_member = ToolAdapter.raw_member
+    owned_view = ToolAdapter.owned_view
+
+
 class DropInTests(StatusCase):
     """An adapter without `raw_member` keeps its coarse summary, and one row explains exit 2."""
 
@@ -762,7 +771,7 @@ class DropInTests(StatusCase):
 
     def setUp(self) -> None:
         super().setUp()
-        registry = (*adapters.ADAPTERS, DemoToolAdapter)
+        registry = (*adapters.ADAPTERS, CoarseAdapter)
         patcher = mock.patch.object(adapters, "ADAPTERS", registry)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -791,10 +800,24 @@ class DropInTests(StatusCase):
         self.assertEqual(set(states.values()), {"differs"})
         self.sync()
         self.assertEqual(self.compat(), (0, {}, dict.fromkeys(states, "in sync")))
+
+    def test_what_it_owns_is_never_changed_because_nobody_can_tell_who_changed_it(self):
+        self.source(servers={"a": {"command": "a"}}, skills=("one",))
+        self.sync()
+        home = snapshot(self.env.home)
         self.source(servers={"b": {"command": "b"}})
-        _code, rows, _states = self.compat()
-        self.assertEqual({k: r["sync_action"] for k, r in rows.items()},
-                         {"mcp": "update", "skills": "remove"})
+        _code, rows, states = self.compat()
+        self.assertEqual({kind: states[kind] for kind in ("mcp", "skills")},
+                         {"mcp": "conflict", "skills": "conflict"})
+        for kind in ("mcp", "skills"):
+            self.assertIn("cannot be told", rows[kind]["blockers"][0])
+        self.sync(expect=3)
+        left = snapshot(self.env.home)
+        document = ".demo-tool/demo-tool.json"
+        changed = {p for p in home.keys() | left.keys() if home.get(p) != left.get(p)}
+        self.assertEqual(changed, {document})
+        servers = json.loads((self.env.home / document).read_text("utf-8"))["mcp_servers"]
+        self.assertEqual(sorted(servers), ["a", "b"], "a new item is still added")
 
     def test_a_conflict_and_the_users_own_items(self):
         self.source(servers={"mine": {"command": "shared-cmd"}})

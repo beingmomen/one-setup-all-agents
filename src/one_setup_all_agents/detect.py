@@ -19,7 +19,6 @@ It names no tool: everything tool specific lives in the adapters.
 from __future__ import annotations
 
 import os
-import re
 import signal
 import subprocess
 import tempfile
@@ -38,6 +37,7 @@ from .model import (
     Detection,
     Env,
 )
+from .paths import mask_home
 
 #: Seconds a version command may run before it is killed (docs/decisions/0014).
 DEFAULT_PROBE_TIMEOUT = 8.0
@@ -218,22 +218,6 @@ _STATUS_TEXT = {
     STATUS_CONFIG_ONLY: "config only (no binary found)",
     STATUS_ABSENT: "not installed",
 }
-
-
-def _home_pattern(home: Path, platform: str) -> re.Pattern | None:
-    spellings = {str(home), PurePath(home).as_posix()}
-    spellings.discard("")
-    if not spellings or spellings <= {".", "/", "\\"}:
-        return None  # nothing meaningful to mask
-    flags = re.IGNORECASE if platform == "windows" else 0
-    ordered = sorted(spellings, key=len, reverse=True)
-    return re.compile("|".join(re.escape(s) for s in ordered), flags)
-
-
-def mask_home(text: str, env: Env) -> str:
-    """Replace the home folder, in either separator style, by `~` (so a report is safe to paste)."""
-    pattern = _home_pattern(Path(env.home), env.platform)
-    return pattern.sub("~", text) if pattern else text
 
 
 def _show_path(path: Path, env: Env) -> str:

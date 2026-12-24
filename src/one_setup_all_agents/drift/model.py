@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from ..model import ItemRef, Kind, OwnedView, Unknown
 
-#: `origin` of every record until baselines are recorded: nothing says which side moved.
+#: `origin` of a record when no baseline says which side moved (`engine.baseline.origin`).
 ORIGIN_UNKNOWN = "unknown"
 
 
@@ -61,6 +61,7 @@ class Item:
     view: OwnedView
     owned: bool
     excluded: bool = False  # the shared config leaves this key out for this tool on purpose
+    origin: str = ORIGIN_UNKNOWN  # which side moved since both last agreed
     place: str | None = None  # `link_key` of its folder entry, which another tool may share
 
 
@@ -76,6 +77,7 @@ class Record:
     action: Action = Action.NONE
     blockers: tuple[str, ...] = ()
     recommendation: Recommendation = Recommendation.NONE
+    origin: str = ORIGIN_UNKNOWN
 
     @property
     def needs_attention(self) -> bool:

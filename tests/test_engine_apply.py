@@ -113,7 +113,9 @@ class BasicApplyTests(ApplyCase):
         self.assertEqual(journal.owned_for(self.state, "example", "mcp"), {"demo-server"})
         self.assertEqual(journal.owned_for(self.state, "example", "instructions"), {"instructions"})
         self.assertEqual(journal.list_operations(self.state)[0]["status"], "done")
-        self.assertEqual(op.data["owned_delta"]["removed"], [])
+        self.assertNotIn("owned_delta", op.data)
+        rows = op.data["tables"]["owned"]
+        self.assertEqual([(row["before"], row["after"]) for row in rows], [(None, True)] * 2)
 
     def test_unsupported_and_conflict_are_never_executed(self):
         target = self.home / "a.txt"
@@ -835,8 +837,7 @@ class AdoptionCarrierTests(ApplyCase):
         op = journal.load(self.state, op_id)
         self.assertEqual(op.status, journal.DONE)
         self.assertEqual(len(op.entries), 0)
-        delta = op.data.get("owned_delta", {})
-        added = delta.get("added", [])
+        added = [row["item"] for row in op.data["tables"]["owned"]]
         expected_added = sorted(
             [
                 [MCP.tool, MCP.kind.value, MCP.key],
@@ -875,7 +876,7 @@ class AdoptionCarrierTests(ApplyCase):
             run_cli=FakeRunner(),
         )
         op = journal.load(self.state, op_id)
-        added = op.data.get("owned_delta", {}).get("added", [])
+        added = [row["item"] for row in op.data["tables"]["owned"]]
         self.assertEqual(added, [[SKILL.tool, SKILL.kind.value, SKILL.key]])
 
         revert_operation(self.env, op_id, run_cli=FakeRunner())

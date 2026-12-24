@@ -637,7 +637,7 @@ def _stored_skill(env: Env, name: str) -> bytes | None | Unknown:
             entry
             for entry in load_manifest(path).entries
             if (text := _entry_path(entry)) is not None
-            and (_folder_name(text) == name or _holds_skill(path.parent / text, name))
+            and (_folder_name(text) == name or _holds_skill(os.path.join(path.parent, text), name))
         ]
     except (OSError, ValueError):  # ManifestUnreadable is a ValueError
         return UNKNOWN
@@ -668,9 +668,14 @@ def _stored_skill_names(env: Env) -> frozenset[str] | Unknown:
     return native | listed | usable
 
 
-def _holds_skill(folder: Path, name: str) -> bool:
-    """Is `folder` a folder of skills (not a skill itself) with the skill `name` in it?"""
-    return not (folder / "SKILL.md").is_file() and (folder / name / "SKILL.md").is_file()
+def _holds_skill(folder: str, name: str) -> bool:
+    """Is `folder` a folder of skills (not a skill itself) with the skill `name` in it?
+
+    Asked for every pair of an item and a manifest entry, so it is one look on disk for nearly all
+    of them, and plain strings.
+    """
+    inside = os.path.isfile(os.path.join(folder, name, "SKILL.md"))
+    return inside and not os.path.isfile(os.path.join(folder, "SKILL.md"))
 
 
 def _skill_view(

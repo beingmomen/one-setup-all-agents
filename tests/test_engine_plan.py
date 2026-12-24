@@ -7,6 +7,7 @@ from pathlib import Path
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import EngineCase, can_make_dir_link
 from example_adapter import ExampleAdapter, ExampleCliAdapter, FakeExampleCli
+from one_setup_all_agents.adapters import get_adapter
 from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.engine import journal
 from one_setup_all_agents.engine.apply import apply_plan
@@ -26,9 +27,11 @@ from one_setup_all_agents.model import (
     Kind,
     Link,
     McpServer,
+    OwnedView,
     Plan,
     RunCli,
     SkillRef,
+    Transfer,
     Unsupported,
     WantedLink,
 )
@@ -62,6 +65,16 @@ class PlanCase(EngineCase):
         )
 
 
+    def apply(self, plan, label):
+        """Apply through the engine, which reads the items back through their adapters."""
+        made_up = {adapter.id: adapter for adapter in (ExampleAdapter(), SharedSkillsAdapter())}
+
+        def find(tool):
+            return made_up.get(tool) or get_adapter(tool)
+
+        return apply_plan(self.env, plan, label=label, observer=cli_observer(self.env, find))
+
+
 class BuildPlanTests(PlanCase):
     def test_the_ops_of_every_kind_are_collected_in_a_fixed_order(self):
         plan = build_plan(self.env, [ExampleAdapter()], self.desired())
@@ -91,7 +104,7 @@ class BuildPlanTests(PlanCase):
 
     def test_owned_comes_from_the_ledger_per_tool_and_kind(self):
         adapter = ExampleAdapter()
-        apply_plan(self.env, build_plan(self.env, [adapter], self.desired()), label="first")
+        self.apply(build_plan(self.env, [adapter], self.desired()), "first")
         self.assertEqual(journal.owned_for(self.state, "example", "mcp"), {"demo-server"})
         # the source no longer has the server: the ledger says it is ours, so it is removed
         gone = replace(self.desired(), mcp={})
@@ -110,7 +123,7 @@ class BuildPlanTests(PlanCase):
 
     def test_a_second_plan_after_the_apply_is_empty(self):
         adapter = ExampleAdapter()
-        apply_plan(self.env, build_plan(self.env, [adapter], self.desired()), label="x")
+        self.apply(build_plan(self.env, [adapter], self.desired()), "x")
         self.assertTrue(build_plan(self.env, [adapter], self.desired()).is_empty)
 
     def test_planning_writes_nothing(self):
@@ -153,6 +166,35 @@ class BuildPlanTests(PlanCase):
         )
 
 
+class BaselineGuardTests(PlanCase):
+    """Which ops the baseline check looks at, with an owned item that has no baseline."""
+
+    ITEM = ItemRef("example", Kind.MCP, "demo-server")
+
+    def plan(self, op, *, agrees):
+        class Tool(ExampleAdapter):
+            def plan_mcp(self, env, scope, desired, owned):
+                return [op] if "demo-server" in owned else []
+
+            def owned_view(self, env, scope, kind, key, *, member, desired):
+                return OwnedView("made-up/1", b"same", b"same" if agrees else b"other")
+
+        journal.set_owned(self.state, "example", "mcp", ["demo-server"])
+        return build_plan(self.env, [Tool()], DesiredState(mcp={"demo-server": SERVER}))
+
+    def test_a_step_without_a_claim_counts_by_its_subject(self):
+        step = self.tool().step(["tool", "remove"], ["tool", "add"], "remove", item=self.ITEM)
+        plan = self.plan(step, agrees=False)
+        self.assertEqual(plan.work, [])
+        self.assertEqual([op.key for op in plan.conflicts], ["demo-server"])
+
+    def test_an_item_that_is_equal_on_both_sides_needs_none(self):
+        """Its op records the baseline itself, so there is no work of its own for that."""
+        edit = EditFile(self.home / "f", lambda _old: b"", None, "tidy", claims=(self.ITEM,))
+        plan = self.plan(edit, agrees=True)
+        self.assertEqual((plan.work, plan.conflicts), ([edit], []))
+
+
 class SharedLinkTests(PlanCase):
     def setUp(self):
         super().setUp()
@@ -173,7 +215,7 @@ class SharedLinkTests(PlanCase):
     def test_applying_the_merged_plan_records_both_tools_as_owners(self):
         if not can_make_dir_link(self.root):
             self.skipTest("this machine cannot create a directory link")
-        apply_plan(self.env, self.plan(DesiredState(skills=[self.skill("demo-skill")])), label="x")
+        self.apply(self.plan(DesiredState(skills=[self.skill("demo-skill")])), "x")
         self.assertEqual(journal.owned_for(self.state, "example", "skills"), {"demo-skill"})
         self.assertEqual(journal.owned_for(self.state, "shared", "skills"), {"demo-skill"})
 
@@ -224,6 +266,16 @@ class SharedLinkTests(PlanCase):
         self.assertTrue(both[0].allow_copy_fallback)
         self.assertFalse(one[0].allow_copy_fallback)
 
+    def test_the_merged_op_affects_what_each_of_them_affects(self):
+        skill = self.skill("one")
+        refs = [ItemRef(tool, Kind.SKILLS, "one") for tool in ("codex", "opencode")]
+        ops = [
+            Link(self.home / "one", skill.path, "x", claims=(ref,), affected=((ref.tool, ref.kind),))
+            for ref in refs
+        ]
+        (merged,) = merge_links(ops)
+        self.assertEqual(merged.affected, (("codex", Kind.SKILLS), ("opencode", Kind.SKILLS)))
+
     def test_links_with_different_paths_are_not_merged(self):
         src = self.home / "src"
         merged = merge_links([Link(self.skills / "a", src, "a"), Link(self.skills / "b", src, "b")])
@@ -259,18 +311,19 @@ class WithdrawnSharedLinkTests(PlanCase):
         }
 
     def sync_both(self):
-        apply_plan(self.env, self.plan([self.skill_ref], [self.skill_ref]), label="both")
+        self.apply(self.plan([self.skill_ref], [self.skill_ref]), "both")
         self.assertEqual(self.owners(), {"example": {"demo-skill"}, "shared": {"demo-skill"}})
 
-    def test_the_removal_becomes_a_release_only_op_and_the_link_survives(self):
+    def test_the_removal_moves_only_the_ownership_and_the_link_survives(self):
         self.sync_both()
         plan = self.plan([], [self.skill_ref])
-        (op,) = plan.executable
-        self.assertIsInstance(op, Link)
+        self.assertEqual(plan.executable, [])
+        (op,) = plan.work
+        self.assertIsInstance(op, Transfer)
         self.assertEqual(op.target, self.skill_ref.path)
         self.assertEqual(op.releases, (ItemRef("example", Kind.SKILLS, "demo-skill"),))
         self.assertEqual(op.claims, (ItemRef("shared", Kind.SKILLS, "demo-skill"),))
-        apply_plan(self.env, plan, label="withdraw")
+        self.apply(plan, "withdraw")
         self.assertTrue(self.dest.is_dir(), "the shared link was deleted under the other tool")
         self.assertEqual(self.owners(), {"example": set(), "shared": {"demo-skill"}})
         self.assertTrue(self.plan([], [self.skill_ref]).is_empty)
@@ -278,7 +331,7 @@ class WithdrawnSharedLinkTests(PlanCase):
     def test_the_release_is_journaled_and_undone(self):
         self.sync_both()
         before = self.listing()
-        op_id = apply_plan(self.env, self.plan([], [self.skill_ref]), label="withdraw")
+        op_id = self.apply(self.plan([], [self.skill_ref]), "withdraw")
         self.assertIsNotNone(op_id, "the ownership change must be journaled")
         self.assertEqual(self.owners(), {"example": set(), "shared": {"demo-skill"}})
         revert_operation(self.env, op_id)
@@ -286,12 +339,10 @@ class WithdrawnSharedLinkTests(PlanCase):
         self.assertEqual(self.listing(), before)
 
     def test_a_tool_that_was_equal_but_unowned_gains_ownership_and_undo_takes_it_back(self):
-        apply_plan(
-            self.env, build_plan(self.env, [ExampleAdapter()], self.desired_with()), label="a"
-        )
+        self.apply(build_plan(self.env, [ExampleAdapter()], self.desired_with()), "a")
         self.assertEqual(self.owners(), {"example": {"demo-skill"}, "shared": set()})
         before = self.listing()
-        op_id = apply_plan(self.env, self.plan([], [self.skill_ref]), label="withdraw")
+        op_id = self.apply(self.plan([], [self.skill_ref]), "withdraw")
         self.assertTrue(self.dest.is_dir())
         self.assertEqual(self.owners(), {"example": set(), "shared": {"demo-skill"}})
         revert_operation(self.env, op_id)
@@ -307,7 +358,7 @@ class WithdrawnSharedLinkTests(PlanCase):
         (op,) = plan.executable
         self.assertIsNone(op.target)
         self.assertEqual({r.tool for r in op.releases}, {"example", "shared"})
-        apply_plan(self.env, plan, label="all gone")
+        self.apply(plan, "all gone")
         self.assertFalse(self.dest.exists())
         self.assertEqual(self.owners(), {"example": set(), "shared": set()})
 
@@ -386,7 +437,7 @@ class RealToolsSharedSkillsTests(PlanCase):
 
     def test_one_tool_withdrawing_a_skill_leaves_the_link_to_the_other_and_undo_restores_both(self):
         both = [self.skill_a, self.skill_b]
-        apply_plan(self.env, self.plan(both, both), label="both")
+        self.apply(self.plan(both, both), "both")
         both_owned = self.owners()
         self.assertEqual(both_owned["opencode"], {"demo-skill-a", "demo-skill-b"})
         self.assertEqual(both_owned["codex"], {"demo-skill-a", "demo-skill-b"})
@@ -394,19 +445,17 @@ class RealToolsSharedSkillsTests(PlanCase):
 
         # OpenCode drops skill b; Codex keeps both: the shared link of b must survive.
         plan = self.plan([self.skill_a], both)
-        (op,) = plan.executable
+        (op,) = plan.work
+        self.assertIsInstance(op, Transfer)
         self.assertEqual(op.link, self.shared / "demo-skill-b")
-        self.assertIsNotNone(op.target)
-        op_id = apply_plan(self.env, plan, label="opencode drops b")
+        op_id = self.apply(plan, "opencode drops b")
         self.assertTrue((self.shared / "demo-skill-b" / "SKILL.md").is_file())
         self.assertEqual(self.owners()["opencode"], {"demo-skill-a"})
         self.assertEqual(self.owners()["codex"], {"demo-skill-a", "demo-skill-b"})
         self.assertTrue(self.plan([self.skill_a], both).is_empty)
 
         # now Codex drops b too: the last owner is gone, so the link goes
-        last = apply_plan(
-            self.env, self.plan([self.skill_a], [self.skill_a]), label="codex drops b"
-        )
+        last = self.apply(self.plan([self.skill_a], [self.skill_a]), "codex drops b")
         self.assertFalse((self.shared / "demo-skill-b").exists())
         self.assertTrue((self.shared / "demo-skill-a").is_dir())
 
@@ -417,10 +466,10 @@ class RealToolsSharedSkillsTests(PlanCase):
         self.assertEqual(self.listing(), before)
 
     def test_a_tool_that_never_made_the_link_gains_it_when_the_owner_withdraws(self):
-        apply_plan(self.env, self.plan([self.skill_a], None), label="opencode only")
+        self.apply(self.plan([self.skill_a], None), "opencode only")
         self.assertEqual(self.owners(), {"opencode": {"demo-skill-a"}, "codex": set()})
         plan = self.plan([], [self.skill_a])  # the same skill moves from one tool to the other
-        apply_plan(self.env, plan, label="moves")
+        self.apply(plan, "moves")
         self.assertTrue((self.shared / "demo-skill-a").is_dir())
         self.assertEqual(self.owners(), {"opencode": set(), "codex": {"demo-skill-a"}})
         self.assertTrue(self.plan([], [self.skill_a]).is_empty)
@@ -439,7 +488,7 @@ class RealToolsSharedSkillsTests(PlanCase):
         )
         self.assertEqual([op.path.name for op in edits], ["skills.json"])
         self.assertEqual(edits[0].path.parent, self.home / ".gemini" / "config")
-        apply_plan(self.env, plan, label="all three")
+        self.apply(plan, "all three")
         self.assertEqual(
             journal.owned_for(self.state, "agy", "skills"), {"demo-skill-a", "demo-skill-b"}
         )
@@ -448,9 +497,9 @@ class RealToolsSharedSkillsTests(PlanCase):
         later = dict(desired)
         later["opencode"] = later["agy"] = DesiredState(skills=[self.skill_a])
         plan = build_plan(self.env, adapters, later)
-        kinds = sorted(type(op).__name__ for op in plan.executable)
-        self.assertEqual(kinds, ["EditFile", "Link"])
-        apply_plan(self.env, plan, label="drop b")
+        kinds = sorted(type(op).__name__ for op in plan.work)
+        self.assertEqual(kinds, ["EditFile", "Transfer"])
+        self.apply(plan, "drop b")
         self.assertTrue((self.shared / "demo-skill-b" / "SKILL.md").is_file())
         self.assertEqual(journal.owned_for(self.state, "agy", "skills"), {"demo-skill-a"})
         self.assertTrue(build_plan(self.env, adapters, later).is_empty)
