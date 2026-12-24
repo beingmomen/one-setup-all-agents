@@ -7,6 +7,7 @@ who does not know the words of this program; the output functions of `ui` mask t
 
 from __future__ import annotations
 
+import codecs
 import enum
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -34,10 +35,71 @@ WRITES_SOURCE = (*TAKES_LOCAL, Choice.REMOVE_SHARED)
 
 UNREADABLE = "it cannot be read, so nothing can be decided about it here"
 
+# Instructions. `{file}` is the masked path of the file of a tool, `{label}` the name of the tool.
+NO_DELETE = (
+    "`resolve` does not delete instructions or remove them from the shared config; change the file "
+    "by hand, then run `all-agents sync`"
+)
+NOT_UTF8 = (
+    "{file} is not UTF-8 text, so it cannot be put into the shared config; save it as UTF-8, then "
+    "try again"
+)
+LONE_CR = (
+    "{file} has a line break of an old kind (a carriage return alone); save it with normal line "
+    "breaks, then try again"
+)
+EMPTY = "{file} is empty, so there is nothing to put into the shared config"
+APPENDIX_MISMATCH = (
+    "the end of {file} is not exactly the text of {appendix} (the part that the shared config adds "
+    "for {label} only), so it cannot be told which part is shared; make the end of the file equal "
+    "to {appendix}, or change {appendix}, then try again"
+)
+ONLY_APPENDIX = (
+    "{file} holds only the part for {label} ({appendix}), so there is nothing to share"
+)
+SECRET = (
+    "line {n} of {file} looks like it holds a real secret ({what}); remove it or put it in an "
+    "environment variable, then try again"
+)
+SECRET_KINDS = {
+    "token": "a key or token",
+    "private key": "a private key",
+    "url password": "a password in a web address",
+    "assignment": "a value given to a name like token or password",
+}
+TOO_LONG = "{label} could not hold the shared instructions any more: {reason}"
+VARIANT_NOT_EXACT = (
+    "its file differs from the shared form in line endings, a byte order mark or the line breaks "
+    "at the end; to take it from there, run `all-agents resolve --tool {tool}`"
+)
+APPENDIX_CUT = (
+    "the last {count} line(s) of {file} are the part for {label} ({appendix}) and are not copied "
+    "into the shared instructions"
+)
+CRLF = "the line endings of {file} change from Windows (CRLF) to LF"
+BOM = "the byte order mark at the start of {file} is removed"
+ADD_NEWLINE = "one line break is added at the end of {file}"
+DROP_NEWLINES = "the empty lines at the end of {file} are removed"
+SECRET_WARNING = (
+    "These lines look a little like secrets. They are copied as they are; check them before you "
+    "confirm:"
+)
+
+_LONE_CR = re.compile(r"\r(?!\n)")
+_TEXT_CHOICES = {
+    State.LOCAL_ONLY: (Choice.IMPORT,),
+    State.SHARED_ONLY: (Choice.APPLY_SHARED,),
+    State.DIFFERENT: (Choice.APPLY_SHARED, Choice.PROMOTE),
+}
+
 
 def choices_for(record: Record) -> tuple[Choice, ...]:
     """The actions that the state of an item allows, without `skip`, which is always there."""
-    if record.kind is not Kind.MCP or record.ref is None:
+    if record.ref is None:
+        return ()
+    if record.kind is Kind.INSTRUCTIONS:  # never deleted, also not when all-agents wrote them
+        return _TEXT_CHOICES.get(record.state, ())
+    if record.kind is not Kind.MCP:
         return ()
     if record.state is State.LOCAL_ONLY:
         first = Choice.APPLY_SHARED if record.owned else Choice.DELETE_LOCAL
@@ -51,9 +113,9 @@ def choices_for(record: Record) -> tuple[Choice, ...]:
 
 def why_no_choice(record: Record) -> tuple[str, ...]:
     """The reasons for a person when `choices_for` has nothing for an item."""
-    if record.kind is not Kind.MCP:
+    if record.kind not in (Kind.MCP, Kind.INSTRUCTIONS):
         return (
-            f"`resolve` cannot change {record.kind.value} yet, only MCP servers; "
+            f"`resolve` cannot change {record.kind.value} yet, only MCP servers and instructions; "
             "change it by hand, then run `all-agents sync`",
         )
     if record.state is State.UNREADABLE:
@@ -70,6 +132,39 @@ class Shared(enum.Enum):
 
 
 @dataclass(frozen=True)
+class SecretWarning:
+    """A line that goes into the shared config and looks a little like a secret. Both texts are
+    masked."""
+
+    file: str
+    line: int
+    text: str
+
+
+#: Why nothing can be chosen for an instructions file.
+INTO_SHARED = (
+    "{file} leads into the shared config folder, so writing it would change the shared config; "
+    "make it a file of its own, or point the link elsewhere"
+)
+SHARED_FILE = (
+    "{label} reads the same file and needs other instructions ({appendices}), so both cannot "
+    "match; split the files or remove the appendix"
+)
+#: Said of an instructions file that is not simply the file of one tool.
+LINKED = "{file} is reached through a link: what is written there changes {real}."
+SAME_FILE = "The same file holds the instructions of {tools}, so they change too."
+
+
+@dataclass(frozen=True)
+class Link:
+    """What a write to the instructions file of a tool also reaches. Both paths are masked."""
+
+    file: str
+    real: str | None  # the file that changes, when `file` is reached through a link
+    readers: tuple[tuple[str, str], ...]  # `(tool, label)` of the other tools with the same file
+
+
+@dataclass(frozen=True)
 class Finding:
     """One item that differs, with the actions that can be chosen and why others cannot."""
 
@@ -79,6 +174,8 @@ class Finding:
     blockers: tuple[str, ...] = ()  # why nothing at all can be chosen, beside `refused`
     stays_behind: tuple[str, ...] = ()  # what an action in `TAKES_LOCAL` does not take over
     shared: Shared = Shared.NO  # for a `local_only` item
+    secret_warnings: tuple[SecretWarning, ...] = ()  # of what an action in `TAKES_LOCAL` copies
+    link: Link | None = None  # of the file, for instructions
 
 
 @dataclass(frozen=True)
@@ -125,6 +222,69 @@ def select(selectors: Iterable[str], refs: Collection[ItemRef]) -> list[ItemRef]
 
 class Refused(ValueError):
     """The version of the tool cannot go into the shared config. The message says why."""
+
+
+def normalized(raw: bytes, file: str) -> tuple[str, tuple[str, ...]]:
+    """The file of a tool in the form of the shared config (UTF-8, LF, one final line break), and
+    what that changes, in words."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise Refused(NOT_UTF8.format(file=file)) from exc
+    if _LONE_CR.search(text):
+        raise Refused(LONE_CR.format(file=file))
+    body = text.replace("\r\n", "\n").rstrip("\n")
+    if not body.strip():
+        raise Refused(EMPTY.format(file=file))
+    text = f"{body}\n"
+    return text, form_changes(raw, text.encode("utf-8"), file)
+
+
+def form_changes(old: bytes, new: bytes, file: str) -> tuple[str, ...]:
+    """What changes between two contents of a file beside its lines: nothing that a diff of the
+    lines would show."""
+
+    def final_breaks(data: bytes) -> int:
+        data = data.replace(b"\r\n", b"\n")
+        return len(data) - len(data.rstrip(b"\n"))
+
+    was, now = final_breaks(old), final_breaks(new)
+    found = [
+        (b"\r\n" in old and b"\r\n" not in new, CRLF),
+        (old.startswith(codecs.BOM_UTF8) and not new.startswith(codecs.BOM_UTF8), BOM),
+        (was == 0 < now, ADD_NEWLINE),
+        (was > now, DROP_NEWLINES),
+    ]
+    return tuple(words.format(file=file) for is_so, words in found if is_so)
+
+
+def appendix_name(tool: str) -> str:
+    """The file of the shared config with the part for `tool` alone."""
+    return f"instructions.{tool}.md"
+
+
+def appendix_part(appendix: str | None) -> str:
+    """What `desired_for` adds behind the shared text for a tool with this appendix."""
+    if not appendix or not appendix.strip():
+        return ""
+    return "\n" + appendix.rstrip("\n") + "\n"
+
+
+def shared_core(text: str, appendix: str | None, *, file: str, tool: str, label: str) -> str:
+    """The part of `text`, a normalized file of `tool`, that all tools get. The part for this tool
+    alone is cut off only when the end of the file is exactly what the shared config would add."""
+    part = appendix_part(appendix)
+    names = {"file": file, "label": label, "appendix": appendix_name(tool)}
+    if part and text == part[1:]:
+        raise Refused(ONLY_APPENDIX.format(**names))
+    if not text.endswith(part):
+        raise Refused(APPENDIX_MISMATCH.format(**names))
+    core = text[: len(text) - len(part)]
+    if not core.strip():
+        raise Refused(ONLY_APPENDIX.format(**names))
+    if core != core.rstrip("\n") + "\n":  # the blank line before the part belongs to the part
+        raise Refused(APPENDIX_MISMATCH.format(**names))
+    return core
 
 
 #: The fields of one transport, which a server of the other one may not have.

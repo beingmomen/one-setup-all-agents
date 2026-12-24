@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from urllib.parse import unquote
 
 from .mask import MASK, is_env_ref, name_says_secret
@@ -18,8 +18,16 @@ from .mask import MASK, is_env_ref, name_says_secret
 ENV_MAPS = ("env", "environment")
 #: Words that say how to sign in, or nothing at all.
 _PLAIN = ("true", "false", "none", "basic", "bearer", "oauth", "oauth2")
+#: A bare value is judged by this much of its start and hidden up to its end. The end is looked for
+#: once for all the names that stand in one run, so that a line full of names costs one pass.
+JUDGED = 256
+_BARE = r"""[^\s"'&;,#]"""
+_REST = re.compile(_BARE + "*")
 #: The value that follows, not taken into the match: a value such as `https:...` holds more pairs.
-_VALUE = r"""(?=(?:"(?P<double>[^"\r\n]*)"|'(?P<single>[^'\r\n]*)'|["']?(?P<bare>[^\s"'&;,#]+)))"""
+_VALUE = (
+    r"""(?=(?:"(?P<double>[^"\r\n]*)"|'(?P<single>[^'\r\n]*)'|["']?"""
+    rf"""(?P<bare>{_BARE}{{1,{JUDGED}}})))"""
+)
 #: `name=value`, `name = "value"`, and `name: value` or `"name": "value"`, but not a path such as
 #: `/key:/x`. A name in a URL can have percent escapes.
 _PAIR = re.compile(
@@ -36,33 +44,40 @@ _IN_TEXT = re.compile(
 )
 
 
-def hides(name: str, value: object) -> bool:
+def _no_name(_name: str) -> bool:
+    return False
+
+
+def hides(name: str, value: object, sure: Callable[[str], bool] = _no_name) -> bool:
     """Whether `value`, under this name, is one to keep back: the name says secret, and the value
     is neither a reference to a variable nor a word that holds nothing."""
     text = str(value)
     if not text or is_env_ref(text) or text.rstrip(")]}").casefold() in _PLAIN:
         return False
-    return name_says_secret(name)
+    return name_says_secret(name) or sure(name)
 
 
-def named_spans(text: str) -> Iterator[tuple[str, int, int]]:
-    """`(name, start, end)` of each value in `text` that its name makes one to keep back."""
-    for match in _PAIR.finditer(text):
-        name, group = match["a"] or match["b"], _group(match)
-        if not name_says_secret(name):
+def named_spans(
+    text: str, sure: Callable[[str], bool] = _no_name
+) -> Iterator[tuple[str, int, int]]:
+    """`(name, start, end)` of each value in `text` that its name makes one to keep back. A name
+    that `sure` knows is one too, and what follows it is never taken for a port."""
+    for match, group, start, end in _found(_PAIR, text):
+        name = match["a"] or match["b"]
+        if not (name_says_secret(name) or sure(name)):
             name = unquote(name)
         # `host:8080`, written as one word, is a port whatever the host is called
         is_port = (
             match["b"]
             and text[match.end("b") : match.start(group)] == ":"
             and _PORT.fullmatch(match[group])
+            and not sure(name)
         )
-        if not is_port and hides(name, match[group]):
-            yield name, *match.span(group)
-    for match in _IN_TEXT.finditer(text):
-        group = _group(match)
-        if _is_flag_value(match["flag"], match[group]):
-            yield match["flag"], *match.span(group)
+        if not is_port and hides(name, match[group], sure):
+            yield name, start, end
+    for match, group, start, end in _found(_IN_TEXT, text):
+        if _is_flag_value(match["flag"], match[group], sure):
+            yield match["flag"], start, end
 
 
 def flag_values(words: Sequence[object]) -> Iterator[tuple[int, str]]:
@@ -72,14 +87,23 @@ def flag_values(words: Sequence[object]) -> Iterator[tuple[int, str]]:
             yield index, flag
 
 
-def _group(match: re.Match) -> str:
-    return next(name for name in ("double", "single", "bare") if match[name] is not None)
+def _found(pattern: re.Pattern, text: str) -> Iterator[tuple[re.Match, str, int, int]]:
+    """Each match of `pattern` with the group of its value and the span of the whole value."""
+    rest = 0  # where the last long run of bare values ends
+    for match in pattern.finditer(text):
+        group = next(name for name in ("double", "single", "bare") if match[name] is not None)
+        start, end = match.span(group)
+        if group == "bare" and end - start == JUDGED:
+            if start >= rest:
+                rest = _REST.match(text, end).end()
+            end = rest
+        yield match, group, start, end
 
 
-def _is_flag_value(flag: str, value: str) -> bool:
+def _is_flag_value(flag: str, value: str, sure: Callable[[str], bool] = _no_name) -> bool:
     if not _FLAG.fullmatch(flag) or _NEGATED.match(flag) or _FLAG.fullmatch(value):
         return False
-    return hides(flag, value)
+    return hides(flag, value, sure)
 
 
 # -- hiding --------------------------------------------------------------------------------------
@@ -97,10 +121,25 @@ class Apart:
         return shown if number == 1 else f"{shown} ({number})"
 
 
-def mask_named(text: str) -> str:
-    """`text` with each value that its name makes one to keep back hidden."""
+def mask_named(
+    text: str,
+    shown: re.Pattern | None = None,
+    sure: Callable[[str], bool] = _no_name,
+    view: str | None = None,
+) -> str:
+    """`text` with each value that its name makes one to keep back hidden. A value that is all of
+    `shown` stays, unless `sure` knows its name (`named_spans`). `view` is `text` with marks of
+    markup blanked out, of the same length: what is found in it is hidden in `text` too."""
     pieces, pos = [], 0
-    for _name, start, end in sorted(named_spans(text), key=lambda span: span[1]):
+    spans = list(named_spans(text, sure))
+    if view is not None and view != text:
+        # marks alone, such as the `**` behind `**token:**`, are no value
+        spans = [span for span in spans if text[span[1] : span[2]].strip("`*")]
+        # in prose, what stands behind a name in marks can be a lone `/`
+        spans += [s for s in named_spans(view, sure) if any(map(str.isalnum, view[s[1] : s[2]]))]
+    for name, start, end in sorted(spans, key=lambda span: span[1]):
+        if shown is not None and shown.fullmatch(text, start, end) and not sure(name):
+            continue
         if start >= pos:
             pieces += [text[pos:start], MASK]
         pos = max(pos, end)

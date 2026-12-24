@@ -46,11 +46,24 @@ class ActionTests(unittest.TestCase):
             with self.subTest(state=state, owned=owned):
                 self.assertEqual(choices_for(record(state=state, owned=owned)), expected)
 
-    def test_other_kinds_can_only_be_skipped_and_say_so(self):
-        for kind in (Kind.INSTRUCTIONS, Kind.SKILLS):
-            for state in State:
-                self.assertEqual(choices_for(record(kind, state)), ())
-            self.assertIn(f"cannot change {kind.value} yet", why_no_choice(record(kind))[0])
+    def test_skills_can_only_be_skipped_and_say_so(self):
+        for state in State:
+            self.assertEqual(choices_for(record(Kind.SKILLS, state)), ())
+        self.assertIn("cannot change skills yet", why_no_choice(record(Kind.SKILLS))[0])
+
+    def test_the_actions_of_instructions(self):
+        offered = {
+            State.LOCAL_ONLY: (Choice.IMPORT,),
+            State.SHARED_ONLY: (Choice.APPLY_SHARED,),
+            State.DIFFERENT: (Choice.APPLY_SHARED, Choice.PROMOTE),
+        }
+        for state in State:
+            for owned in (False, True):  # nothing is deleted, also not what all-agents wrote
+                row = record(Kind.INSTRUCTIONS, state, owned=owned)
+                self.assertEqual(choices_for(row), offered.get(state, ()))
+        row = record(Kind.INSTRUCTIONS, State.UNREADABLE, blockers=("demo reason",))
+        self.assertEqual(why_no_choice(row)[0], "demo reason")
+        self.assertEqual(len(why_no_choice(row)), 2)
 
     def test_an_item_that_cannot_be_read_says_why(self):
         row = record(state=State.UNREADABLE, owned=None, blockers=("demo reason",))

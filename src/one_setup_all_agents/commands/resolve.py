@@ -12,10 +12,12 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from .._core.mask import printable
 from .._core.named import Apart
 from ..adapters import ToolAdapter, all_adapters
 from ..adapters.base import ConfigUnreadable
 from ..config_source import (
+    INSTRUCTIONS_NAME,
     SOURCE_CONFIG_NAME,
     ServerEntry,
     SourceConfig,
@@ -26,7 +28,7 @@ from ..config_source import (
 )
 from ..context import CommandContext
 from ..detect import detect_all, mask_home
-from ..drift import preview, report
+from ..drift import preview, report, resolve
 from ..drift.model import Record, State, item_id
 from ..drift.resolve import (
     TAKES_LOCAL,
@@ -53,7 +55,7 @@ from ..engine.errors import (
 )
 from ..engine.plan import build_plan, work_lines
 from ..engine.preflight import show_refusals
-from ..model import Detection, ItemRef, Plan, Unsupported
+from ..model import Detection, ItemRef, Kind, Plan, Unsupported
 from ..paths import config_dir_option, state_dir_option
 from ..reader import read_all
 from ..ui import choose, choose_many, confirm, say, say_json, warn
@@ -371,7 +373,7 @@ def _choose_for_all(ctx: CommandContext, look: _Look, findings: Sequence[Finding
     """One action for all of `findings`, or None to choose one by one."""
     common = common_choices(findings)
     # the same action must also mean the same: `apply-shared` can write an item or remove it
-    if not common or len({(f.record.state, f.shared) for f in findings}) > 1:
+    if not common or len({(f.record.kind, f.record.state, f.shared) for f in findings}) > 1:
         return None
     options = ["choose for each item on its own"]
     options += [preview.meaning(choice, findings[0], look.label) for choice in common]
@@ -409,8 +411,7 @@ def _choose_version(
     say(ctx, f"Other tools have their own version of {name}:")
     apart = Apart()  # for all versions
     for tool in tools:
-        server = world.server(tool, ref.key)
-        lines = report.server_lines(server, lambda t: mask_home(t, ctx.env), apart)
+        lines = _version_lines(look, ref, tool, apart)
         say(ctx, "\n".join([f"  {_label(world, tool)}:", *(f"  | {line}" for line in lines)]))
     if blocked:
         say(ctx, "\n".join(["These cannot be used:", *blocked]))
@@ -420,6 +421,20 @@ def _choose_version(
         say(ctx, "No number from the list, so it is skipped.")
         return None
     return tools[number - 1]
+
+
+def _version_lines(look: _Look, ref: ItemRef, tool: str, apart: Apart) -> Sequence[str]:
+    """The version of `tool` as the shared config would get it, masked."""
+    world = look.world
+    if ref.kind is not Kind.INSTRUCTIONS:
+        return report.server_lines(world.server(tool, ref.key), _home(look), apart)
+    shared = world.source.instructions_core
+    before = None if shared is None else (shared.rstrip("\n") + "\n").encode()
+    sides = ("shared instructions now", _label(world, tool))
+    after = world.core_of(tool).encode("utf-8")
+    file = world.file_of(tool)
+    diff, _words = preview.text_change(before, after, sides, _home(look), file, apart)
+    return diff or ["the same lines as the shared instructions"]
 
 
 def _label(world: World, tool: str) -> str:
@@ -432,24 +447,32 @@ def _label(world: World, tool: str) -> str:
 def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
     world = look.world
     labels = {tool: adapter.label for tool, adapter in world.adapters.items()}
-    later: dict[str, list[str]] = {}
-    for tool, name, effect in world.later(batch):
+    later: dict[ItemRef, list[str]] = {}
+    for tool, ref, effect in world.later(batch):
         line = f"{labels[tool]} is not changed now. The next `all-agents sync` {effect}."
-        later.setdefault(name, []).append(line)
+        later.setdefault(ref, []).append(line)
     effects = []
     for ref, decision in batch.decisions.items():
-        lines = list(later.get(ref.key, ()))
+        lines = list(later.get(ref, ()))
         if decision.choice is Choice.REMOVE_SHARED:
             lines += [f"{labels[tool]}: {what}." for tool, what in world.inactive(ref.key)]
+        if ref.kind is Kind.INSTRUCTIONS:
+            (in_source, source_words), (in_tool, tool_words) = _text_changes(look, batch, ref)
+        else:
+            in_source, source_words = _source_diff(look, batch, ref), ()
+            in_tool, tool_words = _tool_diff(look, batch, ref), ()
         effects.append(
             preview.ItemEffect(
                 next(f for f in look.findings if f.record.ref == ref),
                 decision,
-                in_source=_source_diff(look, batch, ref),
-                in_tool=_tool_diff(look, batch, ref),
+                in_source=in_source,
+                in_tool=in_tool,
                 is_given_up=ref in batch.disown,
                 stays_behind=batch.stays_behind.get(ref, ()),
                 later=tuple(lines),
+                source_words=source_words,
+                tool_words=tool_words,
+                notes=_notes(world, ref, decision),
             )
         )
     gaps = [op.reason for op in batch.plan.ops if isinstance(op, Unsupported)]
@@ -457,7 +480,42 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
     lines = preview.preview_lines(effects, steps, gaps, labels, look.label)
     lines += preview.comment_lines(batch.lost_comments, "the shared config")
     lines += preview.comment_lines(batch.lost_in_tool, f"the file of {look.label}")
+    lines += [f"warning: {printable(text)}" for text in batch.source_warnings]
+    warnings = [w for found in batch.secret_warnings.values() for w in found]
+    lines += preview.warning_lines(warnings)
     say(ctx, "\n".join(lines))
+
+
+def _text_changes(
+    look: _Look, batch: Batch, ref: ItemRef
+) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """What changes in the shared instructions, and in the file of the tool."""
+    in_source = in_tool = ((), ())
+    if batch.decisions[ref].choice in WRITES_SOURCE and batch.source_text is not None:
+        sides = ("shared instructions now", "shared instructions after")
+        in_source = preview.text_change(*batch.source_text, sides, _home(look), INSTRUCTIONS_NAME)
+    if ref in batch.stored:
+        sides = (f"{look.label} now", f"{look.label} after")
+        file = look.world.file_of(ref.tool)
+        in_tool = preview.text_change(*batch.stored[ref], sides, _home(look), file)
+    return [in_source, in_tool]
+
+
+def _notes(world: World, ref: ItemRef, decision: Decision) -> tuple[str, ...]:
+    """What is not copied into the shared instructions: the part of the tool alone."""
+    if ref.kind is not Kind.INSTRUCTIONS or decision.choice not in TAKES_LOCAL:
+        return ()
+    origin = decision.origin
+    part = resolve.appendix_part(world.source.appendices.get(origin))
+    if not part:
+        return ()
+    note = resolve.APPENDIX_CUT.format(
+        count=part.count("\n") - 1,  # without the blank line that separates it
+        file=world.file_of(origin),
+        label=_label(world, origin),
+        appendix=resolve.appendix_name(origin),
+    )
+    return (note,)
 
 
 def _source_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:

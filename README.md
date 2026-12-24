@@ -135,7 +135,7 @@ undone operation 20261110T024601Z-3b2f (sync)
 
 `sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this.
 
-For an MCP server, run `resolve` in a terminal and name the tool:
+For an MCP server or the instructions, run `resolve` in a terminal and name the tool:
 
 ```bash
 all-agents resolve --tool codex
@@ -155,15 +155,22 @@ It lists the items that differ. For each MCP server you choose what to do:
 
 Before anything is written, `resolve` shows every file and command and every value that changes (secrets masked), and asks once. Only the tool you named and the shared config are written. A change of the shared config reaches the other tools with the next `all-agents sync`, and the preview says what that will do. `all-agents undo` reverses the whole run. `apply-shared`, `delete-local` and `remove-shared` delete what the tool has; the preview shows every value and comment that goes away. `import` and `promote` are not offered when the shared config would not get the whole version, or when a value looks like a secret, and `resolve` says why.
 
+For the instructions you choose one of these:
+
+| Action | What it does |
+|---|---|
+| `apply-shared` | Replaces the instructions of the tool with the shared ones, or writes them into a tool that has none. |
+| `promote` | Makes the version of the tool the shared `instructions.md`, for all tools. |
+| `import` | The same when the shared config has no `instructions.md` yet. |
+| `skip` | Leaves them as they are. |
+
+`import` and `promote` copy the file without the part for that tool (`instructions.<tool>.md`), which must be exactly at its end. In the file of the named tool, Windows line endings become LF, a byte order mark is removed and it ends with one line break. They are not offered when the file is not UTF-8 text, when another enabled tool could not hold the result, or when a line looks like a real secret. No action is offered for a file that leads into the shared config folder, or that another tool shares when the two need other instructions. Every other line that is shown with something hidden is listed before you confirm. The check is a heuristic, so read the preview: everything in the file goes to every tool. When the file of the tool is a link, or another tool has the same file, `resolve` says which file really changes and who else reads it. `resolve` does not delete instructions; do that by hand.
+
 `--item` limits the run to one item, by its name or its id (repeatable). `--preview` only shows what was found, and so does a run without a terminal; `--preview --json` prints it as JSON.
 
-`resolve` cannot change instructions and skills yet. Settle these by hand:
+`resolve` cannot change skills yet. Settle a skill by hand: delete or rename the entry in the tool, list it in `skills_exclude` of that tool, and run `all-agents sync`. Then take it off that list and run `all-agents sync` once more.
 
-- **Instructions, keep the version of the tool:** put it into the shared `instructions.md`, then run `all-agents sync`.
-- **Instructions, keep the version of the shared config:** make the tool's version equal to it, then run `all-agents sync`.
-- **A skill:** delete or rename the entry in the tool, list it in `skills_exclude` of that tool, and run `all-agents sync`. Then take it off that list and run `all-agents sync` once more.
-
-To keep an item in one tool only, give it a name there that the shared config never used.
+To keep an MCP server or a skill in one tool only, give it a name there that the shared config never used.
 
 `all-agents status --details` shows both versions side by side, with secrets masked.
 

@@ -887,17 +887,22 @@ class AntigravityAdapter(ToolAdapter):
 
     # -- planning ----------------------------------------------------------------------------
 
+    def instructions_refusal(self, text: str) -> str | None:
+        size = len(text.encode("utf-8"))
+        if size <= INSTRUCTIONS_LIMIT:
+            return None
+        return (
+            f"the rendered instructions are {size} bytes; Antigravity truncates a global "
+            f"rules file above {INSTRUCTIONS_LIMIT} bytes without a warning; shorten the "
+            "source (nothing was written)"
+        )
+
     def plan_instructions(self, env: Env, scope: Scope, desired: str, owned: Owned) -> list[Op]:
         if scope is not Scope.GLOBAL:
             return [self._project_unsupported(Kind.INSTRUCTIONS)]
         path = self.paths(env, scope).instructions
-        size = len(desired.encode("utf-8"))
-        if size > INSTRUCTIONS_LIMIT:
-            reason = (
-                f"the rendered instructions are {size} bytes; Antigravity truncates a global "
-                f"rules file above {INSTRUCTIONS_LIMIT} bytes without a warning; shorten the "
-                "source (nothing was written)"
-            )
+        reason = self.instructions_refusal(desired)
+        if reason is not None:
             return [Conflict(self.id, Kind.INSTRUCTIONS, INSTRUCTIONS_KEY, reason, path)]
         return plan_whole_file_instructions(self.id, path, desired, owned)
 

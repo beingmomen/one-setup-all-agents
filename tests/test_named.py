@@ -28,6 +28,18 @@ class TextTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(mask_named(text), shown)
 
+    def test_a_long_value_is_hidden_to_its_end(self):
+        long = "a1" * 400
+        for text, shown in (
+            (f"DB_PASS={long} demo", "DB_PASS=*** demo"),
+            (f"pass: pat:{long}, x", "pass: ***, x"),
+            (f"run --pat {long}", "run --pat ***"),
+            (f'DB_PASS="{long}"', 'DB_PASS="***"'),
+            (f"pass={long} pat={long};", "pass=*** pat=***;"),
+        ):
+            with self.subTest(text=text[:16]):
+                self.assertEqual(mask_named(text), shown)
+
     def test_what_is_left_as_it_is(self):
         for text in (
             "auth:8080", "--auth none", "(auth: none)", "DB_PASS=${DEMO}", "pat == x", "--no-auth x",

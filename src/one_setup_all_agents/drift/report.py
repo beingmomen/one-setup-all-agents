@@ -14,7 +14,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from .._core.mask import mask_fallbacks, mask_json, mask_name, mask_text, printable
-from .._core.named import Apart, mask_deep, mask_named
+from .._core.named import Apart, mask_deep
+from .._core.secret_text import masked_lines
 from ..model import McpServer
 from .model import Action, Record, State, item_id
 
@@ -22,7 +23,6 @@ HIDDEN_DIFFERENCE = "(the difference is in a part that is not shown here)"
 UNSHOWN_ENTRY = "(an entry that cannot be shown)"
 LEDGER_ONLY = "(only the ownership record would change)"
 
-_WORD = re.compile(r"[\w+=.-]{32,}")
 _PATH_PART = re.compile(r"[^\\/]+")
 
 
@@ -43,15 +43,16 @@ def shown_path(path: object) -> str:
 
 
 def text_lines(text: str, apart: Apart | None = None) -> list[str]:
-    """The lines of an instructions text. A long opaque word is masked inside a line too.
-
-    `apart` is shared by the two sides of a diff, so that two hidden values do not look equal."""
-    apart, lines = apart or Apart(), []
-    for line in mask_fallbacks(text).splitlines():
-        line = _WORD.sub(lambda word: mask_name(word[0]), mask_text(line))
-        shown = mask_named(line)
-        lines.append(line if shown == line else str(apart(line, shown)))
-    return lines
+    """The lines of an instructions text, masked. `apart` is shared by the two sides of a diff, so
+    that two hidden values do not look equal."""
+    # only a line feed ends a line, as for the scan: a value behind U+2028 or a form feed stays on
+    # the line of its name, and so it is hidden with it
+    body = mask_fallbacks(text).replace("\r\n", "\n").removesuffix("\n")
+    apart, lines = apart or Apart(), body.split("\n") if body else []
+    return [
+        line if shown == line else str(apart(line, shown))
+        for line, shown in zip(lines, masked_lines(lines), strict=True)
+    ]
 
 
 def server_lines(
@@ -89,13 +90,14 @@ def _clean(value: object, clean: Callable[[str], str]) -> object:
     return value
 
 
-def diff_lines(local: Sequence[str] | None, shared: Sequence[str] | None) -> list[str]:
-    """What the tool has against what the shared config wants. Masked lines; `None`: absent."""
-    lines = list(
-        difflib.unified_diff(
-            local or [], shared or [], fromfile="this tool", tofile="shared config", lineterm=""
-        )
-    )
+def diff_lines(
+    local: Sequence[str] | None,
+    shared: Sequence[str] | None,
+    sides: tuple[str, str] = ("this tool", "shared config"),
+) -> list[str]:
+    """What the tool has against what the shared config wants, or other `sides`. Masked lines;
+    `None`: absent."""
+    lines = list(difflib.unified_diff(local or [], shared or [], *sides, lineterm=""))
     return lines or [HIDDEN_DIFFERENCE]
 
 

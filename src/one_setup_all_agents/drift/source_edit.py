@@ -1,9 +1,10 @@
-"""Edit the MCP servers of the shared config without touching anything else (docs/decisions/0026).
+"""Edit the shared config without touching anything else (docs/decisions/0026).
 
 `plan_source_edit` makes one `EditFile` for all chosen servers of `mcp.jsonc`. It is edited member
-by member as text, so comments, order and unrelated members stay as they are. The result is loaded
-in memory by the rules of the real loader before anything is written, and it must hold exactly the
-old servers with the chosen changes. Reads files, writes none.
+by member as text, so comments, order and unrelated members stay as they are. `plan_text_edit`
+writes the shared instructions, in the form the file has. The result of both is loaded in memory by
+the rules of the real loader before anything is written, and it must hold exactly what was chosen.
+Reads files, writes none.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from .._core.comments import lost_comments
 from .._core.jsonc_edit import EditError, edit_object, find_object, members_of
 from ..adapters._common import decode_text, describe_items, encode_text, sha256_hex
 from ..config_source import (
+    INSTRUCTIONS_NAME,
     MCP_NAME,
     ServerEntry,
     SourceConfig,
@@ -46,9 +48,12 @@ class SourceChangedError(SourceEditError):
 
 @dataclass(frozen=True)
 class SourceEdit:
-    op: EditFile
+    op: EditFile | None  # None: the file holds that already
     source: SourceConfig  # the shared config after the edit
     lost_comments: tuple[str, ...] = ()  # those inside a value that is replaced or removed
+    # For the text file only: its bytes now and after, and what the loader warns about then.
+    content: tuple[bytes | None, bytes] | None = None
+    warnings: tuple[str, ...] = ()
 
 
 def plan_source_edit(
@@ -62,7 +67,7 @@ def plan_source_edit(
     `source` is the loaded shared config that `targets` were made from.
     """
     path = env.config_dir / MCP_NAME
-    raw = _read(env, path)
+    raw = _read(env, path, MCP_NAME)
     changed = SourceChangedError(f"{MCP_NAME} changed just now; run the command again")
     if raw is None:
         text, bom, crlf = render_mcp_source({}), False, False
@@ -112,6 +117,64 @@ def plan_source_edit(
     return SourceEdit(op, replace(source, servers=servers), lost_comments(text, new))
 
 
+def plan_text_edit(
+    env: Env, source: SourceConfig, tool_ids: Sequence[str], core: str
+) -> SourceEdit:
+    """The edit that makes `core`, a text with LF line breaks, the shared instructions.
+
+    `source` is the loaded shared config that `core` was made from. A file that exists keeps its
+    byte order mark and its line endings.
+    """
+    name = INSTRUCTIONS_NAME
+    path = env.config_dir / name
+    raw = _read(env, path, name)
+    bom = crlf = False
+    was = None
+    if raw is not None:
+        try:
+            text, bom, crlf = decode_text(raw)
+            was = raw.decode("utf-8-sig").replace("\r\n", "\n")  # as the loader reads it
+        except UnicodeDecodeError as exc:
+            raise SourceEditError(f"{name} is not UTF-8 text") from exc
+        if encode_text(text, bom, crlf) != raw:
+            raise SourceEditError(
+                f"{name} mixes two kinds of line endings, so an edit would change other lines; "
+                "save it with one kind"
+            )
+    if was != source.instructions_core:
+        raise SourceChangedError(f"{name} changed just now; run the command again")
+    try:
+        data = encode_text(core, bom, crlf)
+    except UnicodeEncodeError as exc:
+        raise SourceEditError(
+            "the text holds a character that no text file can hold (half of a surrogate pair)"
+        ) from exc
+    try:
+        loaded = load_source_texts(
+            render_source_config(source.tools),
+            tool_ids,
+            instructions=data.decode("utf-8-sig"),
+            appendices=source.appendices,
+        )
+    except SourceError as exc:
+        raise SourceEditError(f"the shared config would not be valid: {exc}") from exc
+    if loaded.instructions_core != core:
+        raise SourceEditError(f"{name} cannot hold this text exactly")
+    op = EditFile(
+        path=path,
+        transform=lambda _old: data,  # the engine has checked that the old bytes are `raw`
+        expect_sha256=None if raw is None else sha256_hex(raw),
+        description="write the shared instructions",
+        affected=((SOURCE_SCOPE, Kind.INSTRUCTIONS),),
+    )
+    return SourceEdit(
+        None if data == raw else op,
+        replace(source, instructions_core=loaded.instructions_core),
+        content=(raw, data),
+        warnings=tuple(w for w in loaded.warnings if f"'{name}'" in w),
+    )
+
+
 def _plain(servers: Mapping[str, ServerEntry]) -> dict[str, ServerEntry]:
     """`servers` without the one default that the loader does not read as absent: `"cwd": ""`."""
     return {
@@ -120,7 +183,7 @@ def _plain(servers: Mapping[str, ServerEntry]) -> dict[str, ServerEntry]:
     }
 
 
-def _read(env: Env, path: Path) -> bytes | None:
+def _read(env: Env, path: Path, name: str) -> bytes | None:
     """The bytes of the shared file, or None when it does not exist. It must be a real file inside
     the shared config folder: a link that leads out of it would change a file nobody chose."""
     if not os.path.lexists(path):
@@ -129,11 +192,11 @@ def _read(env: Env, path: Path) -> bytes | None:
         real = resolve_target(path)
         raw = real.read_bytes()
     except OSError as exc:
-        raise SourceEditError(f"{MCP_NAME} cannot be edited: {type(exc).__name__}") from exc
+        raise SourceEditError(f"{name} cannot be edited: {type(exc).__name__}") from exc
     root = fsops.entry_key(os.path.realpath(env.config_dir)) + os.sep
     if not fsops.entry_key(real).startswith(root):
         raise SourceEditError(
-            f"{MCP_NAME} is a link that leads out of the shared config folder; "
+            f"{name} is a link that leads out of the shared config folder; "
             "`resolve` does not write there"
         )
     return raw
