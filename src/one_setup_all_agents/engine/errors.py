@@ -8,6 +8,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+from ..model import Env
+from ..paths import state_dir_option
+
 
 class EngineError(Exception):
     """Base class of every error the engine raises on purpose."""
@@ -67,8 +70,14 @@ class NewerFormatError(JournalError):
         return str(self)
 
 
-def recovery_command(op_id: str, *, force: bool = False) -> str:
-    return f"all-agents undo --recover {op_id}" + (" --force" if force else "")
+def undo_command(env: Env, options: str = "") -> str:
+    """An `undo` command that a person can copy: it names the state directory of this run, unless
+    that is the one the command finds by itself."""
+    return f"all-agents{state_dir_option(env)} undo" + (f" {options}" if options else "")
+
+
+def recovery_command(env: Env, op_id: str, *, force: bool = False) -> str:
+    return undo_command(env, f"--recover {op_id}" + (" --force" if force else ""))
 
 
 class StateDirError(EngineError):
@@ -88,8 +97,8 @@ class OpenOperationError(EngineError):
             "call engine.apply.recover_operation(env) to put its changes back before applying again"
         )
 
-    def recovery_hint(self) -> str:
-        commands = ", ".join(f"`{recovery_command(op_id)}`" for op_id in reversed(self.op_ids))
+    def recovery_hint(self, env: Env) -> str:
+        commands = ", ".join(f"`{recovery_command(env, op_id)}`" for op_id in reversed(self.op_ids))
         return f"an earlier run did not finish; run {commands} to recover"
 
 

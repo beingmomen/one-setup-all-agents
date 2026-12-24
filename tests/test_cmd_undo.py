@@ -665,12 +665,12 @@ class CmdUndoTests(EngineCase):
         owned_after_init = journal.owned_items(self.state)
         self.assertTrue(len(owned_after_init) > 0)
 
-        def failing_revert_owned(state_dir, delta):
-            raise KeyboardInterrupt("simulated interrupt during revert_owned")
+        def failing_revert(state_dir, data):
+            raise KeyboardInterrupt("simulated interrupt during revert_tables")
 
         with patch(
-            "one_setup_all_agents.engine.revert.journal.revert_owned",
-            side_effect=failing_revert_owned,
+            "one_setup_all_agents.engine.revert.journal.revert_tables",
+            side_effect=failing_revert,
         ):
             with self.assertRaises(KeyboardInterrupt):
                 undo_mod.undo(self.env, run_cli=self.runner)

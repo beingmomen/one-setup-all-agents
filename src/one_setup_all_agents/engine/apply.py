@@ -12,36 +12,44 @@ Order of events for one run (docs/decisions/0005, 0010):
          save the entry as `planned`          <- write-ahead: from here a crash can be put right
          check it again, execute it (atomic write, link, or the CLI through the runner)
          verify it against the expected "after", save the entry as `done`
-    6. record the ownership delta, update the ledger, mark the operation `done`
+    6. read the changed items again, save what changes in the ledger (ownership and baselines) in
+       the journal, change the ledger in one write, mark the operation `done`
     7. on ANY failure: revert the entries already done in this run, newest first, mark the
        operation `failed`, keep the journal, and raise `ApplyError`
     8. release the lock
 
-`Unsupported` and `Conflict` entries are never executed. The engine never reads or edits the
-adapters' source of truth; it only runs the ops it is given.
+Work that changes only the ledger (`Transfer`, `RecordBaseline`, `disown`) has no entry: an
+operation can consist of step 6 alone. `Unsupported` and `Conflict` entries are never executed. The
+engine never reads or edits the adapters' source of truth; it only runs the ops it is given.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
 from .._core.mask import mask_name, mask_text
 from ..model import (
+    LEDGER_OPS,
     Conflict,
+    DeleteAuthority,
     EditFile,
     Env,
     ItemRef,
+    ItemValue,
     Kind,
     Link,
     Op,
     Plan,
+    RecordBaseline,
     RunCli,
+    Transfer,
     WantedLink,
 )
-from . import backup, clistep, fsops, journal, links, preflight
+from . import backup, baseline, clistep, fsops, journal, links, preflight
 from .atomic import atomic_write, resolve_target
 from .errors import (
     ApplyError,
@@ -55,7 +63,7 @@ from .errors import (
 )
 from .lock import engine_lock
 from .plan import runcli_has_secret, secret_conflict_reason
-from .revert import revert_entries, revert_locked, settle_interrupted
+from .revert import drifted_records, revert_entries, revert_locked, settle_interrupted
 from .runcli import Runner, default_runner
 
 
@@ -65,6 +73,10 @@ def _sha256(data: bytes) -> str:
 
 def _refs(refs: tuple[ItemRef, ...]) -> list[dict]:
     return [{"tool": r.tool, "kind": r.kind.value, "key": r.key} for r in refs]
+
+
+def _triple(ref: ItemRef) -> journal.Triple:
+    return (ref.tool, ref.kind.value, ref.key)
 
 
 def _validate(ops: list) -> None:
@@ -94,8 +106,14 @@ class _Run:
         env: Env,
         op: journal.Operation,
         runner: Runner,
+        plan: Plan,
+        tables: Mapping[str, journal.Rows],
+        *,
         adopt: Sequence[ItemRef] = (),
         observer: clistep.CliObserver | None = None,
+        wanted_links: Callable[[], Iterable[WantedLink]] | None = None,
+        grants: Sequence[DeleteAuthority] = (),
+        disown: Sequence[ItemRef] = (),
     ) -> None:
         self.env = env
         self.state_dir = env.state_dir
@@ -103,15 +121,20 @@ class _Run:
         self.runner = runner
         self.observer = observer
         self.left: dict[ItemRef, str] = {}  # the state in which the last CLI step left each item
-        self.initial_owned = journal.owned_items(env.state_dir)
-        self.owned = set(self.initial_owned)
-        for ref in adopt:
-            self.owned.add((ref.tool, ref.kind.value, ref.key))
+        self.plan = plan
+        self.tables = tables
+        self.adopt = tuple(adopt)
+        self.wanted_links = wanted_links
+        self.grants = {grant.ref: grant for grant in grants}
+        self.disown = tuple(disown)
+        self.owned = {*tables[journal.OWNED], *map(_triple, adopt)}
+        self.changed: dict[ItemRef, None] = {}  # the items whose baseline can be another one now
+        self.emptied: list[ItemRef] = []  # every recorded owner of an entry that was removed
 
     # -- shared pieces ---------------------------------------------------------------------
 
     def _entry(self, kind: str, op, **fields) -> dict:
-        return {
+        entry = {
             "seq": len(self.op.entries) + 1,
             "type": kind,
             "status": journal.ENTRY_PLANNED,
@@ -120,6 +143,9 @@ class _Run:
             "claims": _refs(op.claims),
             "releases": _refs(op.releases),
         }
+        if op.affected:
+            entry["affected"] = journal.affected_pairs((t, kind.value) for t, kind in op.affected)
+        return entry
 
     def _fail_entry(self, entry: dict, exc: BaseException) -> None:
         entry["status"] = journal.ENTRY_FAILED
@@ -131,21 +157,41 @@ class _Run:
     def _done(self, entry: dict, op) -> None:
         entry["status"] = journal.ENTRY_DONE
         self.op.save()
-        for ref in op.claims:
-            self.owned.add((ref.tool, ref.kind.value, ref.key))
-        for ref in op.releases:
-            self.owned.discard((ref.tool, ref.kind.value, ref.key))
+        self._move(op)
 
-    # -- the three executable ops ------------------------------------------------------------
+    def _move(self, op) -> None:
+        self.owned |= set(map(_triple, op.claims))
+        self.owned -= set(map(_triple, op.releases))
+        self.changed.update(dict.fromkeys(op.claims))
+        if isinstance(op, (Link, Transfer)):  # also for a tool that was not selected
+            self.changed.update(dict.fromkeys(want.ref for want in op.consumers))
+
+    # -- the ops -----------------------------------------------------------------------------
 
     def execute(self, op, place: preflight.Place) -> None:
         """Run `op`, which must still act on `place`."""
-        if isinstance(op, EditFile):
+        granted = [self.grants[ref] for ref in getattr(op, "releases", ()) if ref in self.grants]
+        for grant in granted:
+            asks = isinstance(op, Link) and self.wanted_links is not None
+            now = links.by_place(self.wanted_links()) if asks else None
+            preflight.check_grant(grant, op, self.owned, self.observer, now)
+        if isinstance(op, RecordBaseline):
+            self.changed.update(dict.fromkeys(op.refs))
+        elif isinstance(op, Transfer):
+            self._check_place(op, place)
+            links.check_transfer(op, self.owned)
+            self._move(op)
+        elif isinstance(op, EditFile):
             self._edit(op, place)
         elif isinstance(op, Link):
+            if op.target is None:
+                self.emptied += preflight.owners(op, self.owned, self.observer)
             self._link(op, place)
         else:
             self._run_cli(op, place)
+        for grant in granted:
+            if clistep.observe(self.observer, grant.ref).member is not None:
+                raise VerificationError("the item to delete is still there")
 
     @staticmethod
     def _check_place(op: Op, place: preflight.Place) -> None:
@@ -207,13 +253,12 @@ class _Run:
         try:
             self._check_place(op, place)
             current = backup.describe(Path(op.link))
-            links.check(op, current, self.owned)
+            preflight.check_unchanged(op, self.plan, set(self.tables[journal.OWNED]), self.observer)
+            links.check(op, current, self.owned, granted=set(map(_triple, self.grants)))
             entry["before"] = backup.capture(
                 self.state_dir, self.op.id, Path(op.link), entry["seq"], current=current
             )
-            entry["after"] = links.expected_after(op, current)
-            if op.transfer:
-                entry["effect"] = "none"  # never written, so an undo leaves the path alone too
+            entry["after"] = links.expected_after(op)
             entry["created_dirs"] = (
                 [str(p) for p in fsops.missing_ancestors(Path(op.link))]
                 if op.target is not None
@@ -254,8 +299,6 @@ class _Run:
             before_fingerprint=self.left.get(op.subject, op.before),
             after_fingerprint=None,
         )
-        if op.affected:
-            entry["affected"] = [{"tool": tool, "kind": kind.value} for tool, kind in op.affected]
         self.op.append(entry)
         try:  # after the write-ahead, so that nothing slow comes between this look and the launch
             self._check_place(op, place)  # so `storage` is the identity that the plan had
@@ -298,13 +341,56 @@ class _Run:
 
     # -- the end of a successful run ---------------------------------------------------------
 
-    def finish(self) -> None:
-        added = sorted(self.owned - self.initial_owned)
-        removed = sorted(self.initial_owned - self.owned)
-        self.op.data["owned_delta"] = {"added": added, "removed": removed}
-        self.op.save()  # the delta is on disk before the ledger changes, so a revert can undo it
-        journal.replace_owned(self.state_dir, self.owned, self.op.id, journal.DONE)
+    def _baselines(self, wanted: Mapping[ItemRef, ItemValue]) -> dict[journal.Triple, object]:
+        """The baselines of all owned items: of the changed ones as the tools hold them now."""
+        before = self.tables[journal.BASELINE]
+        rows = {item: before[item] for item in before.keys() & self.owned}
+        for ref in self.changed:
+            now = baseline.observed(self.observer, ref, wanted.get(ref))
+            if now is not None and _triple(ref) in self.owned:
+                rows[_triple(ref)] = now
+        for ref in self.emptied:  # a disabled tool can own the entry too, and now it has none
+            now = baseline.observed(self.observer, ref, None)
+            if now is not None and _triple(ref) in self.owned:
+                rows[_triple(ref)] = now
+        for ref in self.adopt:
+            view = clistep.look(self.observer, ref, wanted.get(ref))
+            # The person agreed that `sync` may replace what is there now: a text that differs, or a
+            # link that leads to another folder with the same content. A server that differs can
+            # hold a secret, so nothing is recorded for it.
+            if view is not None and (view.agrees or ref.kind is not Kind.MCP):
+                now = baseline.record(view.basis, view.local)
+                if now is not None:
+                    rows[_triple(ref)] = now
+        return rows
+
+    def finish(self, wanted: Mapping[ItemRef, ItemValue]) -> None:
+        """Bring the ledger up to date. `wanted` is what the shared config wants of each item."""
+        preflight.check_disown(self.disown, self.owned, self.observer)
+        self.owned -= set(map(_triple, self.disown))
+        after = {
+            journal.OWNED: dict.fromkeys(self.owned, True),
+            journal.BASELINE: self._baselines(wanted),
+        }
+        delta = journal.table_delta(self.tables, after)
+        pairs = [row["item"][:2] for rows in delta.values() for row in rows]
+        self.op.data["tables"] = delta
+        self.op.data["affected"] = journal.affected_pairs((tool, kind) for tool, kind in pairs)
+        self.op.save()  # on disk before the ledger changes, so a revert can undo it
+        journal.apply_tables(self.state_dir, delta, self.op.id, journal.DONE)
         self.op.set_status(journal.DONE)
+
+
+def _ledger_only(
+    work: Sequence[Op], adopt: Sequence[ItemRef], disown: Sequence[ItemRef]
+) -> list[tuple[str, str]]:
+    """The tools and kinds that an operation without entries affects; its journal must say so."""
+    refs = [*adopt, *disown]
+    for op in work:
+        if not isinstance(op, LEDGER_OPS):
+            return []
+        refs += op.refs if isinstance(op, RecordBaseline) else (*op.claims, *op.releases)
+    return [(ref.tool, ref.kind.value) for ref in refs]
 
 
 def apply_plan(
@@ -320,19 +406,29 @@ def apply_plan(
     wanted_links: Callable[[], Iterable[WantedLink]] | None = None,
     observer: clistep.CliObserver | None = None,
     check_source: Callable[[], None] | None = None,
+    wanted: Callable[[], Mapping[ItemRef, ItemValue]] | None = None,
+    delete_authority: Sequence[DeleteAuthority] = (),
+    disown: Sequence[ItemRef] = (),
 ) -> str | None:
     """Execute `plan` and return the id of the journal operation that records it.
 
-    Returns None, and records nothing, when the plan has nothing to execute and no items to
-    adopt. Raises: `EngineLockedError` if another run holds the lock, `OpenOperationError` if an
+    Returns None, and records nothing, when the plan has no work and there are no items to adopt or
+    to disown. Raises: `EngineLockedError` if another run holds the lock, `OpenOperationError` if an
     earlier run is unfinished, `PlanError` for a plan that cannot run or that no longer fits the
     current state (nothing was written then), and `ApplyError` if an op failed (the entries already
     done were reverted; `ApplyError.reverted` says whether that finished).
 
     `check_source` raises `PlanError` when the shared config is not the one the plan was made from.
     `wanted_links` says which links all enabled and installed tools want (`plan.link_consumers`);
-    it is called only for a plan with a `Link`. `observer` reads the items of the CLI steps; a plan
-    with a `RunCli` is refused without it. All three are called under the lock.
+    it is called only for a plan with a `Link` or a `Transfer`. `observer` reads the items of the
+    tools: a plan with a CLI step or a baseline to record is refused without it, and no baseline is
+    recorded for what the plan writes. `wanted` gives the shared value of each item after the run,
+    for a plan that writes the shared config itself (default: `plan.wanted`). All are called under
+    the lock.
+
+    `delete_authority` permits the plan to remove these unowned items, each with one step.
+    `disown` gives up owned items that are proven absent in their tool. Both are for a command in
+    which a person confirmed exactly that (docs/decisions/0027); `sync` passes neither.
     """
     new_ops: list[Op] = []
     secret_refusal: str | None = None
@@ -359,16 +455,16 @@ def apply_plan(
     if secret_refusal is not None:
         raise PlanError(secret_refusal)
 
-    working_plan = Plan(new_ops, owned=plan.owned, places=plan.places)
-    ops = working_plan.executable
-    if not ops and not adopt:
+    working_plan = replace(plan, ops=new_ops)
+    ops = working_plan.work
+    if not (ops or adopt or disown):
         return None
     _validate(ops)
     previewed = working_plan.places
     working_plan = preflight.finalize(env, working_plan)
     if previewed is not None:  # the places that the person confirmed, not the ones of just now
         working_plan.places = previewed
-    ops = working_plan.executable
+    ops = working_plan.work
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         unfinished = journal.find_unfinished(env.state_dir)
@@ -376,20 +472,35 @@ def apply_plan(
             raise OpenOperationError(unfinished)
         if check_source is not None:
             check_source()
+        tables = journal.tables(env.state_dir)
         preflight.check_batch(
             ops,
             working_plan,
-            journal.owned_items(env.state_dir),
+            tables,
             adopt,
             observer=observer,
             wanted_links=wanted_links,
+            grants=delete_authority,
+            disown=disown,
         )
-        op = journal.begin(env.state_dir, label, pinned=pinned)
-        run = _Run(env, op, runner, adopt=adopt, observer=observer)
+        affected = _ledger_only(ops, adopt, disown)
+        op = journal.begin(env.state_dir, label, pinned=pinned, affected=affected)
+        run = _Run(
+            env,
+            op,
+            runner,
+            working_plan,
+            tables,
+            adopt=adopt,
+            observer=observer,
+            wanted_links=wanted_links,
+            grants=delete_authority,
+            disown=disown,
+        )
         try:
             for item, place in zip(ops, working_plan.places, strict=True):
                 run.execute(item, place)
-            run.finish()
+            run.finish(working_plan.wanted if wanted is None else wanted())
         except BaseException as exc:
             _fail_run(env, op, runner, exc, observer)
         prune_warnings = journal.prune(env.state_dir)
@@ -417,7 +528,7 @@ def _fail_run(
         revert_entries(env, op, runner, observer=observer)
     except Exception as revert_exc:
         op.set_status(journal.FAILED, error=reason, pending_revert=True)
-        recovery_hint = f". Run `{recovery_command(op.id)}` to resume recovery"
+        recovery_hint = f". Run `{recovery_command(env, op.id)}` to resume recovery"
         if isinstance(revert_exc, RevertError) and revert_exc.inspection_required:
             recovery_hint = ""
         raise ApplyError(
@@ -529,11 +640,15 @@ def recover_locked(
         if op.kind == "undo" and op.undoes:
             target_op = journal.load(env.state_dir, op.undoes)
             settle_interrupted(target_op)
-            if target_op.status == journal.UNDONE or _all_entries_reverted(env, target_op):
+            is_undone = target_op.status == journal.UNDONE
+            if is_undone or (
+                _all_entries_reverted(env, target_op) and not drifted_records(env, target_op)[0]
+            ):
                 # Also when it is `undone` already: the crash can have come before the ledger index.
+                if not (is_undone and "tables" in target_op.data):  # those come before the status
+                    journal.revert_tables(env.state_dir, target_op.data)
                 reverted_at = target_op.data.get("reverted_at") or journal.now_iso()
                 target_op.set_status(journal.UNDONE, reverted_at=reverted_at)
-                journal.revert_owned(env.state_dir, target_op.data.get("owned_delta"))
                 target_op.data["pending_revert"] = False
                 target_op.save()
                 op.set_status(journal.DONE)

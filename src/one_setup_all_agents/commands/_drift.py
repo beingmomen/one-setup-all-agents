@@ -17,7 +17,7 @@ from ..detect import mask_home
 from ..drift import report
 from ..drift.classify import classify, classify_kind, conflict_ref, kind_record
 from ..drift.model import Item, Record, State
-from ..engine import fsops
+from ..engine import baseline, fsops
 from ..engine.fsops import entry_key
 from ..engine.plan import DesiredState
 from ..model import (
@@ -25,17 +25,16 @@ from ..model import (
     UNKNOWN,
     Env,
     ItemRef,
+    ItemValue,
     Kind,
     Link,
     McpServer,
     Plan,
     Scope,
     SkillRef,
+    Transfer,
 )
 from ..reader import ToolReading
-
-#: The neutral value of one item, by kind: instructions text, MCP server or skill folder.
-Value = str | McpServer | SkillRef
 
 KINDS = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
 
@@ -55,15 +54,10 @@ class ToolView:
         """An adapter without `raw_member` cannot tell its items apart: it is reported per kind."""
         return type(self.adapter).raw_member is ToolAdapter.raw_member
 
-    def wanted(self, kind: Kind) -> dict[str, Value]:
-        if kind is Kind.INSTRUCTIONS:
-            text = self.desired.instructions
-            return {} if text is None else {INSTRUCTIONS_KEY: text}
-        if kind is Kind.MCP:
-            return dict(self.desired.mcp or {})
-        return {skill.name: skill for skill in self.desired.skills or ()}
+    def wanted(self, kind: Kind) -> dict[str, ItemValue]:
+        return self.desired.items(kind)
 
-    def present(self, kind: Kind) -> dict[str, Value]:
+    def present(self, kind: Kind) -> dict[str, ItemValue]:
         if kind is Kind.INSTRUCTIONS:
             found = self.reading.instructions
             return {} if found is None else {INSTRUCTIONS_KEY: found.text}
@@ -148,21 +142,26 @@ def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
     excluded = tool.excluded.get(kind, ())
     items = []
     for key in sorted(keys):
-        member = adapter.raw_member(env, Scope.GLOBAL, kind, key)
-        view = adapter.owned_view(
-            env, Scope.GLOBAL, kind, key, member=member, desired=wanted.get(key)
-        )
+        ref = ItemRef(adapter.id, kind, key)
+        if ref in plan.observed:  # the plan has read every owned item already
+            member, view = plan.observed[ref].member, plan.observed[ref].view
+        else:
+            member = adapter.raw_member(env, Scope.GLOBAL, kind, key)
+            view = adapter.owned_view(
+                env, Scope.GLOBAL, kind, key, member=member, desired=wanted.get(key)
+            )
         place = None
         if kind is Kind.SKILLS and "\0" not in key:
             entry = present[key].path if key in present else folder and folder / key
             place = entry and entry_key(entry)
         items.append(
             Item(
-                ref=ItemRef(adapter.id, kind, key),
+                ref=ref,
                 member=member,
                 view=view,
                 owned=key in owned,
                 excluded=key in excluded,
+                origin=baseline.origin(plan.baselines.get((ref.tool, kind.value, key)), view),
                 place=place,
             )
         )
@@ -206,7 +205,8 @@ def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Deta
     else:
         key = record.ref.key
         local, wanted = tool.present(kind).get(key), tool.wanted(kind).get(key)
-        ops = [op for op in plan.executable if record.ref in (*op.claims, *op.releases)]
+        moves = [*plan.executable, *(op for op in plan.ops if isinstance(op, Transfer))]
+        ops = [op for op in moves if record.ref in (*op.claims, *op.releases)]
         if kind is Kind.SKILLS and paths.skills_dir is not None:
             entry = paths.skills_dir / key
             if local is None and fsops.link_kind(entry) != "absent":
@@ -214,7 +214,7 @@ def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Deta
             in_folder = local is not None and entry_key(local.path) == entry_key(
                 entry.parent / local.path.name
             )
-            if in_folder and ops and not any(isinstance(op, Link) for op in ops):
+            if in_folder and ops and not any(isinstance(op, (Link, Transfer)) for op in ops):
                 local = None  # the change is elsewhere (a manifest): this entry stays as it is
         if isinstance(local, SkillRef):
             places.append(local.path)
@@ -232,11 +232,11 @@ def _diff(
     env: Env,
     tool: ToolView,
     record: Record,
-    local: Value | None,
-    wanted: Value | None,
+    local: ItemValue | None,
+    wanted: ItemValue | None,
     clean: Callable[[str], str],
 ) -> list[str]:
-    def lines(value: Value) -> list[str]:
+    def lines(value: ItemValue) -> list[str]:
         if isinstance(value, McpServer):
             return report.server_lines(value, clean)
         if isinstance(value, SkillRef):

@@ -17,6 +17,7 @@ from one_setup_all_agents.adapters import all_adapters
 from one_setup_all_agents.adapters.base import ToolAdapter
 from one_setup_all_agents.cli import build_parser
 from one_setup_all_agents.commands import init
+from one_setup_all_agents.commands._cli import cli_observer
 from one_setup_all_agents.config_source import desired_all, load_source
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import fsops, journal
@@ -398,7 +399,9 @@ class InitSkillsTests(unittest.TestCase):
         self.assertIn("relink", skill_ops[0].description)
 
         # Apply the relink op
-        sync_op_id = apply_plan(self.env, plan, label="sync", run_cli=FakeRunner())
+        sync_op_id = apply_plan(
+            self.env, plan, label="sync", run_cli=FakeRunner(), observer=cli_observer(self.env)
+        )
         self.assertIsNotNone(sync_op_id)
 
         # Second plan must be empty for skills
@@ -440,7 +443,9 @@ class InitSkillsTests(unittest.TestCase):
         source = load_source(self.env.config_dir, [adapter.id])
         desired = desired_all(source, [adapter.id])
         plan = build_plan(self.env, [adapter], desired)
-        sync_op_id = apply_plan(self.env, plan, label="sync", run_cli=FakeRunner())
+        sync_op_id = apply_plan(
+            self.env, plan, label="sync", run_cli=FakeRunner(), observer=cli_observer(self.env)
+        )
 
         # Link now points to shared config
         shared_skill = self.env.config_dir / "skills" / "undo-skill"

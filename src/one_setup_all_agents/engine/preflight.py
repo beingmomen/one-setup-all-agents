@@ -3,7 +3,7 @@
 `ordered`, `places` and `check_places` are the finalization. The preview and the apply use the same
 functions, so what a person confirms is what runs:
 
-- CLI steps run first, then source files, then tool files and links;
+- CLI steps run first, then source files, then tool files and links, and ledger-only work last;
 - a path is identified by its named entry (`fsops.entry_key`), and a file also by the file that a
   write to it changes. Two ops that meet in one place are refused.
 
@@ -14,23 +14,30 @@ the current state. Everything here is read-only and refuses with `PlanError`.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from .._core.mask import mask_name, mask_text
 from ..model import (
     EXECUTABLE_OPS,
+    LEDGER_OPS,
+    UNKNOWN,
     Conflict,
+    DeleteAuthority,
     EditFile,
     Env,
     ItemRef,
+    Kind,
     Link,
     Op,
     Plan,
+    RecordBaseline,
     RunCli,
+    Transfer,
     WantedLink,
 )
-from . import backup, clistep, fsops, links
+from . import backup, baseline, clistep, fsops, journal, links
 from .atomic import resolve_target
 from .errors import BackupError, LinkError, PlaceError, PlanError
 
@@ -40,22 +47,26 @@ AGAIN = "nothing was written. Run the command again to see the new plan"
 Place = tuple[str, ...]
 Triple = tuple[str, str, str]
 
+_WORK = (*EXECUTABLE_OPS, *LEDGER_OPS)
+
 
 # -- order ---------------------------------------------------------------------------------------
 
 
 def ordered(env: Env, ops: Sequence[Op]) -> list[Op]:
-    """`ops` with the executable ones in the order they run. The others keep their positions."""
+    """`ops` with the work in the order it runs. Conflicts and gaps keep their positions."""
     source = fsops.entry_key(os.path.realpath(env.config_dir)) + os.sep
 
     def phase(op: Op) -> int:
         if isinstance(op, RunCli):
             return 0
+        if isinstance(op, LEDGER_OPS):
+            return 3
         in_source = isinstance(op, EditFile) and fsops.entry_key(op.path).startswith(source)
         return 1 if in_source else 2
 
-    runs = iter(sorted((op for op in ops if isinstance(op, EXECUTABLE_OPS)), key=phase))
-    return [next(runs) if isinstance(op, EXECUTABLE_OPS) else op for op in ops]
+    runs = iter(sorted((op for op in ops if isinstance(op, _WORK)), key=phase))
+    return [next(runs) if isinstance(op, _WORK) else op for op in ops]
 
 
 # -- path identity -------------------------------------------------------------------------------
@@ -64,13 +75,15 @@ def ordered(env: Env, ops: Sequence[Op]) -> list[Op]:
 def _shown(op: Op) -> Path | None:
     if isinstance(op, RunCli):
         return op.storage
-    return op.link if isinstance(op, Link) else op.path
+    return op.link if isinstance(op, (Link, Transfer)) else op.path
 
 
 def place(op: Op) -> Place:
     """Where `op` acts. `PlaceError` when that cannot be told."""
     try:
-        if isinstance(op, Link):
+        if isinstance(op, RecordBaseline):
+            return ("ledger",)
+        if isinstance(op, (Link, Transfer)):  # a transfer relies on the entry, so nobody writes it
             return ("link", fsops.entry_key(op.link))
         if isinstance(op, RunCli):
             path, real = op.storage, os.path.realpath(op.storage)
@@ -112,10 +125,11 @@ def _refuse_overlap(op: Op, other: Op, why: str) -> None:
 
 def check_places(ops: Sequence[Op], where: Sequence[Place]) -> None:
     """Refuse two ops that meet in one place, and a CLI step that needs what the batch writes."""
+    pairs = [(op, at) for op, at in zip(ops, where, strict=True) if at != ("ledger",)]
     folders = _Folders()
     writers: dict[str, Op] = {}
     made: dict[str, Op] = {}  # the entries that a `Link` creates, replaces or removes
-    for op, (kind, *keys) in zip(ops, where, strict=True):
+    for op, (kind, *keys) in pairs:
         if kind == "cli":
             continue
         for key in keys:
@@ -127,7 +141,7 @@ def check_places(ops: Sequence[Op], where: Sequence[Place]) -> None:
     def below_a_link(path: str | Path) -> Op | None:
         return next((made[key] for key in folders.above(path) if key in made), None)
 
-    for op, (kind, *keys) in zip(ops, where, strict=True):
+    for op, (kind, *keys) in pairs:
         other = below_a_link(_shown(op)) if made else None
         if other is not None:
             _refuse_overlap(op, other, "depend on each other: the first is inside the second")
@@ -170,13 +184,13 @@ def finalize(env: Env, plan: Plan) -> Plan:
     for op in plan.ops:
         if isinstance(op, RunCli):
             _check_subject(op)
-        if isinstance(op, EXECUTABLE_OPS):
+        if isinstance(op, _WORK):
             found[id(op)] = place(op)
     ops = ordered(env, plan.ops)
-    runs = [op for op in ops if isinstance(op, EXECUTABLE_OPS)]
+    runs = [op for op in ops if isinstance(op, _WORK)]
     where = tuple(found[id(op)] for op in runs)
     check_places(runs, where)
-    return Plan(ops, owned=plan.owned, places=where)
+    return replace(plan, ops=ops, places=where)
 
 
 def show_refusals(env: Env, plan: Plan) -> Plan:
@@ -189,7 +203,7 @@ def show_refusals(env: Env, plan: Plan) -> Plan:
             ops: list[Op] = []
             for op in plan.ops:
                 ops += _conflicts(op, str(exc)) if id(op) in refused else [op]
-            plan = Plan(ops, owned=plan.owned)
+            plan = replace(plan, ops=ops, places=None)
 
 
 def _conflicts(op: Op, reason: str) -> list[Op]:
@@ -208,8 +222,10 @@ def _triple(ref: ItemRef) -> Triple:
 
 
 def _refs(op: Op) -> set[ItemRef]:
+    if isinstance(op, RecordBaseline):
+        return set(op.refs)
     refs = {*op.claims, *op.releases}
-    if isinstance(op, Link):
+    if isinstance(op, (Link, Transfer)):
         refs.update(want.ref for want in op.consumers)
     elif isinstance(op, RunCli):
         refs.add(op.subject)
@@ -232,42 +248,180 @@ def _check_step(op: RunCli, observer: clistep.CliObserver | None) -> None:
         raise PlanError(f"cannot run the tool command, {problem}; {AGAIN}")
 
 
+def check_unchanged(
+    op: Link, plan: Plan, owned: set[Triple], observer: clistep.CliObserver | None
+) -> None:
+    """Refuse `op` when an owned item of it is not as the plan saw it: what was compared with the
+    baseline must be what the link replaces. Files and CLI steps have a hash of their own for that.
+    """
+    for ref in (*op.claims, *op.releases):
+        if _triple(ref) not in owned or ref not in plan.observed:
+            continue
+        member = clistep.observe(observer, ref).member
+        if member is UNKNOWN or member != plan.observed[ref].member:
+            raise PlanError(f"{op.link} changed since it was planned; {AGAIN}")
+
+
+def _check_records(op: RecordBaseline, plan: Plan, observer: clistep.CliObserver | None) -> None:
+    for ref, basis, state in op.records:
+        now = baseline.observed(observer, ref, plan.wanted.get(ref))
+        if now != {"basis": basis, "view": state}:
+            raise PlanError(f"an item of {ref.tool} changed since it was planned; {AGAIN}")
+
+
+def _is_removal(op: Op, ref: ItemRef) -> bool:
+    if ref not in op.releases:
+        return False
+    if isinstance(op, Link):
+        return op.target is None
+    return not isinstance(op, RunCli) or op.subject == ref  # `_check_subject` saw what it wants
+
+
+def check_grant(
+    grant: DeleteAuthority,
+    op: Op,
+    owned: set[Triple],
+    observer: clistep.CliObserver | None,
+    now: dict[str, list[WantedLink]] | None,
+) -> None:
+    """Refuse the removal `op` of an unowned item unless the item is still the one that the person
+    agreed to delete, and no tool uses its link. `now` holds the wishes of all tools (`by_place`).
+    Called before the operation opens and again right before the removal."""
+    ref = grant.ref
+    what = f"cannot delete the {ref.kind.value} item '{mask_name(ref.key)}' of {ref.tool}"
+    if _triple(ref) in owned:
+        raise PlanError(f"{what}: all-agents owns it now; {AGAIN}")
+    if place(op) != grant.destination:
+        raise PlanError(f"{what}: it is in another place now; {AGAIN}")
+    if isinstance(op, Link):
+        links.check_shared(op, now)
+        if now is None or links.remaining(op) or owners(op, owned, observer):
+            raise PlanError(f"{what}: another tool uses {op.link}; {AGAIN}")
+    state = clistep.observe(observer, ref).state
+    if not clistep.is_known(state) or state == clistep.ABSENT_STATE or state != grant.member:
+        raise PlanError(f"{what}: it is not as it was shown, or it cannot be read; {AGAIN}")
+
+
+def _check_grants(
+    grants: Sequence[DeleteAuthority],
+    ops: Sequence[Op],
+    owned: set[Triple],
+    observer: clistep.CliObserver | None,
+    now: dict[str, list[WantedLink]] | None,
+) -> None:
+    """Every grant needs exactly one removal of its item, and nothing else may touch that item."""
+    if len({grant.ref for grant in grants}) != len(grants):
+        raise PlanError("an item has two permissions to be deleted; nothing was written")
+    for grant in grants:
+        ref = grant.ref
+        using = [op for op in ops if ref in _refs(op) or ref in getattr(op, "releases", ())]
+        if len(using) != 1 or not _is_removal(using[0], ref) or ref in using[0].claims:
+            raise PlanError(
+                f"the permission to delete '{mask_name(ref.key)}' of {ref.tool} needs exactly one "
+                "step, which removes it; nothing was written"
+            )
+        check_grant(grant, using[0], owned, observer, now)
+
+
+def owners(
+    op: Link, owned: set[Triple], observer: clistep.CliObserver | None
+) -> list[ItemRef]:
+    """The recorded owners of the entry at `op.link`, also tools that are disabled or not selected.
+    A tool whose skills folder is not known counts as one."""
+    here, name = fsops.entry_key(op.link), Path(op.link).name
+    found = []
+    for tool, kind, key in sorted(owned):
+        if kind == Kind.SKILLS.value and key == name:
+            ref = ItemRef(tool, Kind.SKILLS, key)
+            folder = clistep.storage(observer, ref)
+            if folder is None or fsops.entry_key(folder / key) == here:
+                found.append(ref)
+    return found
+
+
+def check_disown(
+    refs: Iterable[ItemRef], owned: set[Triple], observer: clistep.CliObserver | None
+) -> None:
+    """Only an owned item that is proven absent in the tool can be given up without a change."""
+    for ref in refs:
+        what = f"cannot give up the {ref.kind.value} item '{mask_name(ref.key)}' of {ref.tool}"
+        if _triple(ref) not in owned:
+            raise PlanError(f"{what}: all-agents does not own it; {AGAIN}")
+        if clistep.observe(observer, ref).member is not None:
+            raise PlanError(f"{what}: it is not proven that the tool has it no more; {AGAIN}")
+
+
 def check_batch(
     ops: Sequence[Op],
     plan: Plan,
-    owned: set[Triple],
+    tables: Mapping[str, journal.Rows],
     adopt: Iterable[ItemRef] = (),
     *,
     observer: clistep.CliObserver | None,
     wanted_links: Callable[[], Iterable[WantedLink]] | None,
+    grants: Sequence[DeleteAuthority] = (),
+    disown: Sequence[ItemRef] = (),
 ) -> None:
     """Refuse the whole batch (`PlanError`) unless all of it still fits the state it was made for.
 
-    `ops` are the executable ops of the finalized `plan`, `owned` what the ledger says now.
+    `ops` are the work of the finalized `plan`, `tables` what the ledger says now.
     """
+    recorded = set(tables[journal.OWNED])
     if places(ops) != plan.places:
         raise PlanError(f"a path leads to another place than in the plan; {AGAIN}")
+    touched = sorted({ref for op in ops for ref in _refs(op)}, key=_triple)
     if plan.owned is not None:
-        for ref in sorted({ref for op in ops for ref in _refs(op)}, key=_triple):
-            if (_triple(ref) in plan.owned) != (_triple(ref) in owned):
-                raise PlanError(f"the ledger changed for an item of {ref.tool}; {AGAIN}")
-    has_links = any(isinstance(op, Link) for op in ops)
+        now_baselines = tables[journal.BASELINE]
+        for item in map(_triple, touched):
+            if (item in plan.owned) != (item in recorded) or (
+                plan.baselines.get(item) != now_baselines.get(item)
+            ):
+                raise PlanError(f"the ledger changed for an item of {item[0]}; {AGAIN}")
+    for ref in adopt:  # what `init` showed is what it takes over
+        shown = plan.observed.get(ref)
+        if shown is not None and shown.member is not UNKNOWN:
+            if clistep.observe(observer, ref).member != shown.member:
+                raise PlanError(f"an item of {ref.tool} changed since it was planned; {AGAIN}")
+    if set(disown) & {*touched, *adopt}:
+        raise PlanError("an item cannot be given up and changed in one run; nothing was written")
+    has_links = any(isinstance(op, (Link, Transfer)) for op in ops)
     now = links.by_place(wanted_links()) if has_links and wanted_links is not None else None
+    granted = {_triple(grant.ref) for grant in grants}
     folders = _Folders()
     coming: set[str] = set()  # the folders that the ops so far make
     subjects: set[ItemRef] = set()
-    recorded = owned
-    owned = owned | {_triple(ref) for ref in adopt}
+    owned = recorded | {_triple(ref) for ref in adopt}
     try:
+        _check_grants(grants, ops, owned, observer, now)
+        check_disown(disown, recorded, observer)
         for op in ops:
+            if isinstance(op, RecordBaseline):
+                _check_records(op, plan, observer)
+                continue
+            strange = {_triple(ref) for ref in op.releases} - owned - granted
+            if strange and not isinstance(op, (Link, Transfer)):  # `links` refuses them itself
+                raise PlanError(
+                    f"the plan removes an item of {min(strange)[0]} that all-agents does not own; "
+                    "nothing was written"
+                )
             if isinstance(op, EditFile):
                 _check_file(op)
                 if has_links:
                     coming |= folders.above(op.path)
+            elif isinstance(op, Transfer):
+                links.check_shared(op, now)
+                links.check_transfer(op, recorded)
             elif isinstance(op, Link):
-                links.check_shared(op, recorded, now)
+                links.check_shared(op, now)
+                check_unchanged(op, plan, recorded, observer)
                 target_comes = op.target is not None and fsops.entry_key(op.target) in coming
-                links.check(op, backup.describe(op.link), owned, target_comes=target_comes)
+                links.check(
+                    op,
+                    backup.describe(op.link),
+                    owned,
+                    target_comes=target_comes,
+                    granted=granted,
+                )
                 if op.target is not None:
                     coming.add(fsops.entry_key(op.link))
             elif op.subject not in subjects:

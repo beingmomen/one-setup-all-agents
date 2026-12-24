@@ -19,7 +19,7 @@ from one_setup_all_agents.cli import main
 from one_setup_all_agents.config_source import MCP_NAME, SOURCE_CONFIG_NAME
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.engine import journal
-from one_setup_all_agents.engine.errors import BackupError
+from one_setup_all_agents.engine.errors import BackupError, recovery_command
 
 TESTS = Path(__file__).resolve().parent
 
@@ -127,7 +127,7 @@ class CliRecoveryTests(EngineCase):
         self.assertEqual((code, out), (0, ""))
         self.assertEqual(len(err.splitlines()), 1)
         self.assertIn(op_id, err)
-        self.assertIn("all-agents undo", err)
+        self.assertIn(recovery_command(self.env, op_id), err)
 
         code, out, err = self.call("sync", "--dry-run")
         self.assertEqual((code, out), (1, ""))
@@ -138,7 +138,7 @@ class CliRecoveryTests(EngineCase):
         self.assertEqual(code, 1)
         self.assertIn(op_id, err)
         self.assertIn("child process has stopped", err)
-        self.assertIn(f"all-agents undo --recover {op_id} --force", err)
+        self.assertIn(recovery_command(self.env, op_id, force=True), err)
         self.assertEqual(len(self.claude.calls), calls_before)
         suspect = journal.load(self.state, op_id).entries[-1]
         self.assertFalse(suspect.get("reverted"))
@@ -314,8 +314,8 @@ class CliRecoveryTests(EngineCase):
         self.assertEqual(unfinished["affected"], [{"tool": "claude", "kind": "mcp"}])
         code, out, _ = self.call("status")
         self.assertEqual(code, 2)
-        self.assertIn(f"all-agents undo --recover {undo_id}", out)
-        self.assertNotIn(f"all-agents undo --recover {target_id}", out)
+        self.assertIn(recovery_command(self.env, undo_id), out)
+        self.assertNotIn(recovery_command(self.env, target_id), out)
 
     def test_acknowledgement_keeps_drift_and_verified_inverse_checks(self):
         """A format-1 operation: only there can a file edit come before a failed CLI step."""
@@ -339,8 +339,8 @@ class CliRecoveryTests(EngineCase):
         self.assertEqual(code, 1)
         self.assertIn("Restore the drifted paths", err)
         self.assertIn("Inspect the affected CLI step", err)
-        self.assertIn(f"`all-agents undo --recover {op_id} --force`", err)
-        self.assertNotIn(f"`all-agents undo --recover {op_id}`", err)
+        self.assertIn(f"`{recovery_command(self.env, op_id, force=True)}`", err)
+        self.assertNotIn(f"`{recovery_command(self.env, op_id)}`", err)
         self.assertEqual(path.read_bytes(), b"user edit")
         self.assertEqual(inverse.calls, [])
 
@@ -367,7 +367,7 @@ class CliRecoveryTests(EngineCase):
         code, _, err = self.call("undo", "--recover", op_id, runner=inverse)
         self.assertEqual(code, 1)
         self.assertIn("Restore the drifted paths", err)
-        self.assertIn(f"`all-agents undo --recover {op_id}`", err)
+        self.assertIn(f"`{recovery_command(self.env, op_id)}`", err)
         self.assertNotIn("--force", err)
         self.assertEqual(path.read_bytes(), b"user edit")
 
@@ -430,7 +430,7 @@ class CliRecoveryTests(EngineCase):
                     code, _, err = self.call(*recover, "--force", runner=inverse)
                     self.assertEqual(code, 1, err)
                     self.assertIn("outcome of the inverse command", err)
-                    self.assertIn(f"all-agents undo --recover {op_id} --force", err)
+                    self.assertIn(recovery_command(self.env, op_id, force=True), err)
 
                 self.assertEqual(self.document(), original)
                 self.assertEqual(journal.find_unfinished(self.state), [op_id])
@@ -465,7 +465,7 @@ class CliRecoveryTests(EngineCase):
             ]:
                 code, out, err = self.call(*args)
                 self.assertEqual(code, expected, err)
-                match = re.search(r"`all-agents (undo --recover [^\s`]+)`", out + err)
+                match = re.search(r"`all-agents [^`]*(undo --recover [^\s`]+)`", out + err)
                 self.assertIsNotNone(match, out + err)
                 commands.append(match.group(1).split())
             code, _, err = self.call(*commands[0], "--force")

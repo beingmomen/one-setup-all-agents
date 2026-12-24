@@ -15,7 +15,13 @@ folders (docs/decisions/0002); on Windows the folders have a private ACL that th
 (docs/decisions/0036). The functions do not take the engine lock: the caller holds it.
 
 `owned` in the ledger is `{tool: {kind: [item key, ...]}}`. Inside the engine an item is the
-triple `(tool, kind value, key)`.
+triple `(tool, kind value, key)`. `baseline` is `{tool: {kind: {item key: {"basis", "view"}}}}`: how
+an owned item was when the tool and the shared config last agreed. `view` is a SHA-256 or `absent`.
+
+An operation records what it changes in these tables as `tables`, one row per item with the value
+before and after (docs/decisions/0027). All tables of an operation change in one ledger write, and a
+reversal compares every row with the ledger first. Operations of older versions have an
+`owned_delta` instead, which is reversed as sets.
 
 Versions (docs/decisions/0027): format 1 and 2 are read, format 2 is written. `begin` upgrades the
 ledger just before it opens an operation. Everything else keeps the version of the file it changes,
@@ -28,7 +34,7 @@ import json
 import os
 import re
 import secrets
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,6 +55,12 @@ STATUSES = (OPEN, DONE, FAILED, UNDONE)
 ENTRY_PLANNED, ENTRY_DONE, ENTRY_FAILED = "planned", "done", "failed"
 
 Triple = tuple[str, str, str]  # (tool, kind value, item key)
+
+OWNED, BASELINE = "owned", "baseline"
+#: The ledger tables that an operation can change.
+TABLES = (OWNED, BASELINE)
+Baseline = dict[str, str]  # {"basis": ..., "view": SHA-256 or "absent"}
+Rows = Mapping[Triple, object]  # one table by item; an item that is not in it has no value
 
 
 # -- layout ------------------------------------------------------------------------------------
@@ -204,6 +216,31 @@ def _owned_table(items: Iterable[Triple]) -> dict[str, dict[str, list[str]]]:
     return table
 
 
+def _table(ledger: dict, name: str) -> dict[Triple, object]:
+    """One table of a ledger by item. The value of an owned item is `True`."""
+    return {
+        (tool, kind, key): True if name == OWNED else items[key]
+        for tool, kinds in ledger.get(name, {}).items()
+        for kind, items in kinds.items()
+        for key in items
+    }
+
+
+def tables(state_dir: Path) -> dict[str, dict[Triple, object]]:
+    """The tables of the ledger by item, from one read."""
+    ledger = read_ledger(state_dir)
+    return {name: _table(ledger, name) for name in TABLES}
+
+
+def _store_tables(ledger: dict, rows: Mapping[str, Rows]) -> None:
+    ledger[OWNED] = _owned_table(rows[OWNED])
+    baseline: dict[str, dict[str, dict[str, object]]] = {}
+    for tool, kind, key in sorted(rows[BASELINE].keys() & rows[OWNED].keys()):  # owned items only
+        baseline.setdefault(tool, {}).setdefault(kind, {})[key] = rows[BASELINE][tool, kind, key]
+    if baseline or BASELINE in ledger:
+        ledger[BASELINE] = baseline
+
+
 def set_owned(state_dir: Path, tool: str, kind: str, keys: Iterable[str]) -> None:
     """Replace the owned keys of one tool and kind.
 
@@ -213,18 +250,110 @@ def set_owned(state_dir: Path, tool: str, kind: str, keys: Iterable[str]) -> Non
     """
     items = {t for t in owned_items(state_dir) if (t[0], t[1]) != (tool, kind)}
     items |= {(tool, kind, key) for key in keys}
-    update_ledger(state_dir, lambda ledger: ledger.__setitem__("owned", _owned_table(items)))
-
-
-def replace_owned(state_dir: Path, items: Iterable[Triple], op_id: str, status: str) -> None:
-    """In ONE ledger write: set `owned` to `items` and the index status of operation `op_id`."""
-    table = _owned_table(items)
 
     def mutate(ledger: dict) -> None:
-        ledger["owned"] = table
+        rows = {OWNED: dict.fromkeys(items, True), BASELINE: _table(ledger, BASELINE)}
+        _store_tables(ledger, rows)
+
+    update_ledger(state_dir, mutate)
+
+
+def table_delta(before: Mapping[str, Rows], after: Mapping[str, Rows]) -> dict[str, list[dict]]:
+    """The rows that differ, as an operation records them: `{table: [{item, before, after}]}`."""
+    delta = {}
+    for name in TABLES:
+        old, new = before[name], after[name]
+        rows = [
+            {"item": list(item), "before": old.get(item), "after": new.get(item)}
+            for item in sorted(old.keys() | new.keys())
+            if old.get(item) != new.get(item)
+        ]
+        if rows:
+            delta[name] = rows
+    return delta
+
+
+def _delta_rows(delta: object) -> list[tuple[str, Triple, object, object]]:
+    """The rows of a recorded delta as `(table, item, before, after)`."""
+    try:
+        rows = [
+            (name, tuple(row["item"]), row["before"], row["after"])
+            for name, changes in delta.items()
+            for row in changes
+        ]
+        unknown = delta.keys() - set(TABLES)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise JournalError("journal.json has invalid ledger changes") from exc
+    if unknown or any(len(item) != 3 for _table, item, _before, _after in rows):
+        raise JournalError("journal.json has ledger changes that this version does not know")
+    return rows
+
+
+def apply_tables(state_dir: Path, delta: dict, op_id: str, status: str) -> None:
+    """In ONE ledger write: make every change of `delta`, and set the index status of `op_id`."""
+    rows = _delta_rows(delta)
+
+    def mutate(ledger: dict) -> None:
+        now = {name: _table(ledger, name) for name in TABLES}
+        if any(now[name].get(item) != before for name, item, before, _after in rows):
+            raise JournalError("the ledger changed while the operation ran")
+        _set_rows(ledger, now, [(name, item, after) for name, item, _before, after in rows])
         _set_index_status(ledger, op_id, status)
 
     update_ledger(state_dir, mutate)
+
+
+def _set_rows(
+    ledger: dict, now: dict[str, dict[Triple, object]], rows: list[tuple[str, Triple, object]]
+) -> None:
+    for name, item, value in rows:
+        if value is None:
+            now[name].pop(item, None)
+        else:
+            now[name][item] = value
+    _store_tables(ledger, now)
+
+
+def drifted_rows(state_dir: Path, data: dict) -> list[Triple]:
+    """The items for which the ledger no longer fits what an operation recorded in `tables`.
+
+    All rows hold their recorded `after` (the change is in effect) or all hold their `before` (it
+    was not made yet, or is reversed already). Anything else gives the items in question. `data` is
+    the journal of the operation; an `owned_delta` has nothing to compare.
+    """
+    rows = _delta_rows(data.get("tables", {}))
+    if not rows:
+        return []
+    now = tables(state_dir)
+    done = [item for name, item, _before, after in rows if now[name].get(item) != after]
+    undone = [item for name, item, before, _after in rows if now[name].get(item) != before]
+    if not done or not undone:
+        return []
+    other = [
+        item
+        for name, item, before, after in rows
+        if now[name].get(item) != before and now[name].get(item) != after
+    ]
+    return sorted(set(other or done))
+
+
+def revert_tables(state_dir: Path, data: dict) -> None:
+    """Reverse what an operation changed in the ledger, chosen by what its journal `data` records:
+    `tables` row by row in one write, or else the `owned_delta` of an older version.
+
+    Safe to repeat: a crash can come right after it. The caller has looked at `drifted_rows`.
+    """
+    if "tables" not in data:
+        revert_owned(state_dir, data.get("owned_delta"))
+        return
+    rows = [(name, item, before) for name, item, before, _after in _delta_rows(data["tables"])]
+    if rows:
+        update_ledger(
+            state_dir,
+            lambda ledger: _set_rows(
+                ledger, {name: _table(ledger, name) for name in TABLES}, rows
+            ),
+        )
 
 
 def revert_owned(state_dir: Path, delta: dict | None) -> None:
@@ -236,8 +365,13 @@ def revert_owned(state_dir: Path, delta: dict | None) -> None:
         return
     added = {tuple(t) for t in delta.get("added", ())}
     removed = {tuple(t) for t in delta.get("removed", ())}
-    items = (owned_items(state_dir) - added) | removed
-    update_ledger(state_dir, lambda ledger: ledger.__setitem__("owned", _owned_table(items)))
+
+    def mutate(ledger: dict) -> None:
+        now = {name: _table(ledger, name) for name in TABLES}
+        items = (now[OWNED].keys() - added) | removed
+        _store_tables(ledger, {**now, OWNED: dict.fromkeys(items, True)})
+
+    update_ledger(state_dir, mutate)
 
 
 def _set_index_status(ledger: dict, op_id: str, status: str, **fields) -> None:
@@ -315,6 +449,11 @@ class Operation:
         return self.data["entries"]
 
     @property
+    def is_ledger_only(self) -> bool:
+        """Did the operation change nothing but the ledger?"""
+        return not self.entries and bool(self.data.get("tables"))
+
+    @property
     def directory(self) -> Path:
         return op_dir(self.state_dir, self.id)
 
@@ -340,6 +479,10 @@ class Operation:
         )
 
 
+def affected_pairs(pairs: Iterable[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"tool": tool, "kind": kind} for tool, kind in sorted(set(pairs))]
+
+
 def begin(
     state_dir: Path,
     label: str,
@@ -347,9 +490,14 @@ def begin(
     kind: str = "apply",
     undoes: str | None = None,
     pinned: bool = False,
+    affected: Iterable[tuple[str, str]] = (),
     now: datetime | None = None,
 ) -> Operation:
-    """Open a new operation (status `open`) and return it. Upgrades an older ledger first."""
+    """Open a new operation (status `open`) and return it. Upgrades an older ledger first.
+
+    `affected` are the `(tool, kind value)` pairs whose ledger records it will change; its entries
+    say themselves what they affect.
+    """
     state_dir = Path(state_dir)
     ensure_state_dir(state_dir)
     upgrade_ledger(state_dir)
@@ -373,6 +521,8 @@ def begin(
         "pinned": is_pinned,
         "entries": [],
     }
+    if affected:
+        data["affected"] = affected_pairs(affected)
     op = Operation(state_dir, data)
     op.save()
     fields: dict[str, object] = {

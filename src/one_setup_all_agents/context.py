@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from typing import TextIO
 from .detect import ProbeRunner
 from .engine.runcli import Runner
 from .model import Env
-from .paths import build_env
+from .paths import build_env, expand_home
 
 
 @dataclass
@@ -38,4 +39,7 @@ def default_context(args: argparse.Namespace | None = None) -> CommandContext:
     env = build_env()
     if args is not None and getattr(args, "config_dir", None):
         env = dataclasses.replace(env, config_dir=Path(args.config_dir).resolve())
+    if args is not None and getattr(args, "state_dir", None):
+        state_dir = Path(os.path.abspath(expand_home(args.state_dir, env.home)))
+        env = dataclasses.replace(env, state_dir=state_dir)
     return CommandContext(env=env)

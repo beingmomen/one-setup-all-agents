@@ -4,6 +4,9 @@
 `owned` keys the ledger records for that tool and kind, then merges the results (docs/decisions/
 0008, 0009, 0010). It reads the ledger and the adapters' own reads; it writes nothing.
 
+An owned item is changed or removed only while it is as the ledger's baseline of it says
+(docs/decisions/0027). Otherwise it becomes a `Conflict`, and the other items go on without it.
+
 The source of truth (the config directory) is NOT read here. Whoever calls `build_plan` loads
 the desired state and passes it in as `DesiredState` (one for all tools, or a mapping of tool id
 to `DesiredState` when tools get different servers or skills). The loader is a later plan item.
@@ -23,25 +26,32 @@ from .._core.mask import (
     mask_fallbacks,
     mask_name,
     mask_text,
+    printable,
 )
 from ..adapters.base import ToolAdapter
 from ..model import (
+    EXECUTABLE_OPS,
+    INSTRUCTIONS_KEY,
     Conflict,
     EditFile,
     Env,
     ItemRef,
+    ItemValue,
     Kind,
     Link,
     McpServer,
+    Observation,
     Op,
     Plan,
+    RecordBaseline,
     RunCli,
     Scope,
     SkillRef,
+    Transfer,
     Unsupported,
     WantedLink,
 )
-from . import fsops, journal, links, preflight
+from . import baseline, fsops, journal, links, preflight
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,14 @@ class DesiredState:
     hooks: object | None = None
     permissions: object | None = None
     memory: object | None = None
+
+    def items(self, kind: Kind) -> dict[str, ItemValue]:
+        """The wanted value of every item of a core kind, by key. Empty for an unmanaged kind."""
+        if kind is Kind.INSTRUCTIONS:
+            return {} if self.instructions is None else {INSTRUCTIONS_KEY: self.instructions}
+        if kind is Kind.MCP:
+            return dict(self.mcp or {})
+        return {skill.name: skill for skill in self.skills or ()} if kind is Kind.SKILLS else {}
 
 
 #: The order in which kinds are planned for each adapter.
@@ -99,6 +117,119 @@ def _plan_kind(
         Kind.MEMORY: (adapter.plan_memory, desired.memory),
     }[kind]
     return method[0](env, scope, method[1], owned)
+
+
+def _where(ops: Iterable[Op], refs: Collection[ItemRef]) -> dict[ItemRef, Path | None]:
+    """The file that each of `refs` would change in."""
+    return {
+        ref: op.storage if isinstance(op, RunCli) else op.path
+        for op in ops
+        if isinstance(op, (EditFile, RunCli))
+        for ref in _changed_refs(op)
+        if ref in refs
+    }
+
+
+def _changed_refs(op: Op) -> tuple[ItemRef, ...]:
+    subject = (op.subject,) if isinstance(op, RunCli) and op.subject is not None else ()
+    return tuple(dict.fromkeys((*op.claims, *op.releases, *subject)))
+
+
+def _observe(
+    adapter: ToolAdapter,
+    env: Env,
+    scope: Scope,
+    kind: Kind,
+    state: DesiredState,
+    keys: Iterable[str],
+) -> dict[ItemRef, Observation]:
+    """The owned items `keys` of one tool and kind, each read once."""
+    wanted = state.items(kind)
+    seen = {}
+    for key in sorted(keys):
+        member = adapter.raw_member(env, scope, kind, key)
+        view = adapter.owned_view(env, scope, kind, key, member=member, desired=wanted.get(key))
+        seen[ItemRef(adapter.id, kind, key)] = Observation(member, view)
+    return seen
+
+
+def _unproven(
+    adapter: ToolAdapter,
+    env: Env,
+    scope: Scope,
+    ops: Iterable[Op],
+    seen: Mapping[ItemRef, Observation],
+    baselines: Mapping[tuple[str, str, str], object],
+) -> dict[ItemRef, str]:
+    """The owned items that `ops` would change although nothing proves that nobody else did, with
+    the reason (`baseline.problem`)."""
+    problems = {}
+    for op in ops:
+        if not isinstance(op, EXECUTABLE_OPS):
+            continue
+        for ref in _changed_refs(op):
+            found = seen.get(ref)
+            if found is None or found.view.agrees:
+                continue
+
+            def under(basis: str, ref: ItemRef = ref, found: Observation = found):
+                return adapter.local_view(
+                    env, scope, ref.kind, ref.key, member=found.member, basis=basis
+                )
+
+            why = baseline.problem(baselines.get((ref.tool, ref.kind.value, ref.key)), found, under)
+            if why:
+                problems[ref] = why
+    return problems
+
+
+def _plan_rest(
+    adapter: ToolAdapter,
+    env: Env,
+    scope: Scope,
+    kind: Kind,
+    state: DesiredState,
+    owned: frozenset[str],
+    planned: Sequence[Op],
+    problems: Mapping[ItemRef, str],
+) -> list[Op]:
+    """`planned` without the items in `problems`: a `Conflict` for each, and the rest of the kind
+    planned again, because one op can change several items of a file."""
+    keys = {ref.key for ref in problems}
+    path = _where(planned, problems)
+    ops: list[Op] = [
+        Conflict(ref.tool, ref.kind, ref.key, why, path[ref]) for ref, why in problems.items()
+    ]
+    if kind is Kind.INSTRUCTIONS:  # one item: nothing is left to plan
+        return ops + [op for op in planned if not isinstance(op, EXECUTABLE_OPS)]
+    left = {key: value for key, value in state.items(kind).items() if key not in keys}
+    if kind is Kind.MCP:
+        rest = replace(state, mcp=left)
+    else:
+        rest = replace(state, skills=tuple(left.values()))
+    return ops + _plan_kind(adapter, env, scope, kind, rest, owned - keys)
+
+
+def _baselines_to_record(
+    items: Mapping[ItemRef, Observation],
+    baselines: Mapping[tuple[str, str, str], object],
+    ops: Iterable[Op],
+) -> list[Op]:
+    """The owned items that agree on both sides and whose baseline does not say so yet. What `ops`
+    change is recorded with that change."""
+    changing = {
+        ref
+        for op in ops
+        if isinstance(op, (*EXECUTABLE_OPS, Transfer))
+        for ref in (*op.claims, *op.releases)
+    }
+    groups: dict[tuple[str, Kind], list[tuple[ItemRef, str, str]]] = {}
+    for ref, found in items.items():
+        now = None if ref in changing else baseline.agreed(found.view)
+        if now is not None and now != baselines.get((ref.tool, ref.kind.value, ref.key)):
+            row = (ref, now["basis"], now["view"])
+            groups.setdefault((ref.tool, ref.kind), []).append(row)
+    return [RecordBaseline(tuple(rows)) for rows in groups.values()]
 
 
 def runcli_has_secret(op: RunCli) -> bool:
@@ -188,14 +319,22 @@ def build_plan(
     selected for writing, and `desired` covers them too. Nothing is planned for them; they only
     protect the skill links they want (docs/decisions/0027).
 
+    Owned items that agree with the shared config and have no baseline yet become `RecordBaseline`
+    work. The plan keeps what it read of the owned items (`Plan.observed`), so nobody reads them
+    again.
+
     Pure: reads the ledger and the tools' current state, writes nothing. A second call right
     after a successful apply returns an empty plan when there are no conflicts (idempotence is
     part of the adapter contract).
     """
     wanted = tuple(kinds) if kinds is not None else KIND_ORDER
     adapters = list(adapters)
-    ledger = frozenset(journal.owned_items(env.state_dir))  # read once: the whole plan fits it
+    everyone = adapters if consumers is None else [*consumers]
+    tables = journal.tables(env.state_dir)  # read once: the whole plan fits it
+    ledger, baselines = frozenset(tables[journal.OWNED]), tables[journal.BASELINE]
     ops: list[Op] = []
+    items: dict[ItemRef, Observation] = {}
+    held: dict[ItemRef, str] = {}  # the links that may not change, for `merge_links`
     for adapter in adapters:
         state = _state_for(desired, adapter.id)
         for kind in KIND_ORDER:
@@ -205,13 +344,43 @@ def build_plan(
                 continue
             owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
             planned_ops = _plan_kind(adapter, env, scope, kind, state, owned)
+            if kind in _CORE_KINDS:
+                seen = _observe(adapter, env, scope, kind, state, owned)
+                items.update(seen)
+                problems = _unproven(adapter, env, scope, planned_ops, seen, baselines)
+                links_of = {
+                    ref for op in planned_ops if isinstance(op, Link) for ref in _changed_refs(op)
+                }
+                held.update((ref, problems.pop(ref)) for ref in links_of & problems.keys())
+                if problems:
+                    planned_ops = _plan_rest(
+                        adapter, env, scope, kind, state, owned, planned_ops, problems
+                    )
             if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in planned_ops):
                 planned_ops = _hold_back(planned_ops, adapter.id, kind)
             ops.extend(planned_ops)
     if Kind.SKILLS in wanted:
-        everyone = adapters if consumers is None else consumers
-        ops = merge_links(ops, link_consumers(env, everyone, desired, scope=scope), ledger)
-    return Plan(preflight.ordered(env, ops), owned=ledger)
+        ops = merge_links(ops, link_consumers(env, everyone, desired, scope=scope), ledger, held)
+    ops += _baselines_to_record(items, baselines, ops)
+    return Plan(
+        preflight.ordered(env, ops),
+        owned=ledger,
+        baselines=baselines,
+        observed=items,
+        wanted=wanted_items([*adapters, *everyone], desired),
+    )
+
+
+def wanted_items(
+    adapters: Iterable[ToolAdapter], desired: DesiredState | Mapping[str, DesiredState]
+) -> dict[ItemRef, ItemValue]:
+    """What `desired` wants of every item of `adapters`, in the core kinds."""
+    return {
+        ItemRef(adapter.id, kind, key): value
+        for adapter in adapters
+        for kind in _CORE_KINDS
+        for key, value in _state_for(desired, adapter.id).items(kind).items()
+    }
 
 
 # -- links that several tools use (docs/decisions/0007, 0012, 0027) ------------------------------
@@ -252,9 +421,9 @@ def _blocked(refs: Iterable[ItemRef], path: Path, reason: str) -> list[Op]:
 def _transfer(removal: Link, owned: Collection[tuple[str, str, str]]) -> list[Op]:
     """A withdrawal of an entry that other tools still want: only the ownership moves.
 
-    Until the engine has ledger-only operations (0027, part 16c) the carrier is a `Link` that the
-    engine never writes. If the entry is not as every remaining tool needs it, the withdrawal is a
-    `Conflict`: it neither removes nor repairs the entry.
+    It is ledger-only work, so it needs no baseline: the entry stays as it is. If the entry is not
+    as every remaining tool needs it, the withdrawal is a `Conflict`: it neither removes nor repairs
+    the entry.
     """
     wants = links.remaining(removal)
     stay = tuple(dict.fromkeys(want.ref for want in wants))
@@ -268,14 +437,14 @@ def _transfer(removal: Link, owned: Collection[tuple[str, str, str]]) -> list[Op
     moves += [f"{_tools(keep)} keeps"] if keep else []
     moves += [f"{_tools(take)} takes over"] if take else []
     return [
-        replace(
-            removal,
+        Transfer(
+            link=removal.link,
             target=wants[0].target,
             description=f"keep the shared link, only the ownership changes: {', '.join(moves)} "
             f"({removal.description})",
-            allow_copy_fallback=False,
             claims=stay,
-            transfer=True,
+            releases=removal.releases,
+            consumers=removal.consumers,
         )
     ]
 
@@ -284,6 +453,7 @@ def _at_one_place(
     planned: Sequence[Link | Conflict],
     wants: Sequence[WantedLink],
     owned: Collection[tuple[str, str, str]],
+    held: Mapping[ItemRef, str],
 ) -> list[Op]:
     """The ops for one entry on disk, from what the tools planned and what all tools want there."""
     ops = [op for op in planned if isinstance(op, Link)]
@@ -303,9 +473,22 @@ def _at_one_place(
         return _blocked([*asking, *releases, *reported], path, reason)
     if not ops:
         return conflicts
-    op = replace((makes or ops)[0], claims=claims, releases=releases, consumers=tuple(wants))
+    op = replace(
+        (makes or ops)[0],
+        claims=claims,
+        releases=releases,
+        affected=tuple(dict.fromkeys(pair for op in ops for pair in op.affected)),
+        consumers=tuple(wants),
+    )
     if not makes and stay:
         return _transfer(op, owned) + conflicts
+    unproven = {ref: held[ref] for ref in (*claims, *releases) if ref in held}
+    if unproven:
+        other = f"{_tools(unproven)} uses this entry too, and there it was changed; left alone"
+        return [
+            Conflict(ref.tool, ref.kind, ref.key, unproven.get(ref, other), path)
+            for ref in dict.fromkeys((*claims, *releases))
+        ] + conflicts
     problem = links.unreadable(path)
     if problem is None:
         problem = fsops.recreate_problem(path)
@@ -323,12 +506,14 @@ def merge_links(
     ops: Sequence[Op],
     consumers: Iterable[WantedLink] = (),
     owned: Collection[tuple[str, str, str]] = frozenset(),
+    held: Mapping[ItemRef, str] | None = None,
 ) -> list[Op]:
     """Turn the `Link` ops for one entry on disk into one op that is right for every tool.
 
     Entries are matched by `fsops.entry_key`, so a parent folder that is a link is no second place.
     `consumers` are the links that all enabled and installed tools want, also tools that are not
-    selected for writing (`link_consumers`); `owned` is only used to word the preview.
+    selected for writing (`link_consumers`); `owned` is only used to word the preview. `held` are
+    the items that may not change, with the reason: nothing is written at their entries.
 
     - All remove, and nobody wants the entry: one removal with the releases of all.
     - All that want it want the same folder: one op that makes it, with the claims and releases of
@@ -356,7 +541,7 @@ def merge_links(
         if key is None:
             out.append(op)
         elif key in places:  # the first op for this entry: settle all of them here
-            out += _at_one_place(places.pop(key), wanted.get(key, ()), owned)
+            out += _at_one_place(places.pop(key), wanted.get(key, ()), owned, held or {})
     return out
 
 
@@ -375,14 +560,21 @@ def _describe(op: Op, number: int) -> str:
     if isinstance(op, Link):
         if op.target is None:
             return f"{number}. remove link {op.link}: {op.description}"
-        if op.transfer:
-            return f"{number}. no change on disk at {op.link}: {op.description}"
         fallback = " (copy if linking fails)" if op.allow_copy_fallback else ""
         return f"{number}. link {op.link} -> {op.target}{fallback}: {op.description}"
     if isinstance(op, RunCli):
         return (
             f"{number}. run {_argv(op.argv)}: {op.description}\n"
             f"     inverse: {_argv(op.inverse_argv)}"
+        )
+    if isinstance(op, Transfer):
+        return f"{number}. no change on disk at {op.link}: {op.description}"
+    if isinstance(op, RecordBaseline):
+        ref = op.refs[0]
+        names = ", ".join(printable(mask_name(ref.key)) for ref in op.refs)
+        return (
+            f"{number}. no change in the tool: record that {ref.tool} {ref.kind.value} agrees with "
+            f"the shared config: {names}"
         )
     raise TypeError(f"not an executable op: {type(op).__name__}")
 
@@ -393,7 +585,7 @@ def render_plan(plan: Plan) -> str:
     Shows what would run (in order), then conflicts (left alone) and unsupported kinds. File
     contents are never shown. Every line passes through the mask.
     """
-    executable = plan.executable
+    executable = plan.work
     conflicts = [op for op in plan.ops if isinstance(op, Conflict)]
     unsupported = [op for op in plan.ops if isinstance(op, Unsupported)]
     lines = [

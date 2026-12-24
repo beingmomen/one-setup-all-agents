@@ -9,7 +9,7 @@ Claude Code CLI steps of [0011](0011-claude-code-adapter.md), the shared links o
 [0012](0012-codex-adapter-and-shared-links.md), the CLI recovery of
 [0022](0022-interrupted-cli-recovery.md), and adds a global flag to
 [0018](0018-commands-sync-status-undo.md). It is implemented by #16, split into three parts (see the
-end). Parts 16a and 16b are implemented; part 16c is not yet.
+end). All three parts are implemented.
 
 ## Context
 

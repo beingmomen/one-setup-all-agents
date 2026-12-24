@@ -80,6 +80,7 @@ on Linux and macOS with a live tool, and anything on macOS at all (CI only).
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -92,6 +93,7 @@ from .._core import toml_edit
 from .._core.mask import env_value_looks_secret, looks_like_credential, mask_name
 from ..model import (
     INSTRUCTIONS_KEY,
+    UNKNOWN,
     Conflict,
     Detection,
     EditFile,
@@ -141,6 +143,9 @@ OVERRIDE_FILE = "AGENTS.override.md"
 
 #: Launchers that Windows resolves only with a `.cmd` suffix (same set as OpenCode).
 WIN_SHIMS = frozenset({"npx", "npm", "pnpm", "yarn"})
+
+#: The comparison rules of `owned_view`; the timeout counts only when the source sets one.
+_BASIS, _WITH_TIMEOUT = "codex/mcp/1", "+timeout"
 
 #: Keys of an MCP table that this adapter writes. Any other key of the user's table is kept.
 #: `startup_timeout_sec` is owned only when the source sets one (see `_patched`).
@@ -782,11 +787,23 @@ class CodexAdapter(ToolAdapter):
             if desired is not None and not _fatal(key, desired):
                 fresh = encode_server(desired, windows=env.platform == "windows")
             timeout = fresh is not None and "startup_timeout_sec" in fresh  # see `_same`
-            basis = "codex/mcp/1+timeout" if timeout else "codex/mcp/1"
+            basis = _BASIS + _WITH_TIMEOUT if timeout else _BASIS
             return entry_view(basis, member, fresh, lambda e: _canon_entry(e, timeout=timeout))
         if kind is Kind.SKILLS and scope is Scope.GLOBAL:
             return linked_skill_view(member, desired, skills_dir(env) / key)
         return super().owned_view(env, scope, kind, key, member=member, desired=desired)
+
+    def local_view(self, env, scope, kind, key, *, member, basis) -> bytes | None | Unknown:
+        if kind is Kind.MCP and isinstance(member, bytes) and basis == _BASIS:
+            entry = json.loads(member)  # the shared config sets a timeout now, for the first time
+            if isinstance(entry, dict) and entry.get("startup_timeout_sec") is not None:
+                return UNKNOWN
+        if kind is Kind.MCP and basis in (_BASIS, _BASIS + _WITH_TIMEOUT):
+            timeout = basis != _BASIS
+            return entry_view(
+                basis, member, None, lambda e: _canon_entry(e, timeout=timeout)
+            ).local
+        return super().local_view(env, scope, kind, key, member=member, basis=basis)
 
     # -- planning ----------------------------------------------------------------------------
 

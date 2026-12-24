@@ -12,8 +12,9 @@ Rules (docs/decisions/0007, 0009, 0010):
   folder and anything unowned are never touched. A marked copy that was edited after it was made
   is also refused (its content would be lost).
 - `Link(target=None)` removes the link; it needs `releases` and every released item owned.
-- A `Link` with `transfer` moves only the ownership (docs/decisions/0027): the entry must satisfy
-  every tool that still wants it, and is never written.
+- A `Transfer` moves only the ownership (docs/decisions/0027): the entry must satisfy every tool
+  that still wants it, and is never written.
+- An item that nobody owns is removed only with a `DeleteAuthority` for it (docs/decisions/0027).
 
 This module decides and acts; `apply.py` does the journal around it. Nothing here is called by
 an adapter.
@@ -25,7 +26,7 @@ import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from ..model import ItemRef, Link, WantedLink
+from ..model import ItemRef, Link, Transfer, WantedLink
 from . import backup, fsops
 from .errors import BackupError, LinkError
 
@@ -34,12 +35,8 @@ def _triple(ref: ItemRef) -> tuple[str, str, str]:
     return (ref.tool, ref.kind.value, ref.key)
 
 
-def expected_after(op: Link, current: dict | None = None) -> dict:
-    """The state the link path should have once `op` ran (the fallback is decided at run time).
-
-    `current` is the state now, which a transfer keeps."""
-    if op.transfer and current is not None:
-        return dict(current)
+def expected_after(op: Link) -> dict:
+    """The state the link path should have once `op` ran (the fallback is decided at run time)."""
     if op.target is None:
         return {"state": "absent"}
     return {
@@ -94,7 +91,7 @@ def unmet(path: Path, target: Path) -> str | None:
     return None
 
 
-def remaining(op: Link) -> list[WantedLink]:
+def remaining(op: Link | Transfer) -> list[WantedLink]:
     """The wishes for the entry that stay when `op` has run."""
     return [want for want in op.consumers if want.ref not in op.releases]
 
@@ -111,9 +108,7 @@ def _wishes(wants: Iterable[WantedLink]) -> set[tuple[ItemRef, str]]:
     return {(want.ref, fsops.resolved(want.target)) for want in wants}
 
 
-def check_shared(
-    op: Link, owned: set[tuple[str, str, str]], now: dict[str, list[WantedLink]] | None
-) -> None:
+def check_shared(op: Link | Transfer, now: dict[str, list[WantedLink]] | None) -> None:
     """Refuse `op` (LinkError) when it is no longer right for every tool that uses the entry, or
     when what it removes could not be put back. Called under the lock, before anything is written.
 
@@ -124,15 +119,15 @@ def check_shared(
         raise LinkError(f"{op.link} is no longer the same place for every tool that uses it")
     if now is not None and _wishes(now.get(place, ())) != _wishes(op.consumers):
         raise LinkError(f"the tools that want {op.link} are not the same any more")
-    if op.transfer:
-        _check_transfer(op, owned)
-        return
+    if isinstance(op, Transfer):
+        return  # nothing is removed; `check_transfer` looks at the entry
     problem = fsops.recreate_problem(Path(op.link))
     if problem:
         raise LinkError(f"{op.link} could not be put back by an undo: {problem}")
 
 
-def _check_transfer(op: Link, owned: set[tuple[str, str, str]]) -> None:
+def check_transfer(op: Transfer, owned: set[tuple[str, str, str]]) -> None:
+    """Refuse `op` (LinkError) unless the entry is as every remaining tool needs it now."""
     if not op.releases or not {_triple(r) for r in op.releases} <= owned:
         raise LinkError(f"the ledger does not record {op.link} as owned any more")
     wants = remaining(op)
@@ -147,7 +142,9 @@ def _check_transfer(op: Link, owned: set[tuple[str, str, str]]) -> None:
 # -- one op --------------------------------------------------------------------------------------
 
 
-def _require_owned(op: Link, owned: set[tuple[str, str, str]], what: str) -> None:
+def _require_owned(
+    op: Link, owned: set[tuple[str, str, str]], what: str, granted: set[tuple[str, str, str]]
+) -> None:
     claims = {_triple(r) for r in op.claims}
     releases = {_triple(r) for r in op.releases}
     if op.target is None:
@@ -155,22 +152,25 @@ def _require_owned(op: Link, owned: set[tuple[str, str, str]], what: str) -> Non
             raise LinkError(
                 f"refusing to remove {op.link}: the op does not say which owned item it releases"
             )
-        if not releases <= owned:
+        if not releases <= owned | granted:
             raise LinkError(f"refusing to remove {op.link}: the ledger does not record it as owned")
     elif not ((claims | releases) & owned):
         raise LinkError(f"refusing to {what} {op.link}: the ledger does not record it as owned")
 
 
 def check(
-    op: Link, current: dict, owned: set[tuple[str, str, str]], *, target_comes: bool = False
+    op: Link,
+    current: dict,
+    owned: set[tuple[str, str, str]],
+    *,
+    target_comes: bool = False,
+    granted: set[tuple[str, str, str]] = frozenset(),
 ) -> None:
     """Refuse the op (LinkError) unless it may act on what is at the link path now.
 
     `target_comes`: an earlier op of the same batch makes the target, so it may be missing still.
+    `granted`: the unowned items that it may remove.
     """
-    if op.transfer:
-        _check_transfer(op, owned)
-        return
     state = current["state"]
     if state == "file":
         raise LinkError(f"{op.link} is a regular file; refusing to replace it with a link")
@@ -180,7 +180,7 @@ def check(
         return
     if op.target is not None and backup.states_match(current, expected_after(op)):
         return  # already as wanted
-    _require_owned(op, owned, "remove" if op.target is None else "replace")
+    _require_owned(op, owned, "remove" if op.target is None else "replace", granted)
     if state == "copy_tree" and current["tree_sha256"] != current["marker"]["tree_sha256"]:
         raise LinkError(
             f"{op.link} is a copy that was edited after all-agents made it; refusing to discard it"
@@ -193,8 +193,6 @@ def execute(op: Link, current: dict, on_expected: Callable[[dict], None]) -> Non
     `on_expected(state)` is called before the copy fallback starts, with the state that the copy
     will have, so the journal knows what to expect (write-ahead).
     """
-    if op.transfer:
-        return  # only the ledger changes
     link = Path(op.link)
     state = current["state"]
     if op.target is None:

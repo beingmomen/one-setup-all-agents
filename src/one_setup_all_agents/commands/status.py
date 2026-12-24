@@ -21,7 +21,7 @@ from ..engine import journal
 from ..engine.errors import recovery_command
 from ..engine.plan import build_plan
 from ..engine.preflight import show_refusals
-from ..model import Kind, Plan, Unsupported
+from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
 from ._drift import ToolView, details, drift_records, excluded_keys
@@ -30,7 +30,7 @@ from ._drift import ToolView, details, drift_records, excluded_keys
 Row = tuple[Record, report.Details | None]
 
 
-def _render_unfinished(unfinished: list[dict]) -> str:
+def _render_unfinished(ctx: CommandContext, unfinished: list[dict]) -> str:
     lines = []
     for op in unfinished:
         affected = [f"{pair['tool']}/{pair['kind']}" for pair in op["affected"]]
@@ -39,13 +39,13 @@ def _render_unfinished(unfinished: list[dict]) -> str:
         op_id = op["id"]
         lines.append(
             f"Unfinished operation {op_id}: needs_inspection ({', '.join(affected)}). "
-            f"Run `{recovery_command(op_id)}` to recover it."
+            f"Run `{recovery_command(ctx.env, op_id)}` to recover it."
         )
     return "\n".join(lines)
 
 
 def _warn_unfinished(ctx: CommandContext, unfinished: list[dict]) -> None:
-    commands = ", ".join(f"`{recovery_command(op['id'])}`" for op in reversed(unfinished))
+    commands = ", ".join(f"`{recovery_command(ctx.env, op['id'])}`" for op in reversed(unfinished))
     warn(ctx, f"unfinished operation(s) need inspection: run {commands}")
 
 
@@ -81,6 +81,9 @@ def _unfinished_operations(ctx: CommandContext, known_tools: set[str]) -> list[d
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise journal.JournalError("journal.json has invalid operation entries")
         pending = [entry for entry in entries if not entry.get("reverted")]
+        # what only changes the ledger has no entry: the operation itself says what it affects
+        if target.data.get("affected"):
+            pending.append({"affected": target.data["affected"]})
         pairs = set()
         unknown_scope = not pending
         for entry in pending:
@@ -184,7 +187,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     adapters_by_id = {a.id: a for a in all_adapters()}
     try:
-        unfinished = _unfinished_operations(ctx, set(adapters_by_id))
+        unfinished = _unfinished_operations(ctx, {*adapters_by_id, SOURCE_SCOPE})
     except journal.JournalError as exc:
         if is_json:
             say_json(ctx, {"schema": 1, "error": str(exc), "changes": []})
@@ -209,7 +212,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                 if quiet:
                     _warn_unfinished(ctx, unfinished)
                 else:
-                    warn(ctx, _render_unfinished(unfinished))
+                    warn(ctx, _render_unfinished(ctx, unfinished))
         return 1
 
     for tool_id in only_tools or ():
@@ -241,7 +244,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             say(ctx, render_detections(detections, ctx.env))
             say(ctx, "not initialised: run `all-agents init`")
             if unfinished:
-                say(ctx, _render_unfinished(unfinished))
+                say(ctx, _render_unfinished(ctx, unfinished))
         return 1
 
     try:
@@ -347,8 +350,9 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                 # 3. Executable ops in plan
                 exec_ops = [
                     op
-                    for op in plan.executable
-                    if any(
+                    for op in plan.work
+                    if not isinstance(op, RecordBaseline)  # equal on both sides
+                    and any(
                         r.tool == a.id and r.kind == k
                         for r in (*getattr(op, "claims", ()), *getattr(op, "releases", ()))
                     )
@@ -457,6 +461,6 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     else:
         say(ctx, _render_human_status(tools_data, undoable_count, rows))
         if unfinished:
-            say(ctx, _render_unfinished(unfinished))
+            say(ctx, _render_unfinished(ctx, unfinished))
 
     return 2 if unfinished or any(r.needs_attention for r in records) else 0

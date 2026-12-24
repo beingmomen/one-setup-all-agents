@@ -18,6 +18,7 @@ from one_setup_all_agents.engine.errors import (
     OpenOperationError,
     PlanError,
     RevertError,
+    recovery_command,
 )
 from one_setup_all_agents.model import EditFile, ItemRef, Kind, Plan
 from status_support import StatusCase
@@ -78,7 +79,8 @@ class UpgradeTests(Format1Case):
         before = self.stored()
         with self.assertRaises(OpenOperationError) as ctx:
             apply_plan(self.env, self.new_edit(), label="sync")
-        self.assertIn(f"all-agents undo --recover {op_id}", ctx.exception.recovery_hint())
+        hint = ctx.exception.recovery_hint(self.env)
+        self.assertIn(recovery_command(self.env, op_id), hint)
         after = self.stored()
         self.assertEqual({k: v for k, v in after.items() if k != "lock"}, before)
 

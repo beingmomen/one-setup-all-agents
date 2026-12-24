@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from .._core.mask import mask_fallbacks, mask_json, mask_name, mask_text, printable
 from ..model import McpServer
-from .model import ORIGIN_UNKNOWN, Action, Record, State, item_id
+from .model import Action, Record, State, item_id
 
 HIDDEN_DIFFERENCE = "(the difference is in a part that is not shown here)"
 UNSHOWN_ENTRY = "(an entry that cannot be shown)"
@@ -106,7 +106,7 @@ def to_json(record: Record, details: Details | None) -> dict:
         "name": shown_name(record),
         "state": None if record.state is None else record.state.value,
         "owned": record.owned,
-        "origin": ORIGIN_UNKNOWN,
+        "origin": record.origin,
         "sync_action": record.action.value,
         "recommendation": record.recommendation.value,
         "blockers": [mask_text(reason) for reason in record.blockers],
@@ -156,7 +156,7 @@ def detail_lines(record: Record, details: Details) -> list[str]:
     lines = [
         f"{'(whole kind)' if name is None else printable(name)}: {state}{owner[record.owned]}",
         f"  sync action: {record.action.value}; recommendation: {record.recommendation.value}; "
-        f"origin: {ORIGIN_UNKNOWN}",
+        f"origin: {record.origin}",
     ]
     lines += [f"  path: {printable(path)}" for path in details.paths]
     lines += [f"  blocked: {printable(mask_text(reason))}" for reason in record.blockers]

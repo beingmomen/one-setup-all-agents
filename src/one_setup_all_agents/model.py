@@ -67,9 +67,9 @@ UNKNOWN = Unknown.UNKNOWN
 class OwnedView:
     """One item on both sides, projected on the fields its adapter owns (docs/decisions/0024).
 
-    `ToolAdapter.owned_view` makes it. The bytes are private to the adapter: they are compared (and
-    later digested), never shown. Each side is `None` when it is absent and `UNKNOWN` when it cannot
-    be observed or projected.
+    `ToolAdapter.owned_view` makes it. The bytes are private to the adapter: they are compared and
+    digested (the baseline of docs/decisions/0027), never shown. Each side is `None` when it is
+    absent and `UNKNOWN` when it cannot be observed or projected.
     """
 
     basis: str  # id of the projection rule; it changes when the rule or its set of fields changes
@@ -305,6 +305,14 @@ class WantedLink:
 # ---------------------------------------------------------------------------
 
 
+#: The "tool" of what changes in the shared config itself, for `affected`.
+SOURCE_SCOPE = "source"
+
+#: The `(tool, kind)` pairs that an op changes without claiming or releasing an item. `status` shows
+#: them for an unfinished operation.
+Affected = tuple[tuple[str, Kind], ...]
+
+
 @dataclass(frozen=True)
 class EditFile:
     """Replace a file's bytes. `transform` is pure: old bytes (or None if absent) -> new bytes.
@@ -321,6 +329,7 @@ class EditFile:
     mode: int | None = None
     claims: tuple[ItemRef, ...] = ()  # items this op creates or updates: they become `owned`
     releases: tuple[ItemRef, ...] = ()  # items this op removes: they leave `owned`
+    affected: Affected = ()
 
 
 @dataclass(frozen=True)
@@ -340,7 +349,7 @@ class RunCli:
     description: str
     claims: tuple[ItemRef, ...] = ()
     releases: tuple[ItemRef, ...] = ()
-    affected: tuple[tuple[str, Kind], ...] = ()  # provenance without an ownership change
+    affected: Affected = ()
     #: The one item this command changes, also when it neither claims nor releases it.
     subject: ItemRef | None = None
     #: The file of the tool that holds the item.
@@ -361,8 +370,8 @@ class Link:
     `target=None` removes the link. It must be a link, junction or marked copy that the ledger
     records as owned; this is how a skill that left the source is withdrawn.
 
-    An adapter leaves `transfer` and `consumers` alone: the engine sets them when it merges the
-    ops of all tools (docs/decisions/0027). Neither is written to the journal.
+    An adapter leaves `consumers` alone: the engine sets it when it merges the ops of all tools
+    (docs/decisions/0027). It is not written to the journal.
     """
 
     link: Path
@@ -371,8 +380,7 @@ class Link:
     allow_copy_fallback: bool = False
     claims: tuple[ItemRef, ...] = ()
     releases: tuple[ItemRef, ...] = ()
-    #: Only the ownership moves. The entry already is as `target` says and is never written.
-    transfer: bool = False
+    affected: Affected = ()
     #: Every wish for this entry when the plan was made. Checked again before anything runs.
     consumers: tuple[WantedLink, ...] = field(default=(), repr=False, compare=False)
 
@@ -405,30 +413,106 @@ class Conflict:
     subject: ItemRef | None = field(default=None, repr=False, compare=False)
 
 
-Op = EditFile | RunCli | Link | Unsupported | Conflict
+# ---------------------------------------------------------------------------
+# Ledger-only work (docs/decisions/0027). Only the engine makes these: a confirmed run changes the
+# records in the ledger and writes nothing in a tool.
+# ---------------------------------------------------------------------------
 
-#: The ops the engine executes. The other ops only describe the plan.
+
+@dataclass(frozen=True)
+class Transfer:
+    """The entry at `link` stays for the tools that still want it; only its owners change.
+
+    The entry must lead to `target` as every remaining consumer needs it. It is never written.
+    """
+
+    link: Path
+    target: Path
+    description: str
+    claims: tuple[ItemRef, ...] = ()
+    releases: tuple[ItemRef, ...] = ()
+    #: Every wish for this entry when the plan was made. Checked again before anything changes.
+    consumers: tuple[WantedLink, ...] = field(default=(), repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class RecordBaseline:
+    """Owned items of one tool and kind that agree with the shared config, and are not recorded so.
+
+    `records` holds the `(item, basis, state)` to record: `state` is the SHA-256 of the item's owned
+    view, or `absent`.
+    """
+
+    records: tuple[tuple[ItemRef, str, str], ...]
+
+    @property
+    def refs(self) -> tuple[ItemRef, ...]:
+        return tuple(ref for ref, _basis, _state in self.records)
+
+
+Op = EditFile | RunCli | Link | Transfer | RecordBaseline | Unsupported | Conflict
+
+#: The ops that change a file, a link or a tool.
 EXECUTABLE_OPS = (EditFile, RunCli, Link)
+#: The ops that change only the ledger.
+LEDGER_OPS = (Transfer, RecordBaseline)
+
+#: The neutral value of one item: instructions text, MCP server or skill folder.
+ItemValue = str | McpServer | SkillRef
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One owned item as the plan saw it."""
+
+    member: bytes | None | Unknown  # what `ToolAdapter.raw_member` returned
+    view: OwnedView
+
+
+@dataclass(frozen=True)
+class DeleteAuthority:
+    """The confirmed permission to delete ONE item that all-agents does not own.
+
+    It is no ownership: the item is not claimed, and an undo brings it back unowned. It gives no
+    right to replace or edit an item (docs/decisions/0027).
+    """
+
+    ref: ItemRef
+    member: str  # `clistep.fingerprint` of the stored item that the person saw
+    destination: tuple[str, ...]  # `preflight.place` of the op that removes it
 
 
 @dataclass
 class Plan:
     """An ordered list of operations produced by the adapters, ready for review or apply.
 
-    `owned` and `places` are what the engine knew when it made the plan. It compares them with the
-    state under the lock, before it writes anything (docs/decisions/0027).
+    The other fields are what the engine knew when it made the plan. It compares them with the state
+    under the lock, before it writes anything (docs/decisions/0027).
     """
 
     ops: list[Op] = field(default_factory=list)
     #: The `(tool, kind value, key)` triples that the ledger recorded as owned.
     owned: frozenset[tuple[str, str, str]] | None = field(default=None, repr=False, compare=False)
-    #: One identity per executable op (`preflight.places`).
+    #: One identity per op of `work` (`preflight.places`).
     places: tuple | None = field(default=None, repr=False, compare=False)
+    #: The baselines in the ledger, by the same triples.
+    baselines: Mapping[tuple[str, str, str], object] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    #: The owned items of the selected tools and kinds, each read once.
+    observed: Mapping[ItemRef, Observation] = field(default_factory=dict, repr=False, compare=False)
+    #: What the shared config wants of each item, for all enabled and installed tools.
+    wanted: Mapping[ItemRef, ItemValue] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def executable(self) -> list[Op]:
-        """The ops the engine would run."""
+        """The ops that change a file, a link or a tool."""
         return [op for op in self.ops if isinstance(op, EXECUTABLE_OPS)]
+
+    @property
+    def work(self) -> list[Op]:
+        """Everything that a confirmed run does: `executable` and the ledger-only ops."""
+        return [op for op in self.ops if isinstance(op, (*EXECUTABLE_OPS, *LEDGER_OPS))]
 
     @property
     def conflicts(self) -> list[Conflict]:
@@ -442,4 +526,4 @@ class Plan:
         change. A `Conflict` does count: the desired state is not reached and the user must be
         told, so a conflict-only plan is not empty (and has no executable ops).
         """
-        return not any(isinstance(op, (*EXECUTABLE_OPS, Conflict)) for op in self.ops)
+        return not (self.work or self.conflicts)

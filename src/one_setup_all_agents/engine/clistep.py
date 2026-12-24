@@ -1,8 +1,9 @@
-"""The item that a `RunCli` step changes: observe it and compare it (docs/decisions/0027).
+"""The items of the tools: observe one and compare it (docs/decisions/0027).
 
-The engine does not know the files a tool owns. An injected `CliObserver` reads the item for it, so
-that nothing here imports an adapter. Only hashes leave this module: the raw member can hold
-secrets, so it is never written to the journal or put in a message.
+A `RunCli` step is checked against the item it changes, and a baseline is recorded from what the
+tool really holds. The engine does not know the files of a tool. An injected `CliObserver` reads the
+item for it, so that nothing here imports an adapter. Only hashes leave this module: the raw member
+can hold secrets, so it is never written to the journal or put in a message.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..model import UNKNOWN, ItemRef, McpServer, OwnedView, RunCli, SkillRef, Unknown
+from ..model import UNKNOWN, ItemRef, ItemValue, OwnedView, RunCli, Unknown
 from . import fsops
 
 ABSENT_STATE = "absent"
@@ -30,9 +31,7 @@ class CliObserver:
     #: The stored item with all its fields (`ToolAdapter.raw_member`).
     member: Callable[[ItemRef], bytes | None | Unknown]
     #: That member next to the wanted value, on the fields the adapter owns.
-    view: Callable[
-        [ItemRef, bytes | None | Unknown, str | McpServer | SkillRef | None], OwnedView
-    ]
+    view: Callable[[ItemRef, bytes | None | Unknown, ItemValue | None], OwnedView]
 
 
 @dataclass(frozen=True)
@@ -73,6 +72,24 @@ def observe(observer: CliObserver | None, ref: ItemRef) -> Observed:
         return Observed(storage_id(observer.storage(ref)), observer.member(ref))
     except Exception:
         return Observed(None, UNKNOWN)
+
+
+def storage(observer: CliObserver | None, ref: ItemRef) -> Path | None:
+    """Where the tool keeps `ref`, or None when that is not known."""
+    try:
+        return None if observer is None else observer.storage(ref)
+    except Exception:
+        return None
+
+
+def look(
+    observer: CliObserver | None, ref: ItemRef, wanted: ItemValue | None
+) -> OwnedView | None:
+    """The owned view of `ref` now; None when it cannot be made."""
+    try:
+        return None if observer is None else observer.view(ref, observer.member(ref), wanted)
+    except Exception:
+        return None
 
 
 def mismatch(

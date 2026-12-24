@@ -344,8 +344,8 @@ def _refusal(path: str, exc: OSError) -> StateDirError:
     return StateDirError(
         f"cannot make the state folder private: the permissions of {path} could not be "
         f"corrected ({_describe(exc)}), and other accounts may have access to it. No backup was "
-        "written. Correct the permissions, or set ALL_AGENTS_STATE_DIR to a folder that belongs "
-        "to you, then run again"
+        "written. Correct the permissions, or name a folder that belongs to you with "
+        "`--state-dir` or ALL_AGENTS_STATE_DIR, then run again"
     )
 
 

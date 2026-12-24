@@ -25,6 +25,7 @@ from one_setup_all_agents.model import (
     OwnedView,
     Plan,
     RunCli,
+    Transfer,
     Unsupported,
 )
 from one_setup_all_agents.ui import say_json
@@ -160,13 +161,8 @@ class SharedLinkTests(unittest.TestCase):
 
     def test_a_kept_link_moves_only_the_ownership(self):
         leaving, staying = self.pair({"desired": None, "owned": True}, {"owned": True})
-        keep = Link(
-            SHARED,
-            Path("s"),
-            "keep",
-            claims=(staying.ref,),
-            releases=(leaving.ref,),
-            transfer=True,
+        keep = Transfer(
+            SHARED, Path("s"), "keep", claims=(staying.ref,), releases=(leaving.ref,)
         )
         found = rows([leaving, staying], keep)
         self.assertEqual([r.ref for r in found], [leaving.ref])  # the other one is equal

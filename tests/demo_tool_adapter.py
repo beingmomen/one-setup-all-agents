@@ -25,10 +25,14 @@ import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from one_setup_all_agents.adapters._common import (
     decode_text,
     encode_text,
+    entry_view,
+    linked_skill_view,
     plan_skill_links,
     plan_whole_file_instructions,
     read_skill_dir,
     sha256_hex,
+    stored_item,
+    whole_file_view,
 )
 from one_setup_all_agents.adapters.base import ToolAdapter
 from one_setup_all_agents.model import (
@@ -115,6 +119,21 @@ class DemoToolAdapter(ToolAdapter):
         self, env: Env, scope: Scope, desired: Sequence[SkillRef], owned: Owned
     ) -> list[Op]:
         return plan_skill_links(self.id, self.paths(env, scope).skills_dir, desired, owned)
+
+    # -- one item: without these two `sync` never changes an item that it owns ------------
+
+    def raw_member(self, env, scope, kind, key):
+        return stored_item(self.paths(env, scope), kind, key, _raw_servers)
+
+    def owned_view(self, env, scope, kind, key, *, member, desired):
+        if kind is Kind.INSTRUCTIONS:
+            return whole_file_view(member, desired)
+        if kind is Kind.SKILLS:
+            return linked_skill_view(member, desired, self.paths(env, scope).skills_dir / key)
+        fresh = None if desired is None else _encode(desired)
+        return entry_view("demo-tool/mcp/1", member, fresh, lambda entry: entry)
+
+    # -- normalization --------------------------------------------------------------------
 
     def normalize_mcp(
         self, servers: Mapping[str, McpServer], env: Env | None = None

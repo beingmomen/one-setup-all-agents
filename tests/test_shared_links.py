@@ -1,11 +1,10 @@
-"""Skill links that several tools use (docs/decisions/0027, part 16a).
+"""Skill links that several tools use (docs/decisions/0027).
 
 Codex and OpenCode link skills into one folder, so what one tool withdraws the other may still
 need. The commands run against the four real adapters in a temporary home.
 """
 
 import io
-import json
 import os
 import shutil
 import tempfile
@@ -21,9 +20,18 @@ from engine_support import POSIX, WINDOWS, EngineCase, can_make_dir_link
 from one_setup_all_agents import config_source
 from one_setup_all_agents.cli import main
 from one_setup_all_agents.context import CommandContext
-from one_setup_all_agents.engine import apply, fsops, journal, links, undo
+from one_setup_all_agents.engine import apply, backup, fsops, journal, links, undo
 from one_setup_all_agents.engine.errors import ApplyError, PlanError, RevertError
-from one_setup_all_agents.model import EditFile, ItemRef, Kind, Link, Plan, SkillRef, WantedLink
+from one_setup_all_agents.model import (
+    EditFile,
+    ItemRef,
+    Kind,
+    Link,
+    Plan,
+    SkillRef,
+    Transfer,
+    WantedLink,
+)
 from status_support import StatusCase
 
 CODEX_ONLY = ("--tool", "codex")
@@ -68,6 +76,20 @@ class SharedCase(StatusCase):
         fsops.remove_link(self.entry)
         fsops.create_dir_link(self.entry, other)
         return other
+
+    @contextmanager
+    def wanting_another_folder(self, *tools: str):
+        """The shared config now has the skill of `tools` in another folder."""
+        other = self.skill(self.root / "elsewhere" / "one")
+        original = config_source.desired_for
+
+        def desired_for(source, tool):
+            state = original(source, tool)
+            moves = tool in tools and state.skills
+            return replace(state, skills=(SkillRef("one", other),)) if moves else state
+
+        with mock.patch.object(config_source, "desired_for", desired_for):
+            yield other
 
     def assert_blocked(self, *flags: str, says: str, tools=("codex",)) -> None:
         """`status` announces the blocker, and `sync` writes nothing for the entry."""
@@ -174,21 +196,23 @@ class ScopeTests(SharedCase):
         self.assertEqual(names, {"One"})
         self.assertEqual(self.rows(), {})
 
-    def test_a_scoped_repair_is_right_for_every_tool(self):
-        self.lead_elsewhere()
-        code, out, err = self.run_command("sync", "--yes", *CODEX_ONLY)
-        self.assertEqual(code, 0, out + err)
+    def test_a_scoped_update_is_right_for_every_tool(self):
+        with self.wanting_another_folder("codex", "opencode") as other:
+            code, out, err = self.run_command("sync", "--yes", *CODEX_ONLY)
+            self.assertEqual(code, 0, out + err)
+            self.assertTrue(fsops.same_target(self.entry, other))
+            self.assertEqual(self.rows(), {})
+        self.sync()  # the tool that was not selected has no conflict later either
         self.assertTrue(fsops.same_target(self.entry, self.shared))
-        self.assertEqual(self.rows(), {})
 
-    def test_a_full_sync_repairs_for_the_tool_that_stays(self):
-        self.lead_elsewhere()
+    def test_a_full_sync_updates_for_the_tool_that_stays(self):
         self.withdraw("codex")
-        self.assertEqual(self.rows()[("opencode", "skills", "one")]["sync_action"], "update")
-        code, out, err = self.run_command("sync", "--yes")
-        self.assertEqual(code, 0, out + err)
-        self.assertIn("(codex releases it)", out)
-        self.assertTrue(fsops.same_target(self.entry, self.shared))
+        with self.wanting_another_folder("opencode") as other:
+            self.assertEqual(self.rows()[("opencode", "skills", "one")]["sync_action"], "update")
+            code, out, err = self.run_command("sync", "--yes")
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("(codex releases it)", out)
+            self.assertTrue(fsops.same_target(self.entry, other))
         self.assertEqual(self.owners(), {"agy", "claude", "opencode"})
 
 
@@ -249,15 +273,27 @@ class ConflictTests(SharedCase):
         self.assertIn("it leads to another folder", out)
         self.assertEqual(self.on_disk(), before)
 
+    def test_an_entry_that_somebody_changed_is_not_repaired_for_anybody(self):
+        self.lead_elsewhere()
+        for withdrawn in ((), ("codex", "opencode")):
+            self.withdraw(*withdrawn)
+            with self.subTest(withdrawn=withdrawn):
+                self.assert_blocked(says="somebody changed it in the tool")
+                self.assert_blocked(*CODEX_ONLY, says="somebody changed it in the tool")
+
+    def test_what_nobody_can_tell_about_one_owner_holds_the_entry_for_all(self):
+        """Only the record of Codex is lost: the entry is as OpenCode has it recorded."""
+        journal.update_ledger(
+            self.env.state_dir, lambda ledger: ledger["baseline"]["codex"].pop("skills")
+        )
+        self.withdraw("codex", "opencode")
+        self.assert_blocked(says="there is no record that the two were ever equal")
+        code, out, _err = self.run_command("sync", "--yes")
+        self.assertIn("codex uses this entry too, and there it was changed; left alone", out)
+        self.assertEqual(code, 3)
+
     def test_tools_that_want_different_folders_get_nothing_written(self):
-        other = self.skill(self.root / "elsewhere" / "one")
-        original = config_source.desired_for
-
-        def desired_for(source, tool):
-            state = original(source, tool)
-            return replace(state, skills=(SkillRef("one", other),)) if tool == "codex" else state
-
-        with mock.patch.object(config_source, "desired_for", desired_for):
+        with self.wanting_another_folder("codex"):
             says = "codex, opencode want different folders"
             self.assert_blocked(says=says, tools=("codex", "opencode"))
             self.assert_blocked(*CODEX_ONLY, says=says, tools=("codex", "opencode"))
@@ -392,8 +428,8 @@ class RestorableTests(SharedCase):
             self.withdraw("codex", "opencode")
             self.assert_blocked(says=problem, tools=("codex", "opencode"))
             self.source(skills=("one",))
-            self.lead_elsewhere()
-            self.assert_blocked(says=problem, tools=("codex", "opencode"))
+            with self.wanting_another_folder("codex", "opencode"):
+                self.assert_blocked(says=problem, tools=("codex", "opencode"))
 
     def test_it_is_checked_again_before_the_operation_is_opened(self):
         self.withdraw("codex", "opencode")
@@ -487,18 +523,52 @@ class UndoTests(SharedCase):
         self.assertEqual(snapshot(self.env.home), before)
         self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
 
-    def test_the_journal_of_a_transfer_has_the_same_fields_as_a_link(self):
-        """Only `effect` comes on top, which says that the path was left alone."""
-        first = journal.load(self.env.state_dir, self.operations()[-1])
+    def test_the_journal_of_a_transfer_holds_only_the_ledger_change(self):
         self.transfer()
         op = journal.load(self.env.state_dir, self.operations()[0])
-        known = next(e for e in first.entries if e["type"] == "link")
-        (entry,) = op.entries
-        self.assertEqual(entry.keys(), known.keys() | {"effect"})
-        self.assertEqual(entry["effect"], "none")
-        self.assertEqual(op.data.keys(), first.data.keys())
-        self.assertEqual(entry["before"], entry["after"])
-        self.assertEqual(json.loads(json.dumps(op.data)), op.data)
+        self.assertEqual(op.entries, [])
+        self.assertEqual(op.data["affected"], [{"tool": "codex", "kind": "skills"}])
+        item = ["codex", "skills", "one"]
+        (owned,) = op.data["tables"]["owned"]
+        self.assertEqual(owned, {"item": item, "before": True, "after": None})
+        (record,) = op.data["tables"]["baseline"]
+        self.assertEqual((record["item"], record["after"]), (item, None))
+
+    def test_a_transfer_of_an_older_version_is_undone(self):
+        """16a and 16b wrote a `link` entry that says `effect: none`, and an `owned_delta`."""
+        for version in (journal.LEGACY_VERSION, journal.JOURNAL_VERSION):
+            with self.subTest(version=version):
+                self.withdraw("codex")
+                self.disown("codex", Kind.SKILLS)
+                op = journal.begin(self.env.state_dir, "sync")
+                state = backup.describe(self.entry)
+                refs = [{"tool": t, "kind": "skills", "key": "one"} for t in ("codex", "opencode")]
+                op.append(
+                    {
+                        "seq": 1,
+                        "type": "link",
+                        "status": "done",
+                        "description": "keep the shared link",
+                        "claims": refs[1:],
+                        "releases": refs[:1],
+                        "path": str(self.entry),
+                        "before": state,
+                        "after": state,
+                        "created_dirs": [],
+                        "effect": "none",
+                    }
+                )
+                op.data["owned_delta"] = {"added": [], "removed": [["codex", "skills", "one"]]}
+                op.data["version"] = version
+                op.set_status(journal.DONE)
+                self.lead_elsewhere()  # not the business of the undo
+                before = snapshot(self.env.home)
+                code, out, err = self.run_command("undo")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(snapshot(self.env.home), before)
+                self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
+                fsops.remove_link(self.entry)
+                fsops.create_dir_link(self.entry, self.shared)
 
 
 class TransferTests(EngineCase):
@@ -518,13 +588,12 @@ class TransferTests(EngineCase):
         fsops.create_dir_link(self.entry, self.target)
         self.state.mkdir()
         journal.set_owned(self.state, "codex", "skills", {"one"})
-        self.op = Link(
+        self.op = Transfer(
             self.entry,
             self.target,
             "keep",
             claims=(self.STAYS,),
             releases=(self.LEAVES,),
-            transfer=True,
             consumers=(WantedLink(self.entry, self.target, self.STAYS),),
         )
 

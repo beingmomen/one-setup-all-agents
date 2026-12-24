@@ -7,6 +7,7 @@ The one-way rule itself is in the contract suite; here are the cases its fixture
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -153,6 +154,34 @@ class McpViewTests(ItemCase):
                 self.assertFalse(managed.agrees)
                 self.assertNotEqual(unmanaged.basis, managed.basis)
 
+    def test_the_local_side_by_an_earlier_rule(self):
+        """`local_view` never looks at the shared config, and answers only for rules it knows."""
+        for tool in ("codex", "opencode"):
+            with self.subTest(tool=tool):
+                adapter = adapters.get_adapter(tool)
+                timed = replace(LOCAL, startup_timeout_sec=5)
+                self.entry(tool, timed)
+                with_it = self.view(tool, Kind.MCP, "mine", timed)
+                without = self.view(tool, Kind.MCP, "mine", LOCAL)
+                self.assertNotEqual(with_it.basis, without.basis)
+
+                def by(basis, member, adapter=adapter):
+                    return adapter.local_view(
+                        self.env, G, Kind.MCP, "mine", member=member, basis=basis
+                    )
+
+                member = self.raw(tool, Kind.MCP, "mine")
+                self.assertEqual(by(with_it.basis, member), with_it.local)
+                self.assertIs(by(without.basis, member), UNKNOWN, "that rule never saw the timeout")
+                self.assertIs(by("another/rule", member), UNKNOWN)
+                self.assertIs(by(with_it.basis, UNKNOWN), UNKNOWN)
+                self.assertIsNone(by("another/rule", None), "absent is absent by every rule")
+        claude = adapters.get_adapter("claude")
+        self.entry("claude")
+        member, basis = self.raw("claude", Kind.MCP, "mine"), "another/rule"
+        view = claude.local_view(self.env, G, Kind.MCP, "mine", member=member, basis=basis)
+        self.assertIs(view, UNKNOWN)
+
     def test_a_whole_number_is_equal_in_both_spellings(self):
         path = self.write_servers("codex", {"mine": {"command": "c"}})
         path.write_text(path.read_text("utf-8") + "startup_timeout_sec = 60.0\n", "utf-8")
@@ -273,6 +302,12 @@ class SkillViewTests(ItemCase):
                 self.assertIs(view.agrees, expected)
                 ops = adapters.get_adapter("agy").plan_skills(self.env, G, [self.wanted], frozenset())
                 self.assertEqual(ops == [], expected)
+
+    def test_a_skill_inside_a_skill_is_not_listed(self):
+        outer = self.skill(self.root / "x" / "outer")
+        self.skill(outer / "one")
+        self.manifest({"path": outer.as_posix()})
+        self.assertIsNone(self.raw("agy", Kind.SKILLS, "one"))
 
     def test_a_broken_manifest_proves_nothing(self):
         (self.env.home / ".gemini" / "config" / "skills.json").write_text("{broken", "utf-8")

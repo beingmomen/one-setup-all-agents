@@ -131,6 +131,20 @@ undone operation 20261110T024601Z-3b2f (sync)
 1 more can be undone
 ```
 
+## When `sync` Leaves an Item Alone
+
+`sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this. To settle it:
+
+- **Instructions or an MCP server, keep the version of the tool:** put it into the shared `instructions.md` or `mcp.jsonc`, then run `all-agents sync`.
+- **Instructions or an MCP server, keep the version of the shared config:** make the tool's version equal to it by hand, then run `all-agents sync`.
+- **A skill, or a server you want to set up again:** take it out on both sides and run `all-agents sync`. In the tool, delete or rename the entry; in the shared config, remove it, or for a skill list it in `skills_exclude` of that tool. Then put it back into the shared config and run `all-agents sync` once more.
+
+To keep an item in one tool only, give it a name there that the shared config never used.
+
+`all-agents status --details` shows both versions side by side, with secrets masked.
+
+The same happens after an upgrade from 0.1.2 to an item that already differed from the shared config, because nothing says which side changed. To avoid it, run `all-agents sync` before you upgrade.
+
 ## Config Locations
 
 Source configuration and engine state locations follow standard platform conventions (see [ADR 0002](docs/decisions/0002-config-and-state-locations.md)):
@@ -141,7 +155,7 @@ Source configuration and engine state locations follow standard platform convent
 | Linux | `$XDG_CONFIG_HOME/one-setup-all-agents` (or `~/.config/...`) | `$XDG_STATE_HOME/one-setup-all-agents` (or `~/.local/state/...`) |
 | macOS | `~/.config/one-setup-all-agents` | `~/.local/state/one-setup-all-agents` |
 
-Overrides: Setting `ALL_AGENTS_CONFIG_DIR` or `ALL_AGENTS_STATE_DIR` overrides the default paths on all operating systems. Use a folder dedicated to `all-agents` for `ALL_AGENTS_STATE_DIR`, because its permissions are replaced with private ones.
+Overrides: Setting `ALL_AGENTS_CONFIG_DIR` or `ALL_AGENTS_STATE_DIR` overrides the default paths on all operating systems. The options `--config-dir DIR` and `--state-dir DIR` override both; they come before the command, for example `all-agents --state-dir DIR undo`. Use a folder dedicated to `all-agents` for the state, because its permissions are replaced with private ones, and pass the same folder to every command: `undo` finds only what is recorded there.
 
 ## How Secrets Work
 
@@ -172,12 +186,13 @@ CI runs the tests on Windows, Linux and macOS.
 
 - **Dry-run by default:** `sync` shows a detailed change plan before asking for confirmation.
 - **Checked before the first write:** After you confirm, `sync` checks the whole plan again. If the shared config, a tool's file, a link or a server changed meanwhile, it stops and writes nothing. Two changes that would meet in one file or folder are refused.
+- **Your edits are kept:** An item that somebody changed in the tool since the last `sync` is a conflict and is left alone, also when `all-agents` wrote it (see [When `sync` Leaves an Item Alone](#when-sync-leaves-an-item-alone)).
 - **Atomic file writes:** Config files are written using temporary siblings and atomic replacements; incomplete writes never corrupt your setup.
 - **Private permissions:** On POSIX, state directories are `0700` and journal files are created with `0600`. On Windows, the state directory gives access only to you, SYSTEM and Administrators, and inherits nothing from its parent folder; a file system without ACLs (such as exFAT) gives a warning instead. Administrators can still read the backups on every system.
 - **Automatic backups:** Every modified file is backed up before any write occurs.
 - **Unified journal:** All operations (file edits, links, CLI calls) are recorded with exact inverse actions in an append-only journal.
 - **Drift detection:** `undo` checks that file contents match what was written. If you edited a file manually after running `sync`, ordinary `undo` requires `--force` to overwrite your edits. An MCP server that a tool's own CLI manages is checked too: if it changed since `sync`, `undo` stops before it restores anything, and `--force` does not override that. During manual CLI recovery, `--force` acknowledges the reconciled steps and drift checks still apply.
-- **State format:** The first command of this version that writes upgrades the state directory. From then on version 0.1.2 and older refuse to use it. Run `all-agents sync` before you upgrade.
+- **State format:** The first command of this version that writes upgrades the state directory. From then on version 0.1.2 and older refuse to use it. Run `all-agents sync` before you upgrade: an item that differs from the shared config at the upgrade becomes a conflict.
 - **Unfinished CLI changes:** If a tool command fails or is interrupted, `status` reports the unfinished operation and `sync` refuses to proceed. Run `all-agents undo --recover OP_ID` with the reported operation ID. If recovery reports an uncertain forward or inverse command, ensure the child process has stopped and restore the tool state from just before the original forward step. Then run `all-agents undo --recover OP_ID --force` to acknowledge that step and continue recovery; it checks that the server really is as it was before that step. If an inverse fails during recovery, inspect and reconcile that step before acknowledging it in a separate invocation. Targeted recovery refuses a finished or missing operation ID, so a stale hint leaves completed work in place. If the program of a tool command was not found, nothing ran: install it or put it on PATH, then run the same `undo` again, without `--force`.
 
 ## Known Boundaries & Limits

@@ -10,7 +10,7 @@ from .._core.mask import mask_text
 from ..model import Env
 from . import backup, clistep, journal, revert
 from .apply import recover_locked
-from .errors import RevertError
+from .errors import RevertError, undo_command
 from .lock import engine_lock
 from .revert import drifted_paths, left_path_alone
 from .runcli import Runner, default_runner
@@ -30,6 +30,13 @@ class UndoResult:
     warnings: list[str] = field(default_factory=list)
     skipped_cli: list[dict] = field(default_factory=list)
     acknowledged_cli: list[tuple[str, int, str]] = field(default_factory=list)
+
+
+def _descriptions(target: journal.Operation, entries: list[dict]) -> list[str]:
+    """What was put back, for the person. `entries` are the reversed ones of `target`."""
+    if target.is_ledger_only:
+        return ["no tool was changed: only what all-agents had recorded was put back"]
+    return [e["description"] for e in entries if e.get("description")]
 
 
 def _acknowledged(target: journal.Operation) -> list[tuple[str, int, str]]:
@@ -71,7 +78,9 @@ def _recovered_result(state_dir: Path, recovered: list[str]) -> UndoResult:
         recovered=recovered,
         undo_op_id=interrupted_undo.id if interrupted_undo is not None else "",
         remaining=len(journal.list_undoable(state_dir)),
-        reverted_descriptions=[e["description"] for e in reverted_entries if e.get("description")],
+        reverted_descriptions=(
+            _descriptions(target_of_undo, reverted_entries) if target_of_undo is not None else []
+        ),
         warnings=list(prune_warnings),
         skipped_cli=skipped_cli,
         acknowledged_cli=acknowledged_cli,
@@ -120,12 +129,13 @@ def undo(
 
         # (d) Preflight: the items of the CLI steps, then the paths. `force` overrides drift of a
         # path only when no step is acknowledged as put back by hand (docs/decisions/0022).
-        by_hand = revert.check_cli(target_op, observer, force=force)
+        by_hand = revert.check_cli(env, target_op, observer, force=force)
         pending = [e for e in target_op.entries if not e.get("reverted")]
         if not force or by_hand:
-            drifted = drifted_paths(pending)
+            records, which = revert.drifted_records(env, target_op)
+            drifted = drifted_paths(pending) + records
             if drifted:
-                names = ", ".join(str(p) for p in drifted)
+                names = ", ".join(str(p) for p in drifted) + which
                 raise RevertError(
                     f"operation {target_op.id}: these paths changed since it ran, "
                     f"nothing was reverted: {names}",
@@ -133,7 +143,7 @@ def undo(
                     drifted=drifted,
                     manual_recovery=bool(by_hand),
                     inspection_required=bool(by_hand),
-                    resume="all-agents undo --force" if by_hand else None,
+                    resume=undo_command(env, "--force") if by_hand else None,
                 )
 
         # Validate and describe every path BEFORE journal.begin
@@ -217,12 +227,9 @@ def undo(
         # (h) Count remaining
         remaining = len(journal.list_undoable(env.state_dir))
 
-        reverted_set = set(report.reverted)
-        reverted_descriptions = [
-            e.get("description") or f"entry #{e['seq']}"
-            for e in target_op.entries
-            if e.get("seq") in reverted_set and e.get("description")
-        ]
+        reverted_descriptions = _descriptions(
+            target_op, [e for e in target_op.entries if e.get("seq") in report.reverted]
+        )
 
         # (i) Return UndoResult
         return UndoResult(

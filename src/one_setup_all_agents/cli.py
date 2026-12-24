@@ -99,6 +99,12 @@ def _tool_names() -> str:
     return labels[0] if len(labels) < 2 else f"{', '.join(labels[:-1])} and {labels[-1]}"
 
 
+def _directory(text: str) -> str:
+    if not text.strip():  # an empty shell variable must not select the default without a word
+        raise argparse.ArgumentTypeError("the directory is empty")
+    return text
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROG,
@@ -114,6 +120,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-dir",
         metavar="DIR",
         help="use DIR as the source config directory instead of the default",
+    )
+    parser.add_argument(
+        "--state-dir",
+        metavar="DIR",
+        type=_directory,
+        help="use DIR for the journal and the backups instead of the default (it beats "
+        "ALL_AGENTS_STATE_DIR); pass the same DIR to `undo`",
     )
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
