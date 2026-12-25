@@ -13,7 +13,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from .._core.mask import mask_name, printable
+from .._core.mask import mask_name, mask_text, printable
 from .._core.named import Apart
 from ..adapters import ToolAdapter, all_adapters
 from ..adapters.base import ConfigUnreadable
@@ -61,7 +61,7 @@ from ..paths import config_dir_option, state_dir_option
 from ..reader import read_all
 from ..ui import choose, choose_many, confirm, say, say_json, warn
 from ._cli import cli_observer
-from ._decide import Batch, World
+from ._decide import Batch, Spread, World
 from ._drift import ToolView, details, observe, tool_views
 from .sync import active_tools, check_source
 
@@ -358,6 +358,7 @@ def _interactive(ctx: CommandContext, look: _Look) -> int:
         if not findings:
             return OK
         say(ctx, "Choose again, or skip an item.")
+    batch = _choose_spread(ctx, look, batch)
     _show_preview(ctx, look, batch)
     if not confirm(ctx, "Do this?"):
         say(ctx, f"Cancelled. {NOTHING_WRITTEN}")
@@ -463,6 +464,81 @@ def _label(world: World, tool: str) -> str:
     return world.adapters[tool].label
 
 
+# -- the other tools -----------------------------------------------------------------------------
+
+
+def _choose_spread(ctx: CommandContext, look: _Look, batch: Batch) -> Batch:
+    """Ask which other tools get the chosen items in this run too. `batch` has no blockers, and it
+    is what stays when none is chosen (docs/decisions/0039)."""
+    world = look.world
+    if not world.others:
+        return batch
+    if any(r.kind is Kind.SKILLS and d.choice is Choice.IMPORT for r, d in batch.decisions.items()):
+        say(ctx, resolve.SKILL_IMPORT_LATER)
+    offer = world.consumers(batch, look.plan)
+    _show_refused(ctx, look, offer)
+    options = list(offer.offered)
+    if not options:
+        return batch
+    total = offer.spreadable
+    items = "item" if total == 1 else "items"
+    while options:
+        names = [
+            resolve.SPREAD_OPTION.format(
+                label=_label(world, tool),
+                count=len(offer.offered[tool]),
+                total=f"{total} {items}",
+            )
+            for tool in options
+        ]
+        numbers = choose_many(ctx, resolve.SPREAD_QUESTION, names)
+        if not numbers:
+            break
+        chosen = [options[number - 1] for number in numbers]
+        widened = world.batch(batch.decisions, spread=offer.only(chosen))
+        if not widened.blockers:
+            return widened
+        _show_blocked(ctx, look, widened.blockers)
+        # a tool with a blocker of its own goes; a clash leaves the choice open
+        blocked = {ref.tool for ref in widened.blockers if ref is not None}
+        options = [tool for tool in options if tool not in blocked]
+    say(ctx, resolve.SPREAD_NONE.format(label=look.label))
+    return batch
+
+
+def _show_refused(ctx: CommandContext, look: _Look, offer: Spread) -> None:
+    if not offer.refused:
+        return
+    lines = [resolve.SPREAD_REFUSED_HEAD]
+    for tool, refused in offer.refused.items():
+        label = _label(look.world, tool)
+        for ref, reason in refused:
+            name = preview.title(_record(look, ref))
+            lines.append(f"  {label}, {name}: {printable(mask_text(reason))}")
+        if tool in offer.advised:
+            lines.append(f"  {resolve.SPREAD_RUN_RESOLVE.format(label=label, tool=tool)}")
+    say(ctx, "\n".join(lines))
+
+
+def _show_blocked(
+    ctx: CommandContext, look: _Look, blockers: Mapping[ItemRef | None, Sequence[str]]
+) -> None:
+    """Why the chosen tools cannot be written. A blocker of the selected tool, or of no tool, is a
+    clash with the choice as a whole."""
+    theirs, clash = [], []
+    for ref, reasons in blockers.items():
+        if ref is not None and ref.tool != look.world.tool:
+            name = preview.title(_record(look, replace(ref, tool=look.world.tool)))
+            theirs += [f"  {_label(look.world, ref.tool)}, {name}: {reason}" for reason in reasons]
+        else:
+            name = "all of them" if ref is None else preview.title(_record(look, ref))
+            clash += [f"  {name}: {reason}" for reason in reasons]
+    if theirs:
+        say(ctx, "\n".join([resolve.SPREAD_BLOCKED_HEAD, *theirs]))
+    if clash:
+        say(ctx, "\n".join([resolve.SPREAD_CLASH.format(label=look.label), *clash]))
+
+
 # -- the exact preview ---------------------------------------------------------------------------
 
 
@@ -484,7 +560,7 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
         elif ref.kind is Kind.SKILLS:
             in_source, in_tool = (), ()
             source_words = _copy_words(look, batch, ref)
-            tool_words = _entry_words(look, batch, ref)
+            tool_words = _entry_words(look, batch, ref, world.items[ref].member)
             kept_by = tuple(
                 labels[claim.tool]
                 for op in batch.plan.ops
@@ -506,37 +582,77 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
                 source_words=source_words,
                 tool_words=tool_words,
                 notes=(
-                    world.skill_notes(ref, decision, batch.plan)
+                    world.skill_notes(
+                        ref, decision, batch.plan, [one.tool for one in _scope(batch, ref)]
+                    )
                     if ref.kind is Kind.SKILLS
                     else _notes(world, ref, decision)
                 ),
                 kept_by=kept_by,
+                also=tuple(_also(look, batch, other) for other in _scope(batch, ref)),
             )
         )
-    gaps = [op.reason for op in batch.plan.ops if isinstance(op, Unsupported)]
+    gaps = [(op.tool, op.reason) for op in batch.plan.ops if isinstance(op, Unsupported)]
     steps = work_lines(batch.plan)
     lines = preview.preview_lines(effects, steps, gaps, labels, look.label)
     lines += preview.comment_lines(batch.lost_comments, "the shared config")
-    lines += preview.comment_lines(batch.lost_in_tool, f"the file of {look.label}")
+    for tool, comments in batch.lost_in_tool.items():
+        lines += preview.comment_lines(comments, f"the file of {labels[tool]}")
     lines += [f"warning: {printable(text)}" for text in batch.source_warnings]
     warnings = [w for found in batch.secret_warnings.values() for w in found]
     lines += preview.warning_lines(warnings)
     say(ctx, "\n".join(lines))
 
 
+def _scope(batch: Batch, ref: ItemRef) -> list[ItemRef]:
+    """The same item in each other tool that the run changes too."""
+    return [one for one in batch.spread_shown if (one.kind, one.key) == (ref.kind, ref.key)]
+
+
+def _also(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, tuple[str, ...]]:
+    """The name of another tool in the scope, and what changes there."""
+    world, label = look.world, _label(look.world, ref.tool)
+    if ref in batch.disown:
+        return label, (preview.GIVEN_UP.format(label=label),)
+    lines = []
+    if ref.key not in world.views[ref.tool].owned.get(ref.kind.value, ()):
+        lines.append(preview.LOOKS_AFTER.format(label=label))
+    steps = (*batch.plan.executable, *(op for op in batch.plan.ops if isinstance(op, Transfer)))
+    if not any(ref in (*op.claims, *op.releases) for op in steps):
+        return label, (*lines, preview.RECORD_ONLY.format(label=label))
+    link = None
+    if ref.kind is Kind.INSTRUCTIONS:
+        diff, words = _file_change(look, batch, ref)
+        link = world.link_of_file(ref.tool)  # a file that other tools have too changes for them
+    elif ref.kind is Kind.SKILLS:
+        diff, words = (), _entry_words(look, batch, ref, batch.spread_shown[ref])
+    else:
+        diff, words = _tool_diff(look, batch, ref), ()
+    lines += preview.link_lines(link, ref.kind, is_effect=True)
+    return label, (*lines, *(f"| {line}" for line in diff), *words)
+
+
+def _file_change(
+    look: _Look, batch: Batch, ref: ItemRef
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What changes in the instructions file of the tool of `ref`."""
+    if ref not in batch.stored:
+        return (), ()
+    label = _label(look.world, ref.tool)
+    sides = (f"{label} now", f"{label} after")
+    file = look.world.file_of(ref.tool)
+    return preview.text_change(*batch.stored[ref], sides, _home(look), file)
+
+
 def _text_changes(
     look: _Look, batch: Batch, ref: ItemRef
 ) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
     """What changes in the shared instructions, and in the file of the tool."""
-    in_source = in_tool = ((), ())
+    in_source = ((), ())
     if batch.decisions[ref].choice in WRITES_SOURCE and batch.source_text is not None:
         sides = ("shared instructions now", "shared instructions after")
         in_source = preview.text_change(*batch.source_text, sides, _home(look), INSTRUCTIONS_NAME)
-    if ref in batch.stored:
-        sides = (f"{look.label} now", f"{look.label} after")
-        file = look.world.file_of(ref.tool)
-        in_tool = preview.text_change(*batch.stored[ref], sides, _home(look), file)
-    return [in_source, in_tool]
+    return [in_source, _file_change(look, batch, ref)]
 
 
 def _copy_words(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
@@ -549,23 +665,25 @@ def _copy_words(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
     return tuple(preview.copy_lines(mask_name(ref.key), look.world.shown(place), files))
 
 
-def _entry_words(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
-    """What changes at the entry of the tool, from the steps of the plan."""
+def _entry_words(
+    look: _Look, batch: Batch, ref: ItemRef, member: bytes | None
+) -> tuple[str, ...]:
+    """What changes at the entry of the tool of `ref`, from the steps of the plan. `member` is
+    what that tool stores now."""
     world, lines = look.world, []
     for op in batch.plan.executable:
         if ref not in (*op.claims, *op.releases):
             continue
         if isinstance(op, EditFile):
-            lines.append(_manifest_words(world, ref, op))
+            lines.append(_manifest_words(world, ref, member, op))
         elif isinstance(op, Link):
             lines += _link_words(world, op)
     return tuple(lines)
 
 
-def _manifest_words(world: World, ref: ItemRef, op: EditFile) -> str:
+def _manifest_words(world: World, ref: ItemRef, member: bytes | None, op: EditFile) -> str:
     """The change of a skills manifest. It can list one name more than once: all of those
     entries go, so all of them are named."""
-    member = world.items[ref].member
     listed = [] if member is None else json.loads(member)["entries"]
     name, where = mask_name(ref.key), world.shown(op.path)
     removed = ref in op.releases
@@ -638,7 +756,8 @@ def _tool_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
         return ()
     shared = batch.source.servers.get(ref.key)
     known = known_values([look.world.server(ref.tool, ref.key), shared and shared.server])
-    sides = (f"{look.label} now", f"{look.label} after")
+    label = _label(look.world, ref.tool)
+    sides = (f"{label} now", f"{label} after")
     return tuple(entry_diff(*batch.stored[ref], sides, _home(look), known))
 
 

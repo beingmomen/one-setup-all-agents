@@ -153,7 +153,11 @@ It lists the items that differ. For each MCP server you choose what to do:
 | `remove-shared` | Removes a server from the shared config. It also leaves this tool if `all-agents` wrote it there. |
 | `skip` | Leaves it as it is. |
 
-Before anything is written, `resolve` shows every file and command and every value that changes (secrets masked), and asks once. Only the tool you named and the shared config are written. A change of the shared config reaches the other tools with the next `all-agents sync`, and the preview says what that will do. `all-agents undo` reverses the whole run. `apply-shared`, `delete-local` and `remove-shared` delete what the tool has; the preview shows every value and comment that goes away. `import` and `promote` are not offered when the shared config would not get the whole version, or when a value looks like a secret, and `resolve` says why.
+Before anything is written, `resolve` shows every file and command and every value that changes (secrets masked), and asks once. It writes the tool you named and the shared config. A change of the shared config reaches the other tools with the next `all-agents sync`, and the preview says what that will do.
+
+When another tool can get the chosen items now, `resolve` asks which of your other tools to write in the same run; Enter means none. A tool is offered an item only when a plain `sync` would change it there after this run, so nothing is taken over and no edit is replaced. `delete-local` and the `import` of a skill never reach another tool. Everything in the run is written or nothing is, and one `undo` reverses all of it.
+
+`apply-shared`, `delete-local` and `remove-shared` delete what the tool has; the preview shows every value and comment that goes away. `import` and `promote` are not offered when the shared config would not get the whole version, or when a value looks like a secret, and `resolve` says why.
 
 For the instructions you choose one of these:
 
