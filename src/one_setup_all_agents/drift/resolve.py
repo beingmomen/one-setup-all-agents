@@ -295,6 +295,32 @@ class Finding:
     link: Link | None = None  # of the file, for instructions
 
 
+# Settling the same items in other tools in one run (docs/decisions/0039). `{label}` is the name of
+# a tool and `{tool}` its id.
+SPREAD_QUESTION = (
+    "Also settle these items in other tools now? Otherwise they change with the next "
+    "`all-agents sync`."
+)
+SPREAD_OPTION = "{label}: {count} of {total}"
+SPREAD_NONE = "Only {label} is changed now."
+SPREAD_REFUSED_HEAD = "Not offered for these tools:"
+#: `effect` says what that run does there, as in the list of the other tools.
+SPREAD_AS_SYNC = "the next `all-agents sync` {effect}"
+SPREAD_RUN_RESOLVE = (
+    "{label}: to settle what is listed for it, run `all-agents resolve --tool {tool}`"
+)
+SPREAD_BLOCKED_HEAD = "These tools cannot be settled in this run:"
+#: No other tool is to blame alone, so the question comes back with the same options.
+SPREAD_CLASH = (
+    "That choice of tools cannot be written together with {label}; choose again, or answer none:"
+)
+SAME_FILE_IN_SCOPE = "{label} reads the same file, which is written once for both"
+SKILL_IMPORT_LATER = (
+    "Skill import: other tools get the new skill with the next `all-agents sync`; it is not "
+    "offered here."
+)
+
+
 @dataclass(frozen=True)
 class Decision:
     """What the person chose for one item. `origin` is the tool whose version the shared config

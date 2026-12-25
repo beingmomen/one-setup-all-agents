@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
@@ -52,7 +52,7 @@ from ..drift.source_edit import (
     plan_source_edit,
     plan_text_edit,
 )
-from ..engine import fsops, preflight
+from ..engine import fsops, journal, preflight
 from ..engine.clistep import CliObserver, fingerprint
 from ..engine.errors import PlaceError, PlanError, StaleError
 from ..engine.plan import (
@@ -77,6 +77,7 @@ from ..model import (
     Kind,
     McpServer,
     Observation,
+    Op,
     Plan,
     Scope,
     SkillRef,
@@ -88,7 +89,7 @@ from ..model import (
 from ..model import Link as LinkOp
 from ..reader import ToolReading, read_tool
 from ._cli import cli_observer
-from ._drift import ToolView
+from ._drift import ToolView, observe
 
 NAME_IS_SECRET = (
     "its name looks like a secret, so it cannot go into the shared config; rename it in the tool"
@@ -142,10 +143,14 @@ class Batch:
     )
     #: The stored entry of each version that goes into the shared config, as it was judged. Private.
     origins: Mapping[ItemRef, bytes | None | Unknown] = field(default_factory=dict, repr=False)
+    #: The items of the other tools that this run changes too, each as it was when the tool was
+    #: offered. Empty unless the person widened the scope (docs/decisions/0039). Private.
+    spread_shown: Mapping[ItemRef, bytes | None] = field(default_factory=dict, repr=False)
     #: The settings of those versions that only their tool knows, so the shared config lacks them.
     stays_behind: Mapping[ItemRef, tuple[str, ...]] = field(default_factory=dict)
     lost_comments: tuple[str, ...] = ()  # of the shared config
-    lost_in_tool: tuple[str, ...] = ()  # of the file of the selected tool
+    #: By tool: the comments that are lost in its own file.
+    lost_in_tool: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     #: The file with the shared instructions, now and afterwards. Private: only shown masked.
     source_text: tuple[bytes | None, bytes] | None = field(default=None, repr=False)
     source_warnings: tuple[str, ...] = ()  # of the loader, about the new shared instructions
@@ -155,6 +160,33 @@ class Batch:
     imports: Mapping[ItemRef, skill_tree.Staged] = field(default_factory=dict, repr=False)
     #: The skills that were read for an `import` and cannot be copied: it is not offered again.
     refused_content: Set[ItemRef] = frozenset()
+
+
+@dataclass(frozen=True)
+class Spread:
+    """Which other tools can get the chosen items in the same run as the selected tool
+    (docs/decisions/0039). `batch(..., spread=...)` plans for every tool that it offers."""
+
+    #: By tool: the chosen items of the selected tool that it can take.
+    offered: Mapping[str, tuple[ItemRef, ...]] = field(default_factory=dict)
+    #: By tool: the chosen items that it cannot take now, each with the reason.
+    refused: Mapping[str, tuple[tuple[ItemRef, str], ...]] = field(default_factory=dict)
+    #: Every item of an offered tool as it was when the tool was offered.
+    shown: Mapping[ItemRef, Item] = field(default_factory=dict, repr=False)
+    #: How many of the chosen items can reach another tool at all.
+    spreadable: int = 0
+    #: The tools with a conflict: `resolve` for that tool is the way to settle it.
+    advised: frozenset[str] = frozenset()
+
+    def only(self, tools: Collection[str]) -> Spread:
+        """The scope that the person chose."""
+        return Spread(
+            {tool: refs for tool, refs in self.offered.items() if tool in tools},
+            shown={ref: item for ref, item in self.shown.items() if ref.tool in tools},
+        )
+
+
+_NO_SPREAD = Spread()  # only the selected tool is written
 
 
 @dataclass
@@ -189,6 +221,27 @@ class _Planned:
     settled: tuple[ItemRef, ...] = ()  # what the plan writes and must be equal afterwards
     stored: Mapping[ItemRef, tuple[bytes | None, bytes | None]] = field(default_factory=dict)
     lost_in_tool: tuple[str, ...] = ()
+
+
+@dataclass
+class _Widened:
+    """What the other tools of the scope bring into the plan."""
+
+    parts: list[_Planned] = field(default_factory=list)
+    adopt: list[ItemRef] = field(default_factory=list)
+    disown: list[ItemRef] = field(default_factory=list)
+    skills: list[tuple[World, Mapping[ItemRef, bool]]] = field(default_factory=list)
+    lost_in_tool: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def add(self, tool: str, part: _Planned, refs: Iterable[ItemRef]) -> None:
+        """A blocker of `part` that names no item is one of this tool."""
+        blockers = dict(part.blockers)
+        if reasons := blockers.pop(None, None):
+            for ref in refs:
+                blockers[ref] = [*blockers.get(ref, ()), *reasons]
+        self.parts.append(replace(part, blockers=blockers))
+        if part.lost_in_tool:
+            self.lost_in_tool[tool] = part.lost_in_tool
 
 
 @dataclass(frozen=True)
@@ -228,6 +281,11 @@ class World:
         """`server` as `tool` would give it back; None when it cannot hold it."""
         return self.adapters[tool].normalize_mcp({server.name: server}, self.env).get(server.name)
 
+    def look_at(self, tool: str, plan: Plan) -> World:
+        """The same look with `tool` as the selected tool. `plan` is that of a plain `sync`."""
+        seen = observe(self.env, [self.views[tool]], plan, unfinished=False)
+        return replace(self, tool=tool, items={item.ref: item for item in seen.items})
+
     # -- what can be chosen --------------------------------------------------------------------
 
     def finding(self, record: Record) -> Finding:
@@ -250,7 +308,7 @@ class World:
         file = self.shown(self.skill_folder(record.tool) / record.ref.key) if is_skill else ""
         link = None
         if is_text:
-            link = self._link(record.tool)
+            link = self.link_of_file(record.tool)
         elif is_skill:
             link = self._skill_link(record.tool, record.ref.key)
         return Finding(
@@ -323,7 +381,7 @@ class World:
         path = self.adapters[tool].paths(self.env, Scope.GLOBAL).instructions
         return report.shown_path(mask_home(str(path), self.env))
 
-    def _link(self, tool: str) -> Link | None:
+    def link_of_file(self, tool: str) -> Link | None:
         """Which other files a write to the instructions file of `tool` reaches: it can be a link,
         or be in a linked folder, and other tools can have the same file."""
         files = {
@@ -414,7 +472,7 @@ class World:
         folder = fsops.entry_key(os.path.realpath(self.env.config_dir)) + os.sep
         if fsops.entry_key(os.path.realpath(file)).startswith(folder):
             return [resolve.INTO_SHARED.format(file=self.file_of(self.tool))]
-        link, found = self._link(self.tool), []
+        link, found = self.link_of_file(self.tool), []
         wanted = desired_for(source, self.tool).instructions
         for tool, label in () if link is None else link.readers:
             if tool in self.views and desired_for(source, tool).instructions != wanted:
@@ -715,23 +773,16 @@ class World:
         decisions: Mapping[ItemRef, Decision],
         desired: Mapping[str, DesiredState],
         wishes: _Wishes,
+        others: Sequence[tuple[World, Mapping[ItemRef, bool]]] = (),
     ) -> _Planned:
-        """The entries of the selected tool. One entry can be the skill of two tools, so the plan is
-        merged with what all active tools want there (docs/decisions/0027)."""
-        approved = wishes.skills
-        items = {ref: self.items[ref] for ref in decisions}
-        shown = {ref: Observation(item.member, item.view) for ref, item in items.items()}
-        wanted = {skill.name: skill for skill in desired[self.tool].skills}
-        if any(there and ref.key not in wanted for ref, there in approved.items()):
-            raise PlanError(f"the shared config changed; {preflight.AGAIN}")
-        plan = plan_items(
-            self.env,
-            self.adapter,
-            Kind.SKILLS,
-            DesiredState(skills=tuple(wanted[r.key] for r, there in approved.items() if there)),
-            [ref.key for ref in approved],
-            shown,
-        )
+        """The entries of the selected tool, and of the `others` in the scope. One entry can be the
+        skill of two tools, so all of them are merged at once, with what all active tools want
+        there (docs/decisions/0027)."""
+        plans = [self._entry_plan(wishes.skills, decisions, desired[self.tool])]
+        plans += [world._entry_plan(there, there, desired[world.tool]) for world, there in others]
+        approved = dict(wishes.skills)
+        for _world, there in others:
+            approved.update(there)
         # only those at the names in question: each one costs a look at the disk
         names = {_folded(ref.key) for ref in approved}
         active = [view.adapter for view in self.views.values()]
@@ -740,7 +791,12 @@ class World:
             for want in link_consumers(self.env, active, desired)
             if _folded(want.link.name) in names
         ]
-        plan = replace(plan, ops=merge_links(plan.ops, consumers, plan.owned, {}))
+        ops = [op for plan in plans for op in plan.ops]
+        plan = replace(
+            plans[0],
+            ops=merge_links(ops, consumers, plans[0].owned, {}),
+            observed={ref: found for one in plans for ref, found in one.observed.items()},
+        )
         blockers = _in_the_way(plan, approved)
         for ref in wishes.grants:
             if ref.kind is Kind.SKILLS and (reason := self._used_elsewhere(ref, consumers, plan)):
@@ -750,6 +806,26 @@ class World:
                 blockers[None] = [resolve.SKILL_INTO_SHARED.format(path=self.shown(op.path))]
         kept = {ref for op in plan.ops if isinstance(op, Transfer) for ref in op.releases}
         return _Planned(plan, blockers, settled=tuple(r for r in approved if r not in kept))
+
+    def _entry_plan(
+        self,
+        approved: Mapping[ItemRef, bool],
+        refs: Iterable[ItemRef],
+        desired: DesiredState,
+    ) -> Plan:
+        """The plan of the adapter of this tool alone for its entries; `refs` were shown."""
+        shown = {ref: Observation(self.items[ref].member, self.items[ref].view) for ref in refs}
+        wanted = {skill.name: skill for skill in desired.skills}
+        if any(there and ref.key not in wanted for ref, there in approved.items()):
+            raise PlanError(f"the shared config changed; {preflight.AGAIN}")
+        return plan_items(
+            self.env,
+            self.adapter,
+            Kind.SKILLS,
+            DesiredState(skills=tuple(wanted[r.key] for r, there in approved.items() if there)),
+            [ref.key for ref in approved],
+            shown,
+        )
 
     def _used_elsewhere(
         self, ref: ItemRef, consumers: Sequence[WantedLink], plan: Plan
@@ -774,9 +850,12 @@ class World:
             )
         return None
 
-    def skill_notes(self, ref: ItemRef, decision: Decision, plan: Plan) -> tuple[str, ...]:
+    def skill_notes(
+        self, ref: ItemRef, decision: Decision, plan: Plan, now: Collection[str] = ()
+    ) -> tuple[str, ...]:
         """What a person must know besides the change: who else reads the entry, and that an
-        import leaves the folder of the tool as it is."""
+        import leaves the folder of the tool as it is. `now` are the other tools that change in
+        this run: they are not said to get the skill later."""
         entry = self.skill_folder(ref.tool) / ref.key
         if decision.choice is Choice.IMPORT:
             folder = self.skill_source(ref, self._member(ref))
@@ -789,6 +868,8 @@ class World:
         readers = self._readers(ref.tool, ref.key)
         removals = [op for op in plan.executable if isinstance(op, LinkOp) and ref in op.releases]
         writes = [op for op in plan.executable if isinstance(op, LinkOp) and ref in op.claims]
+        if not removals:
+            readers = tuple(one for one in readers if one[0] not in now)
         if not readers or not (removals or writes):
             return ()
         text = resolve.SAME_ENTRY_LOSE if removals else resolve.SAME_ENTRY_GET
@@ -797,10 +878,16 @@ class World:
 
     # -- the plan ------------------------------------------------------------------------------
 
-    def batch(self, decisions: Mapping[ItemRef, Decision], *, scan: bool = True) -> Batch:
+    def batch(
+        self,
+        decisions: Mapping[ItemRef, Decision],
+        *,
+        scan: bool = True,
+        spread: Spread = _NO_SPREAD,
+    ) -> Batch:
         """The plan for `decisions`. `PlanError` when an item is not as it was shown. Without
         `scan` no file of a skill is opened and nothing of it is planned: that only tells whether
-        an `import` can be offered."""
+        an `import` can be offered. `spread` adds the other tools that get the same items."""
         wishes = _Wishes()
         for ref, decision in decisions.items():
             if ref.kind is Kind.SKILLS:
@@ -814,7 +901,7 @@ class World:
                 decisions, _frozen(wishes.blockers), refused_content=wishes.refused_content
             )
         return replace(
-            self._planned(decisions, wishes),
+            self._planned(decisions, wishes, spread),
             origins=wishes.origins,
             stays_behind=wishes.stays_behind,
             secret_warnings=wishes.warnings,
@@ -866,8 +953,11 @@ class World:
             return self.items[ref].member
         return self.adapters[ref.tool].raw_member(self.env, Scope.GLOBAL, ref.kind, ref.key)
 
-    def _planned(self, decisions: Mapping[ItemRef, Decision], wishes: _Wishes) -> Batch:
-        """One plan for all decisions: the shared config first, then the tool, kind by kind."""
+    def _planned(
+        self, decisions: Mapping[ItemRef, Decision], wishes: _Wishes, spread: Spread
+    ) -> Batch:
+        """One plan for all decisions: the shared config first, then the tool, kind by kind, and
+        after it the other tools of `spread`."""
         mcp = {ref: d for ref, d in decisions.items() if ref.kind is Kind.MCP}
         texts = {ref: d for ref, d in decisions.items() if ref.kind is Kind.INSTRUCTIONS}
         skills = {ref: d for ref, d in decisions.items() if ref.kind is Kind.SKILLS}
@@ -915,22 +1005,31 @@ class World:
             self._plan_text(ref, decision, desired[self.tool], wishes)
             for ref, decision in texts.items()
         ]
+        lost_in_tool = {}
         if mcp:
-            parts.append(self._plan_mcp(mcp, desired[self.tool], wishes))
+            part = self._plan_mcp(mcp, desired[self.tool], wishes.approved, wishes.adopt)
+            parts.append(part)
+            if part.lost_in_tool:
+                lost_in_tool[self.tool] = part.lost_in_tool
+        widened = self._widened(decisions, source, desired, spread)
+        parts += widened.parts
+        lost_in_tool.update(widened.lost_in_tool)
         if skills:
-            parts.append(self._plan_skills(skills, desired, wishes))
+            parts.append(self._plan_skills(skills, desired, wishes, widened.skills))
+        self._still_shown(spread)
         blockers: dict[ItemRef | None, list[str]] = {}
         for part in parts:
             for ref, reasons in part.blockers.items():
                 blockers.setdefault(ref, []).extend(reasons)
         if not blockers:
             written = [*(edit.op for edit in edits if edit.op is not None), *copies]
+            observed = {ref: found for part in parts for ref, found in part.plan.observed.items()}
+            for ref, item in spread.shown.items():
+                observed[ref] = Observation(item.member, item.view)
             plan = replace(
-                parts[0].plan,
+                parts[0].plan if parts else self._no_op_plan(),
                 ops=[*written, *(op for part in parts for op in part.plan.ops)],
-                observed={
-                    ref: found for part in parts for ref, found in part.plan.observed.items()
-                },
+                observed=observed,
             )
             try:
                 plan = preflight.finalize(self.env, plan)
@@ -939,7 +1038,8 @@ class World:
         if blockers:
             return Batch(decisions, _frozen(blockers))
         removals = {ref: op for op in plan.executable for ref in op.releases}
-        adopt = (*(r for part in parts for r in part.adopt),)
+        adopt = (*(r for part in parts for r in part.adopt), *widened.adopt)
+        disown = (*wishes.disown, *widened.disown)
         text_edit = next((edit for edit in edits if edit.content is not None), None)
         return Batch(
             decisions,
@@ -947,17 +1047,18 @@ class World:
             plan=plan,
             source=source,
             adopt=adopt,
-            disown=tuple(wishes.disown),
+            disown=disown,
             grants=tuple(
                 DeleteAuthority(
                     ref, fingerprint(self.items[ref].member), preflight.place(removals[ref])
                 )
                 for ref in wishes.grants
             ),
-            settled=(*(r for part in parts for r in part.settled), *adopt, *wishes.disown),
+            settled=(*(r for part in parts for r in part.settled), *adopt, *disown),
             stored={ref: pair for part in parts for ref, pair in part.stored.items()},
+            spread_shown={ref: item.member for ref, item in spread.shown.items()},
             lost_comments=tuple(c for edit in edits for c in edit.lost_comments),
-            lost_in_tool=tuple(c for part in parts for c in part.lost_in_tool),
+            lost_in_tool=lost_in_tool,
             source_text=None if text_edit is None else text_edit.content,
             source_warnings=() if text_edit is None else text_edit.warnings,
         )
@@ -966,9 +1067,12 @@ class World:
         self,
         decisions: Mapping[ItemRef, Decision],
         desired: DesiredState,
-        wishes: _Wishes,
+        approved: Mapping[ItemRef, bool],
+        adopt: Sequence[ItemRef],
     ) -> _Planned:
-        servers, approved = desired.mcp, wishes.approved
+        """The servers of this tool. `approved` are those that may be written, and whether each
+        must be there then; `adopt` are in the tool already."""
+        servers = desired.mcp
         # the version of another tool can be the one that this tool holds already, as far as it can
         same = [
             ref
@@ -1003,7 +1107,7 @@ class World:
         return _Planned(
             plan,
             blockers,
-            adopt=(*wishes.adopt, *same),
+            adopt=(*adopt, *same),
             settled=tuple(approved),
             stored=stored,
             lost_in_tool=() if blockers else _lost_in_files(plan),
@@ -1011,29 +1115,260 @@ class World:
 
     # -- the other tools -----------------------------------------------------------------------
 
+    def consumers(self, batch: Batch, plan: Plan) -> Spread:
+        """Which other tools can get the items of `batch` in the same run (docs/decisions/0039).
+
+        A tool gets an item only when a plain `sync` of it would change it after this run, so
+        nothing is taken over and no edit is replaced. `plan` is that of a plain `sync` now.
+        """
+        refs = [ref for ref, decision in batch.decisions.items() if _spreads(ref, decision)]
+        if not refs or not self.others:
+            return Spread()
+        worlds = {tool: self.look_at(tool, plan) for tool in self.others}
+        unread = {
+            tool: {problem.kind for problem in self.views[tool].reading.problems}
+            for tool in worlds
+        }
+        # read before the plan below: what changes from here on is noticed (`_still_shown`)
+        seen = {
+            theirs: world._seen(theirs)
+            for tool, world in worlds.items()
+            for theirs in (replace(ref, tool=tool) for ref in refs)
+            if theirs.kind not in unread[tool]
+        }
+        desired, after = self._after_plan(batch)
+        after = preflight.show_refusals(self.env, _one_edit(after))
+        offered: dict[str, list[ItemRef]] = {}
+        refused: dict[str, list[tuple[ItemRef, str]]] = {}
+        advised: set[str] = set()
+        shown: dict[ItemRef, Item] = {}
+        for tool, world in worlds.items():
+            for ref in refs:
+                theirs = replace(ref, tool=tool)
+                if theirs.kind in unread[tool]:
+                    reason = f"its {ref.kind.value} cannot be read"
+                    refused.setdefault(tool, []).append((ref, reason))
+                    continue
+                world = replace(world, items={**world.items, theirs: seen[theirs]})
+                wanted = desired[tool].items(ref.kind).get(ref.key)
+                is_offered, reason = world._verdict(
+                    theirs, batch.decisions[ref], wanted, after, batch.source, self.tool
+                )
+                if is_offered:
+                    offered.setdefault(tool, []).append(ref)
+                    shown[theirs] = seen[theirs]
+                elif reason:
+                    refused.setdefault(tool, []).append((ref, reason))
+                    if any(conflict_ref(c) == theirs for c in after.conflicts):
+                        advised.add(tool)
+        return Spread(
+            {tool: tuple(found) for tool, found in offered.items()},
+            {tool: tuple(found) for tool, found in refused.items()},
+            shown,
+            spreadable=len(refs),
+            advised=frozenset(advised),
+        )
+
+    def _seen(self, ref: ItemRef) -> Item:
+        """The item of this tool now; also one that nothing knows about yet."""
+        if ref in self.items:
+            return self.items[ref]
+        member = self._member(ref)
+        view = self.adapter.owned_view(
+            self.env, Scope.GLOBAL, ref.kind, ref.key, member=member, desired=None
+        )
+        return Item(ref, member, view, owned=False)
+
+    def _verdict(
+        self,
+        ref: ItemRef,
+        decision: Decision,
+        wanted: ItemValue | None,
+        after: Plan,
+        source: SourceConfig,
+        selected: str,
+    ) -> tuple[bool, str | None]:
+        """`(can this tool get the item in this run, why not)`. No reason: nothing is to be done
+        there. `after` is the plan of a plain `sync` of the other tools once the run is over."""
+        item = self.items[ref]
+        if item.member is UNKNOWN:
+            return False, CANNOT_READ
+        if decision.choice is Choice.REMOVE_SHARED and item.owned and item.member is None:
+            return True, None  # only the record changes: no `sync` has anything to do there
+        adopts = decision.origin == self.tool  # the version of this tool: nothing is written
+        refusals = [c.reason for c in after.conflicts if conflict_ref(c) == ref]
+        if refusals:
+            return False, "; ".join(refusals)
+        claiming = [op for op in after.executable if ref in (*op.claims, *op.releases)]
+        if adopts and wanted is None:
+            return False, None
+        if not adopts and not claiming:
+            effect = self._later_effect(after, ref, wanted)
+            return False, effect and resolve.SPREAD_AS_SYNC.format(effect=effect)
+        if ref.kind is Kind.INSTRUCTIONS:
+            if problems := self._file_problems(source):
+                return False, "; ".join(problems)
+            mine, theirs = self._instructions_file(self.tool), self._instructions_file(selected)
+            if not adopts and fsops.same_target(mine, theirs):
+                label = self.adapters[selected].label
+                return False, resolve.SAME_FILE_IN_SCOPE.format(label=label)
+        elif ref.kind is Kind.SKILLS:
+            entry = self.skill_folder(self.tool) / ref.key
+            files = [op.path for op in claiming if isinstance(op, EditFile)]
+            if _inside(entry.parent, self.env.config_dir) or any(
+                _inside(file, self.env.config_dir) for file in files
+            ):
+                return False, resolve.SKILL_INTO_SHARED.format(path=self.shown(entry))
+        return True, None
+
+    def _widened(
+        self,
+        decisions: Mapping[ItemRef, Decision],
+        source: SourceConfig,
+        desired: Mapping[str, DesiredState],
+        spread: Spread,
+    ) -> _Widened:
+        """What the tools of `spread` bring into the plan. Each tool is planned by its own adapter,
+        for its approved items alone; the skills are planned with those of the selected tool."""
+        found = _Widened()
+        texts: list[tuple[Path, int, ItemRef]] = []  # the files with instructions so far
+        for tool, chosen in spread.offered.items():
+            world = replace(self, tool=tool, items=spread.shown)
+            mcp: dict[ItemRef, Decision] = {}
+            skills: dict[ItemRef, bool] = {}
+            for ref in chosen:
+                theirs, decision = replace(ref, tool=tool), decisions[ref]
+                if decision.origin == tool:
+                    found.adopt.append(theirs)  # it holds the new shared version already
+                elif (
+                    decision.choice is Choice.REMOVE_SHARED and spread.shown[theirs].member is None
+                ):
+                    found.disown.append(theirs)
+                elif theirs.kind is Kind.MCP:
+                    mcp[theirs] = decision
+                elif theirs.kind is Kind.SKILLS:
+                    skills[theirs] = True
+                else:
+                    world._widen_text(theirs, decision, source, desired[tool], texts, found)
+            if mcp:
+                approved = {ref: ref.key in desired[tool].mcp for ref in mcp}
+                part = world._plan_mcp(mcp, desired[tool], approved, ())
+                found.add(tool, part, mcp)
+            if skills:
+                found.skills.append((world, skills))
+        return found
+
+    def _widen_text(
+        self,
+        ref: ItemRef,
+        decision: Decision,
+        source: SourceConfig,
+        desired: DesiredState,
+        texts: list[tuple[Path, int, ItemRef]],
+        found: _Widened,
+    ) -> None:
+        """The instructions of this tool. A file that another tool of the scope has too is written
+        once, and that write counts for both: they need the same text (`_file_problems`)."""
+        if problems := self._file_problems(source):
+            found.parts.append(_Planned(Plan(), {ref: problems}))
+            return
+        file = self._instructions_file(self.tool)
+        for other, number, first in texts:
+            if fsops.same_target(file, other):
+                part = found.parts[number]
+                if first not in part.stored:  # the file holds the text already: nothing to write
+                    found.parts[number] = replace(part, adopt=(*part.adopt, ref))
+                    return
+                ops = [_claiming(op, first, ref) for op in part.plan.ops]
+                found.parts[number] = replace(
+                    part,
+                    plan=replace(part.plan, ops=ops),
+                    settled=(*part.settled, ref),
+                    stored={**part.stored, ref: part.stored[first]},
+                )
+                return
+        part = self._plan_text(ref, Decision(decision.choice), desired, _Wishes())
+        found.add(self.tool, part, [ref])
+        if not part.blockers:
+            texts.append((file, len(found.parts) - 1, ref))
+
+    def _no_op_plan(self) -> Plan:
+        """A plan with no step, which still knows the ledger: a run can change records alone."""
+        tables = journal.tables(self.env.state_dir)
+        return Plan(owned=frozenset(tables[journal.OWNED]), baselines=tables[journal.BASELINE])
+
+    def _still_shown(self, spread: Spread) -> None:
+        """`PlanError` when an item of another tool changed since that tool was offered.
+        `plan_items` passes the approved items as owned, so an entry made meanwhile must be noticed
+        here."""
+        for ref, item in spread.shown.items():
+            now = self.adapters[ref.tool].raw_member(self.env, Scope.GLOBAL, ref.kind, ref.key)
+            if now != item.member:
+                raise PlanError(
+                    f"an item of {ref.tool} changed since it was shown; {preflight.AGAIN}"
+                )
+
+    @cached_property
+    def _oracles(self) -> dict[tuple, tuple[Mapping[str, DesiredState], Plan]]:
+        return {}
+
+    def _after_plan(self, batch: Batch) -> tuple[Mapping[str, DesiredState], Plan]:
+        """What the shared config wants after `batch`, and what a plain `sync` of the other tools
+        would plan for the kinds of the chosen items then. Only looked at: nothing of it runs."""
+        key = tuple(
+            sorted(
+                (ref.tool, ref.kind.value, ref.key, d.choice.value, d.origin or "")
+                for ref, d in batch.decisions.items()
+            )
+        )
+        if key not in self._oracles:
+            desired = desired_all(batch.source or self.source, list(self.views))
+            if batch.imports:
+                desired = self._as_copied(desired, batch)
+            plan = build_plan(
+                self.env,
+                [self.adapters[tool] for tool in self.others],
+                desired,
+                kinds={ref.kind for ref in batch.decisions},
+                consumers=[view.adapter for view in self.views.values()],
+            )
+            self._oracles[key] = desired, plan
+        return self._oracles[key]
+
     def later(self, batch: Batch) -> list[tuple[str, ItemRef, str]]:
         """`(tool, item, what the next sync does there)` for the shared items that change."""
         changed = [r for r, d in batch.decisions.items() if d.choice in resolve.WRITES_SOURCE]
         if not changed or not self.others:
             return []
-        adapters = [self.adapters[tool] for tool in self.others]
-        desired = desired_all(batch.source, self.others)
-        if batch.imports:
-            desired = self._as_copied(desired, batch)
-        kinds = {ref.kind for ref in changed}
-        plan = preflight.show_refusals(
-            self.env, build_plan(self.env, adapters, desired, kinds=kinds)
-        )
+        desired, plan = self._after_plan(batch)
+        plan = preflight.show_refusals(self.env, plan)
         lines = []
         for tool in self.others:
             for ref in changed:
+                theirs = replace(ref, tool=tool)
+                if theirs in batch.spread_shown or self._written_with(theirs, batch):
+                    continue
                 wanted = desired[tool].items(ref.kind).get(ref.key)
-                effect = self._later_effect(plan, replace(ref, tool=tool), wanted)
+                effect = self._later_effect(plan, theirs, wanted)
                 if not effect and ref.kind is Kind.SKILLS and wanted is None:
                     effect = self._seen_through(plan, tool, ref.key)
                 if effect:
                     lines.append((tool, ref, effect))
         return lines
+
+    def _written_with(self, ref: ItemRef, batch: Batch) -> bool:
+        """Is the file with the instructions of `ref` written for a tool of the scope?"""
+        if ref.kind is not Kind.INSTRUCTIONS:
+            return False
+        file = self._instructions_file(ref.tool)
+        return any(
+            fsops.same_target(file, self._instructions_file(one.tool))
+            for one in batch.spread_shown
+            if one.kind is Kind.INSTRUCTIONS
+        )
+
+    def _instructions_file(self, tool: str) -> Path:
+        return self.adapters[tool].paths(self.env, Scope.GLOBAL).instructions
 
     def _as_copied(
         self, desired: Mapping[str, DesiredState], batch: Batch
@@ -1156,7 +1491,7 @@ class World:
         if _shared_parts(now) != _shared_parts(self.source) or now.tools != self.source.tools:
             raise PlanError(f"the shared config changed; {preflight.AGAIN}")
         try:
-            for ref, shown in batch.origins.items():
+            for ref, shown in (*batch.origins.items(), *batch.spread_shown.items()):
                 is_same = observer.member(ref) == shown
                 if is_same and ref.kind is Kind.MCP:  # the reader ignores some edits
                     found = self.adapters[ref.tool].read_mcp(self.env, Scope.GLOBAL)
@@ -1206,6 +1541,38 @@ class World:
             if not observer.view(ref, observer.member(ref), wanted).agrees:
                 raise StaleError(f"an item of {ref.tool} is not as it was shown")
         return wanted_items([self.adapters[tool] for tool in self.views], desired)
+
+
+def _spreads(ref: ItemRef, decision: Decision) -> bool:
+    """Can this choice reach other tools in the same run (docs/decisions/0039)? An imported skill
+    gets to them with the next `sync`, and `delete-local` is about one tool."""
+    if decision.choice is Choice.DELETE_LOCAL:
+        return False
+    return ref.kind is not Kind.SKILLS or decision.choice is not Choice.IMPORT
+
+
+def _claiming(op: Op, first: ItemRef, also: ItemRef) -> Op:
+    """`op`, which claims `also` too when it claims `first`."""
+    if isinstance(op, EditFile) and first in op.claims:
+        return replace(op, claims=(*op.claims, also))
+    return op
+
+
+def _one_edit(plan: Plan) -> Plan:
+    """`plan` with one edit for an instructions file that two tools have. As two edits both would be
+    refused, although the file needs to be written once only."""
+    ops: list = []
+    files: list[tuple[Path, int]] = []
+    for op in plan.ops:
+        claims = op.claims if isinstance(op, EditFile) else ()
+        if claims and all(ref.kind is Kind.INSTRUCTIONS for ref in claims):
+            at = next((n for path, n in files if fsops.same_target(path, op.path)), None)
+            if at is not None:
+                ops[at] = replace(ops[at], claims=(*ops[at].claims, *claims))
+                continue
+            files.append((op.path, len(ops)))
+        ops.append(op)
+    return replace(plan, ops=ops)
 
 
 def _why_not(notes: Iterable[ImportNote]) -> str:

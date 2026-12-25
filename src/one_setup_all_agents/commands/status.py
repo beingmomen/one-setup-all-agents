@@ -27,7 +27,7 @@ from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
 from ._decide import World
-from ._drift import details, drift_records, observe, tool_views
+from ._drift import details, drift_records, tool_views
 
 #: One row of `changes`, with its details when they were asked for.
 Row = tuple[Record, report.Details | None]
@@ -146,9 +146,7 @@ def _checked(record: Record, world: World, plan: Plan, seen_in: dict[str, World]
         return record
     try:
         if record.tool not in seen_in:
-            seen = observe(world.env, [world.views[record.tool]], plan, unfinished=False)
-            items = {item.ref: item for item in seen.items}
-            seen_in[record.tool] = replace(world, tool=record.tool, items=items)
+            seen_in[record.tool] = world.look_at(record.tool, plan)
         return seen_in[record.tool].finding(record).record
     except (EngineError, SourceError, ConfigUnreadable, OSError, UnicodeError, RecursionError):
         return replace(record, recommendation=Recommendation.INSPECT)  # `resolve` would stop too

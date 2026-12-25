@@ -18,6 +18,7 @@ from one_setup_all_agents.config_source import MCP_NAME, entry_fields, load_sour
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.detect import ProbeResult
 from one_setup_all_agents.drift.model import item_id
+from one_setup_all_agents.drift.resolve import SPREAD_QUESTION
 from one_setup_all_agents.engine import journal
 from one_setup_all_agents.model import ItemRef, Kind, Scope
 from status_support import TOOLS
@@ -30,18 +31,29 @@ SECRET = "ghp_" + "Ab1" * 12
 
 class ResolveCase(BaselineCase):
     """`answers` are what the person types: a string, an exception to raise, or a function that does
-    something first and returns the string."""
+    something first and returns the string. The question about other tools is answered from
+    `spread`, one of the same for each time it is asked."""
 
-    def resolve(self, tool: str, *flags: str, answers=()) -> tuple[int, str, str]:
-        """A run in a terminal. The answers must be exactly as many as the command asks for."""
+    def resolve(
+        self, tool: str, *flags: str, answers=(), spread=("",)
+    ) -> tuple[int, str, str]:
+        """A run in a terminal. The answers must be exactly as many as the command asks for; the
+        question about other tools is not one of them, and `spread` of it need not be asked."""
         out, err = io.StringIO(), io.StringIO()
-        left = list(answers)
+        left, scopes, seen, asked = list(answers), list(spread), [0], []
 
         def read_line(prompt: str) -> str:
+            shown, seen[0] = out.getvalue()[seen[0] :], len(out.getvalue())
             out.write(prompt)
-            if not left:
+            if SPREAD_QUESTION in shown:
+                asked.append(shown)
+                if len(asked) > len(spread) + len(TOOLS):
+                    raise AssertionError(f"the same question again and again: {shown}")
+                answer = scopes.pop(0) if len(scopes) > 1 else scopes[0]
+            elif not left:
                 raise AssertionError(f"one question too many: {out.getvalue()}")
-            answer = left.pop(0)
+            else:
+                answer = left.pop(0)
             if callable(answer) and not isinstance(answer, type):
                 answer = answer()
             if isinstance(answer, type):

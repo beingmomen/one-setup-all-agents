@@ -62,6 +62,17 @@ _SKILL_MEANING = {
 }
 HIDDEN_VALUE = "the change is inside a value that is hidden here"
 WARNING_LINES = 20  # enough to look at; the rest are counted
+#: Heads the change of another tool that the run changes too.
+ALSO_NOW = "also now in {label}:"
+LOOKS_AFTER = (
+    "From now on all-agents looks after it in {label}: `sync` keeps it equal to the shared config."
+)
+GIVEN_UP = "{label} has it no more, so all-agents stops looking after it there."
+#: For a tool that holds the new shared version already.
+RECORD_ONLY = (
+    "Nothing in {label} is written: it has this version already, and only the record of all-agents "
+    "changes."
+)
 _REMOVES = "remove it from {tool}, because the shared config does not have it for this tool"
 _REMOVES_OLD = "remove it from {tool}, because {tool} cannot hold the shared version"
 
@@ -126,7 +137,7 @@ def finding_lines(
     if record.ref is not None:
         lines.append(f"  id: {item_id(record.ref)}")
     lines += [f"  file: {printable(path)}" for path in details.paths]
-    lines += [f"  {text}" for text in _link_lines(finding.link, record.kind)]
+    lines += [f"  {text}" for text in link_lines(finding.link, record.kind)]
     lines += [f"  | {printable(line)}" for line in details.diff]
     if finding.choices and with_choices:
         lines.append("  you can choose:")
@@ -142,7 +153,7 @@ def finding_lines(
     return lines
 
 
-def _link_lines(link: Link | None, kind: Kind, *, is_effect: bool = False) -> list[str]:
+def link_lines(link: Link | None, kind: Kind, *, is_effect: bool = False) -> list[str]:
     """What else a write reaches. For the preview of a skill, the changes and the notes name
     the link itself and the other readers already."""
     if link is None:
@@ -245,6 +256,8 @@ class ItemEffect:
     tool_words: tuple[str, ...] = ()  # the same for the tool
     notes: tuple[str, ...] = ()
     kept_by: tuple[str, ...] = ()  # who still uses a skill entry that only stops counting
+    #: `(name, lines)` of each other tool that the run changes too.
+    also: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def _text_outcome(effect: ItemEffect, origin: str, label: str) -> str:
@@ -297,10 +310,7 @@ def _outcome(effect: ItemEffect, labels: Mapping[str, str], label: str) -> str:
         if effect.in_tool:
             return f"it is removed from the shared config and from {label}."
         if effect.is_given_up:
-            return (
-                f"it is removed from the shared config. {label} has it no more, so all-agents "
-                "stops looking after it there."
-            )
+            return f"it is removed from the shared config. {GIVEN_UP.format(label=label)}"
         return f"it is removed from the shared config. {label} is not changed."
     verb = "is added to" if choice is Choice.IMPORT else "replaces the one in"
     text = f"the version of {origin} {verb} the shared config."
@@ -315,13 +325,10 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
     # an imported skill is not claimed: the folder of the tool stays as it is
     is_copy = record.kind is Kind.SKILLS and choice is Choice.IMPORT
     if not record.owned and not leaves and not is_copy:
-        lines.append(
-            f"  From now on all-agents looks after it in {label}: `sync` keeps it equal to the "
-            "shared config."
-        )
+        lines.append(f"  {LOOKS_AFTER.format(label=label)}")
     lines += [f"  {printable(note)}" for note in effect.notes]
     if effect.in_tool or effect.tool_words:  # the file is written
-        links = _link_lines(effect.finding.link, record.kind, is_effect=True)
+        links = link_lines(effect.finding.link, record.kind, is_effect=True)
         lines += [f"  {text}" for text in links]
     changes = (
         ("shared config", effect.in_source, effect.source_words),
@@ -332,6 +339,9 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
             lines.append(f"  change in {heading}:")
             lines += [f"  | {printable(line)}" for line in diff]
             lines += [f"  {printable(word)}" for word in words]
+    for other, changed in effect.also:
+        lines.append(f"  {ALSO_NOW.format(label=other)}")
+        lines += [f"    {printable(line)}" for line in changed]
     lines += _behind_lines(effect.stays_behind, labels.get(effect.decision.origin or "", label))
     if effect.later:
         lines.append("  other tools:")
@@ -342,14 +352,14 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
 def preview_lines(
     effects: Sequence[ItemEffect],
     steps: Sequence[str],
-    gaps: Sequence[str],
+    gaps: Sequence[tuple[str, str]],  # `(tool, what it cannot store)`
     labels: Mapping[str, str],
     label: str,
 ) -> list[str]:
     lines = ["", "This is what will happen:", ""]
     for effect in effects:
         lines += [*effect_lines(effect, labels, label), ""]
-    lines += [f"{label} cannot store everything: {_reason(gap)}" for gap in gaps]
+    lines += [f"{labels[tool]} cannot store everything: {_reason(gap)}" for tool, gap in gaps]
     lines.append("Files and commands, in this order:")
     lines += [f"  {step}" for step in steps]
     return lines
