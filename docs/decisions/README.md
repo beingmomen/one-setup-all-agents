@@ -35,3 +35,4 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0035](0035-junctions-and-safe-restore.md) | Junctions without a target, and a restore that never loses the current entry | Accepted |
 | [0036](0036-windows-state-directory-acl.md) | Private permissions for the state directory on Windows | Accepted |
 | [0037](0037-stored-item-keys.md) | `status` lists stored items that the readers skip | Accepted |
+| [0038](0038-plain-manifest-entry-is-a-link.md) | A plain manifest entry counts as a skill link | Accepted |

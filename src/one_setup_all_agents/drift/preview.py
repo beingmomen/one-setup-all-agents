@@ -20,6 +20,9 @@ from .resolve import (
     NO_DELETE,
     SAME_FILE,
     SECRET_WARNING,
+    SKILL_LINK,
+    SKILL_NO_PROMOTE,
+    SKILL_SAME,
     TAKES_LOCAL,
     Choice,
     Decision,
@@ -27,6 +30,7 @@ from .resolve import (
     Link,
     SecretWarning,
     Shared,
+    about_tools,
     form_changes,
 )
 
@@ -49,6 +53,13 @@ _TEXT_MEANING = {
     Choice.PROMOTE: "make the version of {tool} the shared instructions, for all tools",
 }
 _TEXT_WRITES = "write the shared instructions into {tool}"
+#: The same for a skill, which is a folder.
+_SKILL_MEANING = {
+    Choice.INSTALL: "link the shared skill into {tool}",
+    Choice.IMPORT: "copy it into the shared config, for all tools; {tool} keeps its own folder",
+    Choice.APPLY_SHARED: "point {tool} at the shared skill again",
+    Choice.DELETE_LOCAL: "remove it from {tool}",
+}
 HIDDEN_VALUE = "the change is inside a value that is hidden here"
 WARNING_LINES = 20  # enough to look at; the rest are counted
 _REMOVES = "remove it from {tool}, because the shared config does not have it for this tool"
@@ -57,7 +68,9 @@ _REMOVES_OLD = "remove it from {tool}, because {tool} cannot hold the shared ver
 
 def meaning(choice: Choice, finding: Finding, label: str) -> str:
     text = MEANING[choice]
-    if finding.record.kind is Kind.INSTRUCTIONS:
+    if finding.record.kind is Kind.SKILLS:
+        text = _SKILL_MEANING.get(choice, text)
+    elif finding.record.kind is Kind.INSTRUCTIONS:
         text = _TEXT_MEANING.get(choice, text)
         if choice is Choice.APPLY_SHARED and finding.record.state is State.SHARED_ONLY:
             text = _TEXT_WRITES
@@ -113,7 +126,7 @@ def finding_lines(
     if record.ref is not None:
         lines.append(f"  id: {item_id(record.ref)}")
     lines += [f"  file: {printable(path)}" for path in details.paths]
-    lines += [f"  {text}" for text in _link_lines(finding.link)]
+    lines += [f"  {text}" for text in _link_lines(finding.link, record.kind)]
     lines += [f"  | {printable(line)}" for line in details.diff]
     if finding.choices and with_choices:
         lines.append("  you can choose:")
@@ -124,15 +137,24 @@ def finding_lines(
     lines += [f"  not possible here: {_reason(reason)}" for reason in finding.blockers]
     if record.kind is Kind.INSTRUCTIONS:
         lines.append(f"  {NO_DELETE}")
+    elif record.kind is Kind.SKILLS:
+        lines.append(f"  {SKILL_NO_PROMOTE}")
     return lines
 
 
-def _link_lines(link: Link | None) -> list[str]:
+def _link_lines(link: Link | None, kind: Kind, *, is_effect: bool = False) -> list[str]:
+    """What else a write reaches. For the preview of a skill, the changes and the notes name
+    the link itself and the other readers already."""
     if link is None:
         return []
-    lines = [] if link.real is None else [LINKED.format(file=link.file, real=link.real)]
-    if link.readers:
-        lines.append(SAME_FILE.format(tools=", ".join(label for _tool, label in link.readers)))
+    lines = []
+    if link.real is not None and not (is_effect and link.is_entry):
+        words = SKILL_LINK if link.is_entry else LINKED
+        lines.append(words.format(file=link.file, real=link.real))
+    if link.readers and not (is_effect and kind is Kind.SKILLS):
+        tools = ", ".join(label for _tool, label in link.readers)
+        words = SKILL_SAME if kind is Kind.SKILLS else SAME_FILE
+        lines.append(words.format(tools=tools))
     return [printable(line) for line in lines]
 
 
@@ -222,6 +244,7 @@ class ItemEffect:
     source_words: tuple[str, ...] = ()  # changes of the shared config that no diff line shows
     tool_words: tuple[str, ...] = ()  # the same for the tool
     notes: tuple[str, ...] = ()
+    kept_by: tuple[str, ...] = ()  # who still uses a skill entry that only stops counting
 
 
 def _text_outcome(effect: ItemEffect, origin: str, label: str) -> str:
@@ -238,11 +261,30 @@ def _text_outcome(effect: ItemEffect, origin: str, label: str) -> str:
     return text if writes else f"{text} {label} itself is not changed."
 
 
+def _skill_outcome(effect: ItemEffect, label: str) -> str:
+    choice = effect.decision.choice
+    if choice is Choice.INSTALL:
+        return f"{label} gets the shared skill."
+    if choice is Choice.APPLY_SHARED:
+        return f"the entry in {label} leads to the shared skill again."
+    if choice is Choice.IMPORT:
+        return (
+            f"the skill of {label} is copied into the shared config. {label} itself is not "
+            "changed."
+        )
+    if effect.kept_by:
+        stays = about_tools("{labels} still {use} it.", effect.kept_by)
+        return f"{label} no longer counts it as its own; the entry stays because {stays}"
+    return f"it is removed from {label}. The shared config does not change."
+
+
 def _outcome(effect: ItemEffect, labels: Mapping[str, str], label: str) -> str:
     record, choice = effect.finding.record, effect.decision.choice
     origin = labels.get(effect.decision.origin or "", label)
     if record.kind is Kind.INSTRUCTIONS:
         return _text_outcome(effect, origin, label)
+    if record.kind is Kind.SKILLS:
+        return _skill_outcome(effect, label)
     if choice is Choice.INSTALL:
         return f"{label} gets it from the shared config."
     if choice is Choice.APPLY_SHARED:
@@ -270,14 +312,17 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
     lines = [f"{title(record)}: {choice.value}", f"  {_outcome(effect, labels, label)}"]
     removes = choice is Choice.APPLY_SHARED and record.state is State.LOCAL_ONLY
     leaves = choice in (Choice.DELETE_LOCAL, Choice.REMOVE_SHARED) or removes
-    if not record.owned and not leaves:
+    # an imported skill is not claimed: the folder of the tool stays as it is
+    is_copy = record.kind is Kind.SKILLS and choice is Choice.IMPORT
+    if not record.owned and not leaves and not is_copy:
         lines.append(
             f"  From now on all-agents looks after it in {label}: `sync` keeps it equal to the "
             "shared config."
         )
     lines += [f"  {printable(note)}" for note in effect.notes]
     if effect.in_tool or effect.tool_words:  # the file is written
-        lines += [f"  {text}" for text in _link_lines(effect.finding.link)]
+        links = _link_lines(effect.finding.link, record.kind, is_effect=True)
+        lines += [f"  {text}" for text in links]
     changes = (
         ("shared config", effect.in_source, effect.source_words),
         (label, effect.in_tool, effect.tool_words),
@@ -313,6 +358,26 @@ def preview_lines(
 # -- JSON ----------------------------------------------------------------------------------------
 
 
+def size_text(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
+def file_count(count: int) -> str:
+    return f"{count} file" if count == 1 else f"{count} files"
+
+
+def copy_lines(name: str, place: str, files: Sequence[tuple[str, int]]) -> list[str]:
+    """What an import writes: every file, with its size. `name`, `place` and the paths are
+    masked."""
+    total = size_text(sum(size for _rel, size in files))
+    head = f"the skill {name} is copied into {place}: {file_count(len(files))}, {total}"
+    return [head, *(f"  {rel} ({size_text(size)})" for rel, size in files)]
+
+
 def choice_json(finding: Finding, details: report.Details) -> dict:
     """One member of `choices`: the item as `status --json` has it, and its actions."""
     actions = [choice.value for choice in (*finding.choices, Choice.SKIP)]
@@ -326,9 +391,12 @@ def choice_json(finding: Finding, details: report.Details) -> dict:
         document["secret_warnings"] = [  # no text: a caller can read the line itself
             {"file": warning.file, "line": warning.line} for warning in finding.secret_warnings
         ]
+    if finding.record.kind is Kind.SKILLS and Choice.IMPORT in finding.choices:
+        document["content_checked"] = False  # the scan runs once the import is chosen
     if finding.link is not None:
+        real = None if finding.link.is_entry else finding.link.real  # a link is not written
         document["linked_file"] = {
-            "changes": finding.link.real or finding.link.file,
+            "changes": real or finding.link.file,
             "also_read_by": [tool for tool, _label in finding.link.readers],
         }
     return document
