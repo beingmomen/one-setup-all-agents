@@ -127,7 +127,8 @@ class NameTests(TreeCase):
             self.assertFalse(skill_tree._is_bad(name), name)
 
     def test_two_names_that_differ_in_case(self):
-        self.put("notes")
+        # the real name sorts first, so the made-up one is folded before anything reads it
+        self.put("Notes")
         real = os.scandir
 
         class Entry:
@@ -144,7 +145,7 @@ class NameTests(TreeCase):
         def scandir(path):
             with real(path) as found:
                 names = [entry.name for entry in found]
-            return Listing(Entry(name) for name in [*names, "Notes"])
+            return Listing(Entry(name) for name in [*names, "notes"])
 
         with mock.patch.object(skill_tree.os, "scandir", scandir):
             self.assertIn("differ only in upper or lower case", self.refused())
