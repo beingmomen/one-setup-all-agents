@@ -951,9 +951,16 @@ class PassesTests(unittest.TestCase):
         self.assertEqual(links.passes(self.root / "nothing"), ())
 
     def test_more_than_forty_links_are_refused(self):
+        # macOS follows at most 32 links, so `create_dir_link`, which checks that its target is a
+        # folder, cannot make the later hops there: on POSIX they are made as plain symlinks.
         previous = self.end
         for number in range(41):
-            previous = self.link(f"hop{number}", previous)
+            path = self.root / f"hop{number}"
+            if fsops.IS_WINDOWS:
+                fsops.create_dir_link(path, previous)
+            else:
+                os.symlink(previous, path, target_is_directory=True)
+            previous = path
         with self.assertRaises(LinkError) as raised:
             links.passes(previous)
         self.assertIn("more than 40 links", str(raised.exception))
