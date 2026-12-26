@@ -91,12 +91,13 @@ def states_match(a: dict | None, b: dict | None) -> bool:
 
     A file's permission bits are compared on POSIX only, and only when both states know them.
     A POSIX symlink does not say whether it is meant for a folder, so `dir_link` becomes `symlink`
-    there when the target disappears; the two match when they point at the same place.
+    there when the target disappears; the two match when they point at the same entry. Link targets
+    are not followed (`fsops.same_link_target`).
     """
     if a is None or b is None:
         return a is b
     if not fsops.IS_WINDOWS and _is_symlink(a) and _is_symlink(b):
-        return fsops.same_target(a["target"], b["target"])
+        return fsops.same_link_target(a["target"], b["target"])
     if a["state"] != b["state"]:
         return False
     state = a["state"]
@@ -108,9 +109,9 @@ def states_match(a: dict | None, b: dict | None) -> bool:
         modes = (a.get("mode"), b.get("mode"))
         return fsops.IS_WINDOWS or None in modes or modes[0] == modes[1]
     if state == "symlink":
-        return fsops.same_target(a["target"], b["target"])
+        return fsops.same_link_target(a["target"], b["target"])
     if state == "dir_link":
-        return a["kind"] == b["kind"] and fsops.same_target(a["target"], b["target"])
+        return a["kind"] == b["kind"] and fsops.same_link_target(a["target"], b["target"])
     if state == "copy_tree":
         # the marker is part of the copy: it says which folder the copy is of
         return a["tree_sha256"] == b["tree_sha256"] and a["marker"] == b["marker"]

@@ -164,6 +164,57 @@ class StateMatchingTests(EngineCase):
         s = {"state": "dir_link", "kind": "symlink", "target": "t"}
         self.assertFalse(backup.states_match(j, s))
 
+    def test_a_symlink_state_compares_the_entry_not_what_it_leads_to(self):
+        if not can_make_dir_link(self.home):
+            self.skipTest("this machine cannot create a directory link")
+        folder, entry = self.home / "folder", self.home / "entry"
+        folder.mkdir()
+        fsops.create_dir_link(entry, folder)
+        direct, through = ({"state": "symlink", "target": str(t)} for t in (folder, entry))
+        self.assertFalse(backup.states_match(direct, through))
+        # the rule for two POSIX symlinks, which Windows never takes
+        with mock.patch.object(fsops, "IS_WINDOWS", False):
+            self.assertFalse(backup.states_match(direct, through))
+
+    def linked(self, a, b) -> bool:
+        kind = fsops.native_link_kind()
+        return backup.states_match(
+            {"state": "dir_link", "kind": kind, "target": str(a)},
+            {"state": "dir_link", "kind": kind, "target": str(b)},
+        )
+
+    def test_a_link_to_an_entry_and_a_link_to_what_it_leads_to_differ(self):
+        if not can_make_dir_link(self.root):
+            self.skipTest("this machine cannot create a directory link")
+        folder, entry = self.home / "folder", self.home / "entry"
+        folder.mkdir()
+        fsops.create_dir_link(entry, folder)
+        self.assertFalse(self.linked(entry, folder))
+        self.assertTrue(self.linked(entry, str(entry) + os.sep))  # a trailing separator
+
+    def test_two_spellings_of_one_entry_match(self):
+        folder = self.home / "Folder"
+        folder.mkdir()
+        if fsops.IS_WINDOWS:
+            self.assertTrue(self.linked("\\\\?\\" + str(folder), folder))
+        if (self.home / "folder").exists():  # a file system that ignores case
+            self.assertTrue(self.linked(self.home / "folder", folder))
+        else:
+            self.assertFalse(self.linked(self.home / "folder", folder))
+
+    def test_a_target_below_a_linked_folder_is_the_entry_in_the_real_folder(self):
+        if not can_make_dir_link(self.root):
+            self.skipTest("this machine cannot create a directory link")
+        (self.home / "real" / "entry").mkdir(parents=True)
+        fsops.create_dir_link(self.home / "alias", self.home / "real")
+        self.assertTrue(self.linked(self.home / "alias" / "entry", self.home / "real" / "entry"))
+
+    def test_relative_targets_are_compared_as_text(self):
+        self.assertTrue(self.linked(os.path.join("..", "a"), os.path.join("..", ".", "a")))
+        self.assertFalse(self.linked(os.path.join("..", "a"), os.path.join("..", "b")))
+        self.assertFalse(self.linked("a", self.home / "a"))
+        self.assertEqual(self.linked("a", "A"), os.path.normcase("A") == "a")
+
 
 class TreeHashTests(EngineCase):
     def test_hash_depends_on_names_and_bytes_but_not_on_the_marker(self):

@@ -169,6 +169,21 @@ def same_target(a: str | Path, b: str | Path) -> bool:
     return norm(a) == norm(b) or resolved(a) == resolved(b)
 
 
+def same_link_target(a: str, b: str) -> bool:
+    """True when two recorded link targets name the same entry, without following that entry.
+
+    A link to `C` and a link to what `C` leads to are two different links: replacing the one by the
+    other is a write, and an undo has to put back the one that was there.
+    """
+    a, b = _strip_win_prefix(str(a)), _strip_win_prefix(str(b))
+    if os.path.isabs(a) != os.path.isabs(b):
+        return False
+    a, b = os.path.normpath(a), os.path.normpath(b)  # a trailing separator repeats no part
+    if os.path.isabs(a):
+        return entry_key(a) == entry_key(b)
+    return os.path.normcase(a) == os.path.normcase(b) if IS_WINDOWS else a == b
+
+
 def _other_case(name: str) -> str:
     return "".join(c.swapcase() if c.isascii() else c for c in name)
 
@@ -182,18 +197,28 @@ def _one_spelling(name: str, *, ignore_case: bool) -> str:
     return name.casefold() if ignore_case else name
 
 
-def entry_key(path: str | Path) -> str:
+def entry_key(path: str | Path, known: dict | None = None) -> str:
     """The identity of the named entry at `path`: `realpath(parent)/name` (docs/decisions/0027).
 
     Two paths with one key are one place on disk, also when a parent folder is a link. The entry
     itself is not followed, and nothing has to exist.
+
+    `known` keeps what the file system said, for a caller that asks about many paths in one look.
     """
+    if known is not None and (found := known.get(("key", str(path)))) is not None:
+        return found
     text = _strip_win_prefix(str(path))
-    folder = _strip_win_prefix(os.path.realpath(os.path.dirname(text)))
-    return _one_name(os.path.join(folder, os.path.basename(os.path.abspath(text))))
+    parent = os.path.dirname(text)
+    folder = None if known is None else known.get(("folder", parent))
+    if folder is None:
+        folder = _strip_win_prefix(os.path.realpath(parent))
+    key = _one_name(os.path.join(folder, os.path.basename(os.path.abspath(text))), known)
+    if known is not None:
+        known["folder", parent], known["key", str(path)] = folder, key
+    return key
 
 
-def _one_name(path: str) -> str:
+def _one_name(path: str, known: dict | None = None) -> str:
     """The absolute `path` in the spelling that all names of the same place share.
 
     Whether case counts is asked from the file system, by looking up each existing name in its
@@ -204,15 +229,22 @@ def _one_name(path: str) -> str:
     parts = [os.path.normcase(drive)]
     ignore_case = IS_WINDOWS or sys.platform == "darwin"
     for name in filter(None, rest.split(os.sep)):
-        other = _other_case(name)
-        if other != name:
-            try:
-                found = os.lstat(os_path(os.path.join(here, name)))
-            except (OSError, ValueError):
-                pass
-            else:
-                ignore_case = _is_entry(os.path.join(here, other), found)
-        parts.append(_one_spelling(name, ignore_case=ignore_case))
+        seen = None if known is None else known.get((here, name))
+        if seen is None:
+            other = _other_case(name)
+            if other != name:
+                try:
+                    found = os.lstat(os_path(os.path.join(here, name)))
+                except (OSError, ValueError):
+                    pass
+                else:
+                    ignore_case = _is_entry(os.path.join(here, other), found)
+            spelled = _one_spelling(name, ignore_case=ignore_case)
+            if known is not None:
+                known[here, name] = spelled, ignore_case
+        else:
+            spelled, ignore_case = seen
+        parts.append(spelled)
         here = os.path.join(here, name)
     return os.sep.join(parts)
 

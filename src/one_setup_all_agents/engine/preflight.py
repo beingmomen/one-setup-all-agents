@@ -434,6 +434,8 @@ def check_batch(
                 links.check_shared(op, now)
                 check_unchanged(op, plan, recorded, observer)
                 target_comes = op.target is not None and fsops.entry_key(op.target) in coming
+                if op.through is not None:
+                    links.check_through(op)
                 links.check(
                     op,
                     backup.describe(op.link),
@@ -448,5 +450,10 @@ def check_batch(
                 subjects.add(op.subject)
             owned |= {_triple(ref) for ref in op.claims}
             owned -= {_triple(ref) for ref in op.releases}
+        if now is not None:  # no entry that leads through a changing one appeared since the plan
+            changes = [op for op in ops if isinstance(op, Link)]
+            written = {fsops.entry_key(op.link) for op in changes}
+            if problem := links.new_dependent(changes, now, written):
+                raise PlanError(f"{problem}; {AGAIN}")
     except (LinkError, BackupError, OSError) as exc:
         raise PlanError(f"{exc}; {AGAIN}") from exc

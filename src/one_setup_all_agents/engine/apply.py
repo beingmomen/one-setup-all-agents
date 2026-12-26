@@ -55,6 +55,7 @@ from .errors import (
     ApplyError,
     BackupError,
     EngineError,
+    LinkError,
     NotLaunchedError,
     OpenOperationError,
     PlanError,
@@ -134,6 +135,10 @@ class _Run:
         self.emptied: list[ItemRef] = []  # every recorded owner of an entry that was removed
         self.remade: dict[ItemRef, object] = {}  # their new records, for an entry that was made
         self.records: list[tuple[ItemRef, str, str]] = []  # what `RecordBaseline` ops record
+        # for `_check_way`, both read once: the wanted entries of all tools by place, and the
+        # places that this run writes
+        self.wanted_places: dict[str, list[WantedLink]] | None = None
+        self.written: set[str] = set()
 
     # -- shared pieces ---------------------------------------------------------------------
 
@@ -264,6 +269,7 @@ class _Run:
             self._check_place(op, place)
             current = backup.describe(Path(op.link))
             preflight.check_unchanged(op, self.plan, set(self.tables[journal.OWNED]), self.observer)
+            self._check_way(op)
             links.check(op, current, self.owned, granted=set(map(_triple, self.grants)))
             entry["before"] = backup.capture(
                 self.state_dir, self.op.id, Path(op.link), entry["seq"], current=current
@@ -295,6 +301,25 @@ class _Run:
             self._fail_entry(entry, exc)
             raise
         self._done(entry, op)
+
+    def _check_way(self, op: Link) -> None:
+        """Right before `op`: a repair still has its way, and no entry has come to lead through
+        the entry that `op` changes (docs/decisions/0040)."""
+        try:
+            if op.through is not None:
+                links.check_through(op)
+            if self.wanted_links is None or not links.breaks(op):
+                return
+            if self.wanted_places is None:
+                self.wanted_places = links.by_place(self.wanted_links())
+                self.written = {
+                    fsops.entry_key(one.link) for one in self.plan.work if isinstance(one, Link)
+                }
+            problem = links.new_dependent([op], self.wanted_places, self.written)
+        except (LinkError, OSError) as exc:
+            raise StaleError(str(exc)) from exc
+        if problem:
+            raise StaleError(problem)
 
     def _run_cli(self, op: RunCli, place: preflight.Place) -> None:
         entry = self._entry(

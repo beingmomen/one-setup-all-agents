@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Updated on a shared entry that leads through another entry by [0040](0040-entries-that-lead-through-another-entry.md).
+
 This updates the journal, ledger and `undo` guarantee of [0005](0005-journal-backup-ledger.md), the
 boundary of [0008](0008-adapter-engine-boundary.md), the `RunCli` op of
 [0009](0009-adapter-interface-v1.md), the engine of [0010](0010-engine-v1.md), the

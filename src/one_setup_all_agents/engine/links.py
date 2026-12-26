@@ -23,10 +23,13 @@ an adapter.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+import stat
+import unicodedata
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
-from ..model import ItemRef, Link, Transfer, WantedLink
+from ..model import ItemRef, Link, Op, Transfer, WantedLink
 from . import backup, fsops
 from .errors import BackupError, LinkError
 
@@ -96,11 +99,13 @@ def remaining(op: Link | Transfer) -> list[WantedLink]:
     return [want for want in op.consumers if want.ref not in op.releases]
 
 
-def by_place(wants: Iterable[WantedLink]) -> dict[str, list[WantedLink]]:
+def by_place(
+    wants: Iterable[WantedLink], known: dict | None = None
+) -> dict[str, list[WantedLink]]:
     """The wishes by the entry they are about (`fsops.entry_key`)."""
     places: dict[str, list[WantedLink]] = {}
     for want in wants:
-        places.setdefault(fsops.entry_key(want.link), []).append(want)
+        places.setdefault(fsops.entry_key(want.link, known), []).append(want)
     return places
 
 
@@ -137,6 +142,216 @@ def check_transfer(op: Transfer, owned: set[tuple[str, str, str]]) -> None:
         problem = unmet(Path(op.link), want.target)
         if problem:
             raise LinkError(f"{op.link} is not as {want.ref.tool} needs it: {problem}")
+
+
+# -- entries that lead through another entry (docs/decisions/0040) --------------------------------
+
+#: How many links one way may follow, as operating systems limit it.
+MAX_HOPS = 40
+
+STALE_THROUGH = "{entry} no longer leads through {through}"
+STALE_NEW = "a tool now reaches a skill through {entry}"
+STALE_UNREADABLE = "it cannot be told any more whether another tool reaches {entry}"
+
+
+#: Says of a step of a way, by its name and its `lstat`, whether its key is worth asking.
+_Step = Callable[[str, os.stat_result], bool]
+
+
+def passes(
+    path: Path, *, hops: int = MAX_HOPS, known: dict | None = None, only: _Step | None = None
+) -> tuple[str, ...]:
+    """The entry keys of every place that the way from `path` to its final folder goes through,
+    `path` itself left out. `LinkError` when the way cannot be followed to its end.
+
+    The way is followed as the OS does it, one component at a time, also through links that stand
+    in the middle of a target. A missing entry ends it: then it leads nowhere (`unmet` says so).
+    With `only` (`_can_be_one_of`), the places it turns down are left out: a key costs many looks.
+    """
+    try:
+        return _walk(Path(path), hops, {} if known is None else known, only)
+    except (OSError, ValueError) as exc:
+        raise LinkError(f"{path} cannot be followed ({type(exc).__name__})") from exc
+
+
+def _walk(path: Path, hops: int, known: dict, only: _Step | None) -> tuple[str, ...]:
+    found: dict[str, None] = {}
+    here, names, followed = os.path.abspath(path), [], 0
+    seen = {(here, ())}  # each link with what was still to walk after it: a repeat goes round
+    try:
+        at_link = _look(here)[0]
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    while True:
+        if at_link:
+            followed += 1
+            if followed > hops:
+                raise LinkError(f"the way from {path} goes through more than {hops} links")
+            target = _followed(here)
+            drive, rest = os.path.splitdrive(target)
+            names = [name for name in rest.replace("/", os.sep).split(os.sep) if name] + names
+            here = drive + os.sep
+        if not names:
+            return tuple(found)
+        name = names.pop(0)
+        if name in (".", ".."):  # `here` is no link by now, so `..` is the folder above it
+            here, at_link = os.path.dirname(here) if name == ".." else here, False
+            continue
+        step = os.path.join(here, name)
+        try:
+            at_link, info = _look(step)
+        except (FileNotFoundError, NotADirectoryError):
+            return tuple(found)
+        if only is None or only(name, info):
+            key = fsops.entry_key(step, known)
+            if key != fsops.entry_key(path, known):
+                found[key] = None
+        if at_link:
+            state = (step, tuple(names))
+            if state in seen:
+                raise LinkError(f"the way from {path} goes round in a circle")
+            seen.add(state)
+        here = step
+
+
+def _look(path: str) -> tuple[bool, os.stat_result]:
+    """Whether a symlink or junction is at `path`, and what is there, with one look. Raises
+    `OSError` when nothing is there or it cannot be read: `fsops.link_kind` would call both absent.
+    """
+    info = os.lstat(fsops.os_path(path))
+    junction = fsops.IS_WINDOWS and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    return stat.S_ISLNK(info.st_mode) or junction, info
+
+
+def _alike(name: str) -> str:
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _can_be_one_of(entries: Iterable[Path]) -> _Step:
+    """A test of a step that says no only when it cannot be one of `entries`: two names of one
+    entry differ at most in case and accents, or the system has one file for them."""
+    names, files = set(), set()
+    for entry in entries:
+        names.add(_alike(entry.name))
+        try:
+            info = os.lstat(fsops.os_path(entry))
+        except (OSError, ValueError):
+            continue
+        files.add((info.st_dev, info.st_ino))
+    return lambda name, info: _alike(name) in names or (info.st_dev, info.st_ino) in files
+
+
+def _followed(link: str) -> str:
+    """Where `link` points, as an absolute path. A relative target counts from the folder of the
+    link as the system sees it: Linux and macOS take the real folder and follow each `..`;
+    Windows takes the folder as it is named, also a linked one, and settles `..` as text."""
+    target = fsops.read_link(link)
+    if not os.path.isabs(target):
+        folder = os.path.dirname(link)
+        target = os.path.join(folder if fsops.IS_WINDOWS else os.path.realpath(folder), target)
+    return os.path.normpath(target) if fsops.IS_WINDOWS else target
+
+
+@dataclass(frozen=True)
+class Dependent:
+    """A wanted entry without a link op of its own that leads through an entry that changes."""
+
+    place: str  # its entry key
+    wants: tuple[WantedLink, ...]
+    through: tuple[Link, ...] = ()  # the breaking ops on its way, nearest first
+    way: frozenset[str] = frozenset()  # all the places of `passes`
+    problem: str | None = None  # why its way cannot be told; then `through` is empty
+
+
+def breaks(op: Op) -> bool:
+    """True when `op` removes the entry that is there, or makes it lead to another folder."""
+    if not isinstance(op, Link) or fsops.link_kind(op.link) == "absent":
+        return False
+    return op.target is None or not fsops.same_target(op.link, op.target)
+
+
+def dependents(
+    candidates: Sequence[Op],
+    places: Mapping[str, Sequence[WantedLink]],
+    written: Collection[str],
+    known: dict | None = None,
+) -> list[Dependent]:
+    """The wanted entries that lead through an entry that one of `candidates` removes or points
+    elsewhere. `places` are the wanted entries (`by_place`), `written` the entry keys of the places
+    that have a `Link` of their own.
+
+    Reads no link unless a candidate is such an op.
+    """
+    changes = [op for op in candidates if breaks(op)]
+    if not changes:
+        return []
+    known = {} if known is None else known
+    changing = {fsops.entry_key(op.link, known): op for op in changes}
+    may_change = _can_be_one_of(op.link for op in changes)
+    found = []
+    for place, wanted in places.items():
+        if place in written:
+            continue
+        entry = wanted[0].link
+        try:
+            if not _look(str(entry))[0]:
+                continue
+            through = tuple(
+                op
+                for key in passes(entry, known=known, only=may_change)
+                if (op := changing.get(key)) and _takes_away(op, wanted)
+            )
+            if through:  # repairs are put in order by the whole way
+                way = frozenset(passes(entry, known=known))
+                found.append(Dependent(place, tuple(wanted), through, way))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError) as exc:
+            problem = f"{entry} cannot be read ({type(exc).__name__})"
+            found.append(Dependent(place, tuple(wanted), problem=problem))
+            continue
+        except LinkError as exc:
+            found.append(Dependent(place, tuple(wanted), problem=str(exc)))
+    return found
+
+
+def _takes_away(op: Link, wants: Sequence[WantedLink]) -> bool:
+    """Whether an entry that leads through `op.link` loses the folder it wants by `op`."""
+    return op.target is None or any(
+        not fsops.same_target(op.target, want.target) for want in wants
+    )
+
+
+def concerns(found: Dependent, op: Link) -> bool:
+    """Whether the unreadable record `found` is about the skill that `op` changes."""
+    names = {op.link.name, *(ref.key for ref in (*op.claims, *op.releases))}
+    wanted = {want.ref.key.casefold() for want in found.wants}
+    return not wanted.isdisjoint(name.casefold() for name in names)
+
+
+def new_dependent(
+    ops: Sequence[Op], places: Mapping[str, Sequence[WantedLink]], written: Collection[str]
+) -> str | None:
+    """Why `ops` may not run any more: an entry now leads through one that they change, or it
+    cannot be told whether it does. A plan leaves no such entry without a `Link` of its own."""
+    for found in dependents(ops, places, written):
+        if found.through:
+            return STALE_NEW.format(entry=found.through[0].link)
+        for op in ops:
+            if breaks(op) and concerns(found, op):
+                return STALE_UNREADABLE.format(entry=op.link)
+    return None
+
+
+def check_through(op: Link) -> None:
+    """Refuse (`LinkError`) the repair `op` unless its entry is still a link that leads through
+    `op.through` to the folder it is to point at."""
+    stale = LinkError(STALE_THROUGH.format(entry=op.link, through=op.through))
+    if fsops.link_kind(op.link) not in ("symlink", "junction"):
+        raise stale
+    way = passes(Path(op.link), only=_can_be_one_of([op.through]))
+    if fsops.entry_key(op.through) not in way or unmet(op.link, op.target):
+        raise stale
 
 
 # -- one op --------------------------------------------------------------------------------------
