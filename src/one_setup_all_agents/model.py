@@ -400,6 +400,9 @@ class Link:
     affected: Affected = ()
     #: Every wish for this entry when the plan was made. Checked again before anything runs.
     consumers: tuple[WantedLink, ...] = field(default=(), repr=False, compare=False)
+    #: Set only by the engine for a repair: the nearest entry on its way that the same plan removes
+    #: or relinks. It is not written to the journal.
+    through: Path | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

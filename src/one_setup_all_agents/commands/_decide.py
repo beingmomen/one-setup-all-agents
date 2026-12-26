@@ -783,18 +783,18 @@ class World:
         approved = dict(wishes.skills)
         for _world, there in others:
             approved.update(there)
+        active = [view.adapter for view in self.views.values()]
+        wants = link_consumers(self.env, active, desired)
         # only those at the names in question: each one costs a look at the disk
         names = {_folded(ref.key) for ref in approved}
-        active = [view.adapter for view in self.views.values()]
-        consumers = [
-            want
-            for want in link_consumers(self.env, active, desired)
-            if _folded(want.link.name) in names
-        ]
+        consumers = [want for want in wants if _folded(want.link.name) in names]
         ops = [op for plan in plans for op in plan.ops]
+        # all of `wants`, as the check under the lock reads them: an entry of another name can lead
+        # through one of these
+        writable = {self.tool, *(world.tool for world, _there in others)}
         plan = replace(
             plans[0],
-            ops=merge_links(ops, consumers, plans[0].owned, {}),
+            ops=merge_links(ops, wants, plans[0].owned, {}, repairable=writable),
             observed={ref: found for one in plans for ref, found in one.observed.items()},
         )
         blockers = _in_the_way(plan, approved)

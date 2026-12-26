@@ -490,6 +490,40 @@ def _blocked(refs: Iterable[ItemRef], path: Path, reason: str) -> list[Op]:
     return [Conflict(ref.tool, ref.kind, ref.key, reason, path) for ref in items]
 
 
+#: A repair: an entry that leads through an entry that changes is pointed straight at its folder
+#: (docs/decisions/0040).
+REPAIR = (
+    "point it straight at the shared skill folder: it leads through {through}, which this run "
+    "{removes}"
+)
+#: Why the entry that another one leads through stays as it is (docs/decisions/0040).
+_REACHED = "not changed: {tools} {reach} this skill through this entry, from {entry}"
+BLOCK_FOREIGN = (
+    f"{_REACHED}, and all-agents did not make that entry. Point it at the shared skill folder or "
+    "remove it, then run the command again"
+)
+BLOCK_SCOPE = f"{_REACHED}. Run `all-agents sync`, which settles both"
+BLOCK_UNMET = f"{_REACHED}, but {{problem}}"
+BLOCK_TARGETS = f"{_REACHED}, and want different folders there"
+BLOCK_RESTORE = f"{_REACHED}, and that entry could not be put back by an undo: {{problem}}"
+BLOCK_UNREADABLE = (
+    "not changed: it cannot be told whether another tool reaches this skill through this entry "
+    "({problem})"
+)
+
+
+def _moves(
+    releases: Sequence[ItemRef], claims: Sequence[ItemRef], owned: Collection[tuple[str, str, str]]
+) -> str:
+    """Who releases a shared entry, who keeps it and who takes it over, in words."""
+    keep = [ref for ref in claims if (ref.tool, ref.kind.value, ref.key) in owned]
+    take = [ref for ref in claims if ref not in keep]
+    moves = [f"{_tools(releases)} releases"] if releases else []
+    moves += [f"{_tools(keep)} keeps"] if keep else []
+    moves += [f"{_tools(take)} takes over"] if take else []
+    return ", ".join(moves)
+
+
 def _transfer(removal: Link, owned: Collection[tuple[str, str, str]]) -> list[Op]:
     """A withdrawal of an entry that other tools still want: only the ownership moves.
 
@@ -503,16 +537,12 @@ def _transfer(removal: Link, owned: Collection[tuple[str, str, str]]) -> list[Op
     if problem:
         reason = f"not withdrawn: {_tools(stay)} still uses this entry, but {problem}"
         return _blocked(removal.releases, removal.link, reason)
-    keep = [ref for ref in stay if (ref.tool, ref.kind.value, ref.key) in owned]
-    take = [ref for ref in stay if ref not in keep]
-    moves = [f"{_tools(removal.releases)} releases"]
-    moves += [f"{_tools(keep)} keeps"] if keep else []
-    moves += [f"{_tools(take)} takes over"] if take else []
+    moves = _moves(removal.releases, stay, owned)
     return [
         Transfer(
             link=removal.link,
             target=wants[0].target,
-            description=f"keep the shared link, only the ownership changes: {', '.join(moves)} "
+            description=f"keep the shared link, only the ownership changes: {moves} "
             f"({removal.description})",
             claims=stay,
             releases=removal.releases,
@@ -574,18 +604,139 @@ def _at_one_place(
     return [op, *conflicts]
 
 
+def _why_no_repair(
+    found: links.Dependent,
+    owned: Collection[tuple[str, str, str]],
+    held: Mapping[ItemRef, str],
+    transfer: Transfer | None,
+    repairable: Collection[str] | None,
+) -> str | None:
+    """Why the entry of `found` may not be pointed straight at its folder; None when it may."""
+    entry, wants = found.wants[0].link, found.wants
+    refs = [want.ref for want in wants]
+    says = {"tools": _tools(refs), "reach": "reaches" if len(refs) == 1 else "reach"}
+    says["entry"] = entry
+    if any(not fsops.same_target(wants[0].target, want.target) for want in wants):
+        return BLOCK_TARGETS.format(**says)
+    # a repair only shortens a way that works; it never changes which folder a tool sees
+    if problem := links.unmet(entry, wants[0].target):
+        return BLOCK_UNMET.format(**says, problem=problem)
+    # only those that keep it: a tool that releases it can have another record of it
+    if reason := next((held[ref] for ref in refs if ref in held), None):
+        return reason
+    if transfer is None and not any((r.tool, r.kind.value, r.key) in owned for r in refs):
+        return BLOCK_FOREIGN.format(**says)
+    if problem := links.unreadable(entry) or fsops.recreate_problem(entry):
+        return BLOCK_RESTORE.format(**says, problem=problem)
+    # last: `sync` is named only when it would settle this
+    if repairable is not None and not {ref.tool for ref in refs} <= set(repairable):
+        return BLOCK_SCOPE.format(**says)
+    return None
+
+
+def _repair(
+    found: links.Dependent,
+    through: Link,
+    transfer: Transfer | None,
+    owned: Collection[tuple[str, str, str]],
+) -> Link:
+    wants = found.wants
+    words = REPAIR.format(
+        through=through.link,
+        removes="removes" if through.target is None else "points at another folder",
+    )
+    if transfer is None:  # only its owners claim it: a repair takes nothing over
+        claims = tuple(
+            w.ref for w in wants if (w.ref.tool, w.ref.kind.value, w.ref.key) in owned
+        )
+        releases: tuple[ItemRef, ...] = ()
+    else:  # with the claims and releases of the transfer, so that no entry is left without owner
+        claims, releases = transfer.claims, transfer.releases
+        words = f"{words} ({_moves(releases, claims, owned)})"
+    return Link(
+        wants[0].link,
+        wants[0].target,
+        words,
+        all(want.allow_copy_fallback for want in wants),
+        claims=claims,
+        releases=releases,
+        consumers=wants,
+        through=through.link,
+    )
+
+
+def _settle_dependents(
+    ops: list[Op],
+    wanted: Mapping[str, Sequence[WantedLink]],
+    owned: Collection[tuple[str, str, str]],
+    held: Mapping[ItemRef, str],
+    repairable: Collection[str] | None,
+    known: dict,
+) -> list[Op]:
+    """`ops` with the entries that lead through an entry that `ops` remove or point elsewhere.
+
+    Such an entry is pointed straight at its folder before that op runs, or the op is blocked
+    with a `Conflict` (docs/decisions/0040).
+    """
+    keys = {
+        id(op): fsops.entry_key(op.link, known) for op in ops if isinstance(op, (Link, Transfer))
+    }
+    transfers = {keys[id(op)]: op for op in ops if isinstance(op, Transfer)}
+    blocked: dict[int, str] = {}  # id of a breaking op -> the first reason against it
+    while True:  # an op that is blocked leaves its entry to be looked at like the others
+        live = [op for op in ops if id(op) not in blocked]
+        written = {keys[id(op)] for op in live if isinstance(op, Link)}
+        repairs: list[links.Dependent] = []
+        before = len(blocked)
+        for found in links.dependents(live, wanted, written, known):
+            if found.problem is not None:
+                reason = BLOCK_UNREADABLE.format(problem=found.problem)
+                stops = [op for op in live if links.breaks(op) and links.concerns(found, op)]
+            else:
+                transfer = transfers.get(found.place)
+                reason = _why_no_repair(found, owned, held, transfer, repairable)
+                stops = found.through if reason else ()
+                if not reason:
+                    repairs.append(found)
+            for op in stops:
+                blocked.setdefault(id(op), reason)
+        if len(blocked) == before:
+            break
+    # farthest first: else the entry on the way of another one moves before that one was checked
+    places = {found.place for found in repairs}
+    made = {
+        found.place: _repair(found, found.through[0], transfers.get(found.place), owned)
+        for found in sorted(repairs, key=lambda found: -len(found.way & places))
+    }
+    prepared = {keys[id(op)] for found in repairs for op in found.through}
+    out: list[Op] = []
+    placed = False
+    for op in ops:
+        if id(op) in blocked:
+            out += _blocked((*op.claims, *op.releases), op.link, blocked[id(op)])
+            continue
+        if not placed and isinstance(op, Link) and keys[id(op)] in prepared:
+            out += made.values()  # before the first op that they prepare
+            placed = True
+        if not (isinstance(op, Transfer) and keys[id(op)] in made):
+            out.append(op)
+    return out
+
+
 def merge_links(
     ops: Sequence[Op],
     consumers: Iterable[WantedLink] = (),
     owned: Collection[tuple[str, str, str]] = frozenset(),
     held: Mapping[ItemRef, str] | None = None,
+    repairable: Collection[str] | None = None,
 ) -> list[Op]:
     """Turn the `Link` ops for one entry on disk into one op that is right for every tool.
 
     Entries are matched by `fsops.entry_key`, so a parent folder that is a link is no second place.
     `consumers` are the links that all enabled and installed tools want, also tools that are not
-    selected for writing (`link_consumers`); `owned` is only used to word the preview. `held` are
-    the items that may not change, with the reason: nothing is written at their entries.
+    selected for writing (`link_consumers`); `owned` words the preview and says which entries may
+    be repaired. `held` are the items that may not change, with the reason: nothing is written at
+    their entries. `repairable` are the tools whose entries may be repaired; None means any tool.
 
     - All remove, and nobody wants the entry: one removal with the releases of all.
     - All that want it want the same folder: one op that makes it, with the claims and releases of
@@ -594,7 +745,10 @@ def merge_links(
     - Different folders, an entry that cannot be read, a withdrawal while the entry is not as
       another tool needs it, or a link that could not be put back: a `Conflict` for the items, and
       nothing is written.
+    - A wanted entry that leads through an entry that is removed or pointed elsewhere is pointed
+      straight at its folder first, or that op is a `Conflict` (`_settle_dependents`).
     """
+    known: dict = {}  # what the file system said, for all the entries of this look
     places: dict[str, list[Link | Conflict]] = {}
     keys: list[str | None] = []
     for op in ops:
@@ -603,18 +757,18 @@ def merge_links(
             path = op.link
         elif isinstance(op, Conflict) and op.kind is Kind.SKILLS:
             path = op.path
-        key = None if path is None else fsops.entry_key(path)
+        key = None if path is None else fsops.entry_key(path, known)
         keys.append(key)
         if key is not None:
             places.setdefault(key, []).append(op)
-    wanted = links.by_place(consumers) if places else {}
+    wanted = links.by_place(consumers, known) if places else {}
     out: list[Op] = []
     for op, key in zip(ops, keys, strict=True):
         if key is None:
             out.append(op)
         elif key in places:  # the first op for this entry: settle all of them here
             out += _at_one_place(places.pop(key), wanted.get(key, ()), owned, held or {})
-    return out
+    return _settle_dependents(out, wanted, owned, held or {}, repairable, known)
 
 
 # -- rendering -----------------------------------------------------------------------------------
