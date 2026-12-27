@@ -7,6 +7,7 @@ Updated on `raw_keys` by [0037](0037-stored-item-keys.md).
 Updated on the session-start hook item by [0025](0025-session-notice-and-host-surfaces.md).
 Updated on `RunCli.subject` by [0027](0027-engine-v1-1.md).
 Updated on `mcp_disable_supported` by [0028](0028-source-schema-disable-and-shared-skills.md).
+Updated on pure file transforms and optional `EditFile.postcondition` by [0041](0041-composing-file-edits.md).
 
 This settles the open point of 0008 ("the exact shape of `desired` and `owned`") and the gaps found while writing the contract test (`tests/adapter_contract.py`). It changes no rule of 0008: adapters still never write, `plan_*` stays pure, `Env` stays explicit, and hooks, permissions and memory still default to `Unsupported`.
 

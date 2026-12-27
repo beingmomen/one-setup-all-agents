@@ -38,3 +38,4 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0038](0038-plain-manifest-entry-is-a-link.md) | A plain manifest entry counts as a skill link | Accepted |
 | [0039](0039-resolve-propagation-scope.md) | Which other tools `resolve` can write | Accepted |
 | [0040](0040-entries-that-lead-through-another-entry.md) | Entries that lead through another entry | Accepted |
+| [0041](0041-composing-file-edits.md) | Composing edits of one tool file | Accepted |

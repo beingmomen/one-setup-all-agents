@@ -23,6 +23,7 @@ from ..engine.errors import (
     JournalError,
     OpenOperationError,
     PlanError,
+    StaleError,
     StateDirError,
 )
 from ..engine.plan import DesiredState, build_plan, link_consumers, render_plan
@@ -132,7 +133,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except JournalError as exc:
         warn(ctx, exc.advice())
         return 1
-    except PlanError as exc:
+    except (PlanError, StaleError) as exc:
         warn(ctx, str(exc))
         return 1
 
@@ -183,7 +184,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except OpenOperationError as exc:
         warn(ctx, exc.recovery_hint(ctx.env))
         return 1
-    except (PlanError, ApplyError, StateDirError) as exc:
+    except (PlanError, StaleError, ApplyError, StateDirError) as exc:
         warn(ctx, str(exc))
         return 1
     except JournalError as exc:
@@ -199,8 +200,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     except JournalError as exc:
         warn(ctx, exc.advice())
         return 1
-    except PlanError as exc:
-        warn(ctx, str(exc))
+    except (PlanError, StaleError):
+        warn(ctx, "Changes were applied, but verification failed. Run sync again to check them.")
         return 1
     if re_plan.work:
         warn(ctx, f"warning: {len(re_plan.work)} change(s) still pending after apply")

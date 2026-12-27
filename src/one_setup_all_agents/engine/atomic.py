@@ -4,8 +4,8 @@ The rules this module implements:
 
 - write to a temporary file in the same directory as the real target, flush and fsync,
   then os.replace; the temporary file is removed on any failure
-- if the target is a symlink, write through it to the real file; the link survives
-  (a dangling symlink is an error)
+- normally write through a symlink to the real file (a dangling symlink is an error).
+  A pinned physical destination must still name a regular file or be absent
 - preserve the existing file's permission bits; a new file gets the umask default,
   or 0600 when it is marked sensitive
 - optionally refuse to write when the file changed since it was planned (expect_sha256)
@@ -67,9 +67,55 @@ def resolve_target(path: Path) -> Path:
     return path
 
 
-def _replace(tmp: Path, target: Path) -> None:
+def _pinned_mode(target: Path) -> int | None:
+    """Check the physical parent and inspect the leaf without following it (0041)."""
+    try:
+        parent = Path(os.path.realpath(target.parent, strict=True))
+    except FileNotFoundError as exc:
+        raise ChangedError(f"the parent of {target.name} disappeared since it was planned") from exc
+    if parent != target.parent:
+        raise ChangedError(f"the route to {target.name} changed since it was planned")
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ChangedError(f"{target.name} is no longer a regular file")
+    return stat.S_IMODE(mode)
+
+
+def read_pinned(target: Path) -> bytes:
+    """Read a pinned target already observed as a regular file."""
+    try:
+        return target.read_bytes()
+    except FileNotFoundError as exc:
+        raise ChangedError(f"{target.name} disappeared while checking its contents") from exc
+
+
+def _checked_mode(target: Path, pinned: bool, expect_sha256: str | None | _Unset) -> int | None:
+    if pinned:
+        mode = _pinned_mode(target)
+    else:
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    if expect_sha256 is not UNSET:
+        current = None
+        if mode is not None:
+            current = _sha256(read_pinned(target) if pinned else target.read_bytes())
+        if current != expect_sha256:
+            raise ChangedError(f"{target.name} changed since it was planned; nothing written")
+        # Reading and hashing can take time. Check the entry again after reading the bytes.
+        if pinned and mode is not None and _pinned_mode(target) is None:
+            raise ChangedError(f"{target.name} disappeared while checking its contents")
+    return mode
+
+
+def _replace(tmp: Path, target: Path, *, pinned: bool, expect_sha256: str | None | _Unset) -> None:
     attempts = REPLACE_RETRIES if sys.platform.startswith("win") else 1
     for attempt in range(1, attempts + 1):
+        if pinned:
+            # A link or new content can appear during fsync or a retry delay. The small
+            # race between this check and os.replace remains (0006).
+            _checked_mode(target, pinned, expect_sha256)
         try:
             os.replace(tmp, target)
             return
@@ -102,24 +148,19 @@ def atomic_write(
     sensitive: bool = False,
     mode: int | None = None,
     expect_sha256: str | None | _Unset = UNSET,
+    pinned: bool = False,
 ) -> None:
     """Write `data` to `path` atomically, following the rules in the module docstring.
 
     `expect_sha256`: when given, the target must currently hash to this value (None means
     "must not exist"); otherwise AtomicWriteError is raised and nothing is written.
+    `pinned`: the caller already resolved the physical destination and created its parent.
+    Refuse new links instead of resolving the destination again.
     """
-    target = resolve_target(Path(path))
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    existing_mode = None
-    current = None
-    if target.exists():
-        existing_mode = stat.S_IMODE(target.stat().st_mode)
-        if expect_sha256 is not UNSET:
-            current = _sha256(target.read_bytes())
-    if expect_sha256 is not UNSET and current != expect_sha256:
-        raise ChangedError(f"{target.name} changed since it was planned; nothing written")
-
+    target = Path(path) if pinned else resolve_target(Path(path))
+    if not pinned:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = _checked_mode(target, pinned, expect_sha256)
     new_mode = (
         existing_mode
         if existing_mode is not None
@@ -139,7 +180,7 @@ def atomic_write(
                 os.chmod(tmp, existing_mode)
             elif mode is not None:
                 os.chmod(tmp, mode)
-        _replace(tmp, target)
+        _replace(tmp, target, pinned=pinned, expect_sha256=expect_sha256)
     except BaseException:
         try:
             tmp.unlink()

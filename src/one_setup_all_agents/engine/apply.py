@@ -49,8 +49,8 @@ from ..model import (
     Transfer,
     WantedLink,
 )
-from . import backup, baseline, clistep, fsops, journal, links, preflight
-from .atomic import ChangedError, atomic_write, resolve_target
+from . import backup, baseline, clistep, compose, fsops, journal, links, preflight
+from .atomic import ChangedError, atomic_write, read_pinned
 from .errors import (
     ApplyError,
     BackupError,
@@ -215,17 +215,25 @@ class _Run:
 
     def _edit(self, op: EditFile, place: preflight.Place) -> None:
         entry = self._entry("edit_file", op, path=str(op.path))
+        composed = isinstance(op.transform, compose.Frozen)
         try:
             self._check_place(op, place)
-            real = resolve_target(Path(op.path))  # follows a symlink; a dangling one is an error
+            real = preflight.edit_target(op, place, self.env.config_dir)
             entry["real_path"] = str(real)
-            before = backup.capture(self.state_dir, self.op.id, real, entry["seq"])
+            if composed:
+                entry["pinned_path"] = True
+            try:
+                before = backup.capture(self.state_dir, self.op.id, real, entry["seq"])
+            except backup.FileChangedError as exc:
+                if composed:
+                    raise StaleError(str(exc)) from exc
+                raise
             entry["before"] = before
             if before["state"] == "absent":
                 old = None
                 current_sha = None
             elif before["state"] == "file":
-                old = real.read_bytes()
+                old = read_pinned(real) if composed else real.read_bytes()
                 current_sha = before["sha256"]
             else:
                 raise VerificationError(f"{real} is not a regular file")
@@ -234,30 +242,74 @@ class _Run:
             new = op.transform(old)
             if not isinstance(new, bytes):
                 raise EngineError(f"the transform for {real.name} must return bytes")
-            mode = before.get("mode", op.mode or (0o600 if op.sensitive else None))
+            # Standalone edits retain the legacy zero-as-default behavior.
+            explicit = None if not composed and op.mode == 0 else op.mode
+            mode = before.get("mode", explicit)
+            if mode is None and op.sensitive:
+                mode = 0o600
             expected = {"state": "file", "sha256": _sha256(new), "mode": mode}
             entry["after"] = expected
-            entry["created_dirs"] = [str(p) for p in fsops.missing_ancestors(real)]
+            replace_file = expected["sha256"] != current_sha
+            if composed and not replace_file:
+                # Record this before verification so even interrupted recovery skips the file.
+                entry["effect"] = "none"
+            missing = fsops.missing_ancestors(real)
+            entry["created_dirs"] = [] if composed else [str(p) for p in missing]
         except BaseException as exc:
+            if composed:
+                entry["effect"] = "none"
             self._fail_entry(entry, exc)
             raise
         self.op.append(entry)  # write-ahead: `planned`, with `before` and its payload on disk
         try:
-            fsops.make_dirs(real.parent)
-            if expected["sha256"] != current_sha:
+            if composed:
+                try:
+                    for ref in op.releases:
+                        if ref in self.grants:
+                            preflight.check_grant(
+                                self.grants[ref], op, self.owned, self.observer, None
+                            )
+                    preflight.edit_target(op, place, self.env.config_dir)
+                    for directory in reversed(missing):
+                        if fsops.make_pinned_dir(directory):
+                            # Only a successful mkdir proves ownership. Save each result before
+                            # the next effect, deepest first for cleanup (0041).
+                            entry["created_dirs"].insert(0, str(directory))
+                            self.op.save()
+                        preflight.edit_target(op, place, self.env.config_dir)
+                except BaseException:
+                    entry["effect"] = "none"
+                    raise
+            else:
+                fsops.make_dirs(real.parent)
+            if replace_file:
                 try:
                     atomic_write(
-                        real, new, sensitive=op.sensitive, mode=mode, expect_sha256=op.expect_sha256
+                        real,
+                        new,
+                        sensitive=op.sensitive,
+                        mode=mode,
+                        expect_sha256=op.expect_sha256,
+                        pinned=composed,
                     )
                 except Exception:
                     # a refused or failed atomic write leaves the target as it was (ADR 0006)
                     entry["effect"] = "none"
                     raise
-            observed = backup.describe(real)
-            entry["after"] = observed
+            try:
+                observed = backup.describe(real)
+            except backup.FileChangedError as exc:
+                if composed and not replace_file:
+                    raise StaleError(str(exc)) from exc
+                raise
             if not backup.states_match(observed, expected):
-                entry["expected_after"] = expected
+                if not composed:
+                    entry["after"] = observed
+                    entry["expected_after"] = expected
+                elif not replace_file and observed.get("sha256") != current_sha:
+                    raise StaleError(f"{real.name} changed since it was planned")
                 raise VerificationError(f"{real.name} does not match what was written")
+            entry["after"] = observed
         except BaseException as exc:
             self._fail_entry(entry, exc)
             raise
@@ -525,11 +577,10 @@ def apply_plan(
     if not (ops or adopt or disown):
         return None
     _validate(ops)
-    previewed = working_plan.places
-    working_plan = preflight.finalize(env, working_plan)
-    if previewed is not None:  # the places that the person confirmed, not the ones of just now
-        working_plan.places = previewed
+    working_plan = preflight.finalize(env, working_plan, for_apply=True)
     ops = working_plan.work
+    if not (ops or adopt or disown):
+        return None
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
         unfinished = journal.find_unfinished(env.state_dir)
@@ -543,6 +594,7 @@ def apply_plan(
             working_plan,
             tables,
             adopt,
+            config_dir=env.config_dir,
             observer=observer,
             wanted_links=wanted_links,
             grants=delete_authority,
@@ -623,10 +675,15 @@ def _all_entries_reverted(env: Env, target_op: journal.Operation) -> bool:
         entry_type = entry.get("type")
         if entry_type in ("edit_file", "link"):
             before = entry.get("before")
+            if entry.get("pinned_path") and entry.get("created_dirs"):
+                # Matching bytes do not prove that interrupted directory cleanup finished.
+                return False
             if before is None or entry.get("effect") == "none":
                 continue
             path = Path(entry.get("real_path") or entry.get("path"))
             try:
+                if entry.get("pinned_path"):
+                    fsops.check_pinned(path)
                 current = backup.describe(path)
             except Exception:
                 return False
@@ -642,8 +699,12 @@ def _recapture_safety_copies(env: Env, op: journal.Operation, target_op: journal
     for entry in pending:
         entry_type = entry.get("type")
         if entry_type in ("edit_file", "link"):
+            if entry.get("pinned_path") and entry.get("effect") == "none":
+                continue
             p = Path(entry.get("real_path") or entry.get("path"))
             try:
+                if entry.get("pinned_path"):
+                    fsops.check_pinned(p)
                 current_state = backup.describe(p)
             except Exception:
                 continue

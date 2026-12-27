@@ -12,7 +12,7 @@ All file writes go through `engine/atomic.py`. Adapters never call it (0008).
 
 1. **Same-directory temp file.** Create the temporary file in the real target's directory so `os.replace` stays on one filesystem and is atomic. Never in a system temp directory.
 2. **Follow symlinks.** If the target path is a symlink, resolve it and write the real file; the link stays a link. A dangling symlink is an error, not a reason to create the target.
-3. **Preserve permissions.** If the target exists, copy its mode bits onto the temp file before the replace. If it does not exist, use the default for new files, and `0600` when the op is marked `sensitive` (files known to hold credentials).
+3. **Preserve permissions.** If the target exists, copy its mode bits onto the temp file before the replace. For a new file, an explicit mode takes precedence. Otherwise use `0600` when the op is marked `sensitive` and the umask default for other files. See [0041](0041-composing-file-edits.md) for combined edits and the POSIX owner-read requirement.
 4. **Preserve text conventions.** Keep the existing file's line endings (LF or CRLF) and UTF-8 BOM. Edits are minimal and textual, so comments and formatting survive.
 5. **Durability.** Flush and `fsync` the temp file, `os.replace`, then on POSIX `fsync` the directory. Skip the directory fsync on Windows.
 6. **Windows.** `os.replace` is atomic on one volume. Retry a few times with a short backoff on `PermissionError`, because antivirus and indexers briefly hold files. Give up with a clear error; do not fall back to a non-atomic write.

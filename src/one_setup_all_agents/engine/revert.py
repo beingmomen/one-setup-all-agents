@@ -91,16 +91,38 @@ def _allowed_states(entry: dict) -> list[dict]:
     return allowed
 
 
+def _check_pinned_entry(entry: dict) -> None:
+    """A refused file write may still have created directories that need cleanup."""
+    if not entry.get("pinned_path") or entry.get("reverted"):
+        return
+    if not left_path_alone(entry):
+        if not entry.get("real_path"):
+            raise BackupError("the journal has no physical path for a pinned edit")
+        fsops.check_pinned(Path(entry["real_path"]))
+    for directory in entry.get("created_dirs", ()):
+        fsops.check_pinned(Path(directory), directory=True)
+
+
+def check_pinned_routes(op: journal.Operation) -> None:
+    """Check the whole batch before any safety copy or interrupted restore, even under force."""
+    try:
+        for entry in op.entries:
+            _check_pinned_entry(entry)
+    except BackupError as exc:
+        raise RevertError(f"operation {op.id}: {mask_text(str(exc))}", op_id=op.id) from exc
+
+
 def drifted_paths(entries: list[dict]) -> list[Path]:
     """Paths whose current state is neither what the journal recorded nor what it started from."""
     drifted = []
     for entry in entries:
         if entry["type"] not in _PATH_TYPES or entry.get("before") is None:
             continue
-        if left_path_alone(entry):
-            continue
         path = _entry_path(entry)
         try:
+            _check_pinned_entry(entry)
+            if left_path_alone(entry):
+                continue
             current = backup.describe(path)
         except BackupError:
             drifted.append(path)
@@ -124,11 +146,15 @@ def settle_interrupted(op: journal.Operation) -> None:
 
     Raises `RevertError`, with nothing lost, when a path has a new entry since then.
     """
+    check_pinned_routes(op)
     for entry in sorted(op.entries, key=lambda e: e["seq"], reverse=True):
         if entry.get("reverted") or entry["type"] not in _PATH_TYPES or not entry.get("before"):
             continue
+        pinned = entry.get("pinned_path", False)
+        if pinned and left_path_alone(entry):
+            continue
         try:
-            backup.settle(op.id, _entry_path(entry), entry["before"])
+            backup.settle(op.id, _entry_path(entry), entry["before"], pinned=pinned)
         except (BackupError, OSError) as exc:
             raise RevertError(f"operation {op.id}: {mask_text(str(exc))}", op_id=op.id) from exc
 
@@ -374,13 +400,18 @@ def _revert_path_entry(env: Env, op_id: str, entry: dict, report: RevertReport) 
     if before is None:
         report.skipped.append(entry["seq"])  # failed before anything was captured or changed
         return
+    _check_pinned_entry(entry)
+    pinned = entry.get("pinned_path", False)
     path = _entry_path(entry)
     if left_path_alone(entry) or backup.states_match(backup.describe(path), before):
         report.skipped.append(entry["seq"])
     else:
-        backup.restore(env.state_dir, op_id, path, before)
+        if pinned:
+            backup.restore(env.state_dir, op_id, path, before, pinned=True)
+        else:
+            backup.restore(env.state_dir, op_id, path, before)
         report.reverted.append(entry["seq"])
-    fsops.remove_empty_dirs([Path(p) for p in entry.get("created_dirs", ())])
+    fsops.remove_empty_dirs([Path(p) for p in entry.get("created_dirs", ())], pinned=pinned)
 
 
 def revert_entries(

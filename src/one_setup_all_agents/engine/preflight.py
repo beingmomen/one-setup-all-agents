@@ -5,7 +5,7 @@ functions, so what a person confirms is what runs:
 
 - CLI steps run first, then source files, then tool files and links, and ledger-only work last;
 - a path is identified by its named entry (`fsops.entry_key`), and a file also by the file that a
-  write to it changes. Two ops that meet in one place are refused.
+  write to it changes. Two ops that meet in one place must compose (0041) or are refused.
 
 `check_batch` runs under the lock, before the operation is opened. It compares the whole batch with
 the current state. Everything here is read-only and refuses with `PlanError`.
@@ -38,9 +38,9 @@ from ..model import (
     Transfer,
     WantedLink,
 )
-from . import backup, baseline, clistep, fsops, journal, links
+from . import backup, baseline, clistep, compose, fsops, journal, links
 from .atomic import resolve_target
-from .errors import BackupError, LinkError, PlaceError, PlanError
+from .errors import BackupError, LinkError, PlaceError, PlanError, StaleError
 
 AGAIN = "nothing was written. Run the command again to see the new plan"
 
@@ -74,6 +74,8 @@ def ordered(env: Env, ops: Sequence[Op]) -> list[Op]:
 
 
 def _shown(op: Op) -> Path | None:
+    if isinstance(op, RecordBaseline):
+        return None
     if isinstance(op, RunCli):
         return op.storage
     return op.link if isinstance(op, (Link, Transfer)) else op.path
@@ -124,36 +126,77 @@ def _refuse_overlap(op: Op, other: Op, why: str) -> None:
     )
 
 
-def check_places(ops: Sequence[Op], where: Sequence[Place]) -> None:
+def _routes(op: Op) -> Iterable[Path]:
+    if isinstance(op, EditFile) and isinstance(op.transform, compose.Frozen):
+        yield from op.transform.routes
+        yield op.transform.target
+    else:
+        yield _shown(op)
+
+
+def check_places(
+    ops: Sequence[Op], where: Sequence[Place], *, sharing: Iterable[Place] = ()
+) -> None:
     """Refuse two ops that meet in one place, and a CLI step that needs what the batch writes."""
     pairs = [(op, at) for op, at in zip(ops, where, strict=True) if at != ("ledger",)]
     folders = _Folders()
     writers: dict[str, Op] = {}
+    shared = set(sharing)
+    locations = {id(op): at for op, at in pairs}
     made: dict[str, Op] = {}  # the entries that a `Link` creates, replaces or removes
     for op, (kind, *keys) in pairs:
         if kind == "cli":
             continue
-        for key in keys:
-            if writers.setdefault(key, op) is not op:
-                _refuse_overlap(op, writers[key], "are one place on disk, and both would change")
+        for key in dict.fromkeys(keys):
+            other = writers.setdefault(key, op)
+            at = locations[id(op)]
+            if other is not op and not (at in shared and locations[id(other)] == at):
+                _refuse_overlap(op, other, "are one place on disk, and both would change")
         if kind == "link":
             made[keys[0]] = op
 
     def below_a_link(path: str | Path) -> Op | None:
         return next((made[key] for key in folders.above(path) if key in made), None)
 
-    for op, (kind, *keys) in pairs:
-        other = below_a_link(_shown(op)) if made else None
-        if other is not None:
-            _refuse_overlap(op, other, "depend on each other: the first is inside the second")
+    def through_a_link(path: Path) -> Op | None:
+        # A route can cross an entry that neither its spelling nor realpath mentions.
+        for step in (path, *path.parents):
+            for key in links.passes(step):
+                if key in made:
+                    return made[key]
+        return None
+
+    for op, (kind, *_keys) in pairs:
+        if made:
+            for path in _routes(op):
+                other = below_a_link(path)
+                if other is None and kind in ("file", "cli"):
+                    other = below_a_link(os.path.realpath(path))
+                if other is None and isinstance(op, EditFile) and (
+                    locations[id(op)] in shared or isinstance(op.transform, compose.Frozen)
+                ):
+                    try:
+                        other = through_a_link(Path(path))
+                    except LinkError as exc:
+                        raise PlaceError("cannot check the route of a file edit", [op]) from exc
+                if other is not None:
+                    _refuse_overlap(
+                        op, other, "depend on each other: the first is inside the second"
+                    )
         if kind != "cli":
             continue
         used = [op.storage, *(arg for arg in op.argv if os.path.isabs(arg))]
         for path in used:
             key = _key_or_none(path)
-            other = writers.get(key) or (below_a_link(path) if made and key else None)
-            if other is None and path is op.storage:
-                other = writers.get(keys[1])
+            if key is None:
+                continue
+            try:
+                real = os.path.realpath(path)
+            except (OSError, ValueError):  # e.g. an argument whose last component contains NUL
+                continue
+            other = writers.get(key) or writers.get(_key_or_none(real))
+            if other is None and made:
+                other = below_a_link(path) or below_a_link(real)
             if other is not None:
                 _refuse_overlap(op, other, "cannot change together: a tool command uses the second")
 
@@ -179,19 +222,110 @@ def _key_or_none(path: str | Path) -> str | None:
         return None
 
 
-def finalize(env: Env, plan: Plan) -> Plan:
-    """`plan` in the order it runs, with the identity of every place. `PlanError` if it cannot."""
-    found: dict[int, Place] = {}
-    for op in plan.ops:
+def _check_dependencies(ops: Sequence[Op], groups: Mapping[Place, list[EditFile]]) -> None:
+    """Moving an edit earlier, or dropping its group, must not change another op's meaning."""
+    owners = {ref: group for group in groups.values() for op in group for ref in _refs(op)}
+    for op in ops:
+        for ref in _refs(op):
+            group = owners.get(ref)
+            if group and all(op is not edit for edit in group):
+                raise PlaceError(
+                    "another operation relies on an item of these edits; nothing was written",
+                    [*group, op],
+                )
+
+
+def _implicated(ops: Sequence[Op], found: Mapping[int, Place], exc: PlaceError) -> list[Op]:
+    """Keep refusals on original objects. Never retry a sibling or an ownership dependency
+    of a refused group as independent work."""
+    refused = {id(op) for op in exc.ops}
+    keys = {key for i in refused for key in found.get(i, ())[1:]}
+    for op in exc.ops:
+        if id(op) not in found and isinstance(op, EditFile):
+            keys.add(_key_or_none(op.path))
+    groups: dict[Place, list[EditFile]] = {}
+    for op in ops:
+        if isinstance(op, EditFile) and id(op) in found:
+            groups.setdefault(found[id(op)], []).append(op)
+    refs: set[ItemRef] = set()
+    while True:
+        before = len(refused)
+        for at, group in groups.items():
+            if keys.intersection(at[1:]):
+                refused.update(map(id, group))
+                if len(group) > 1:
+                    refs.update(ref for op in group for ref in _refs(op))
+        for op in ops:
+            if id(op) not in refused and refs.intersection(_refs(op)):
+                refused.add(id(op))
+                keys.update(found[id(op)][1:])
+        if len(refused) == before:
+            return [op for op in ops if id(op) in refused]
+
+
+def finalize(env: Env, plan: Plan, *, for_apply: bool = False) -> Plan:
+    """Prepare the entire batch before confirmation. A raw apply cannot authorize a reduced
+    batch when an edit fails. A confirmed plan keeps its exact order, places and approved bytes.
+    """
+    work = plan.work
+    for op in work:
         if isinstance(op, RunCli):
             _check_subject(op)
-        if isinstance(op, _WORK):
-            found[id(op)] = place(op)
-    ops = ordered(env, plan.ops)
-    runs = [op for op in ops if isinstance(op, _WORK)]
-    where = tuple(found[id(op)] for op in runs)
-    check_places(runs, where)
-    return replace(plan, ops=ops, places=where)
+    if plan.places is not None:
+        if len(work) != len(plan.places):
+            raise PlanError(f"the confirmed work changed; {AGAIN}")
+        return plan
+
+    found: dict[int, Place] = {}
+    edits: dict[Place, list[EditFile]] = {}
+    error = None
+    for op in work:
+        try:
+            at = found[id(op)] = place(op)
+        except PlaceError as exc:
+            error = exc
+            continue
+        if isinstance(op, EditFile):
+            edits.setdefault(at, []).append(op)
+    if error:
+        failed = [op for op in work if id(op) not in found]
+        exc = PlaceError(str(error), failed)
+        raise PlaceError(str(error), _implicated(work, found, exc)) from error
+
+    groups = {at: group for at, group in edits.items() if len(group) > 1}
+    try:
+        check_places(work, [found[id(op)] for op in work], sharing=groups)
+        if groups:
+            originals = {
+                at: compose.prepare_group(group, at[1:], env.config_dir)
+                for at, group in groups.items()
+            }
+            _check_dependencies(work, groups)
+    except PlaceError as exc:
+        raise PlaceError(str(exc), _implicated(work, found, exc)) from exc
+
+    prepared: list[Op] = []
+    composed = set(plan.composed_refs)
+    done: set[Place] = set()
+    for op in plan.ops:
+        at = found.get(id(op))
+        if at not in groups:
+            prepared.append(op)
+        elif at not in done:
+            done.add(at)
+            group = groups[at]
+            composed.update(ref for edit in group for ref in _refs(edit))
+            result = compose.compose_edit_files(group, *originals.pop(at))
+            if isinstance(result[0], Conflict):
+                if for_apply:
+                    raise PlaceError("the edits of a file could not be verified", group)
+            else:
+                found[id(result[0])] = at
+            prepared.extend(result)
+
+    ops = ordered(env, prepared)
+    where = tuple(found[id(op)] for op in ops if isinstance(op, _WORK))
+    return replace(plan, ops=ops, places=where, composed_refs=frozenset(composed))
 
 
 def show_refusals(env: Env, plan: Plan) -> Plan:
@@ -202,17 +336,19 @@ def show_refusals(env: Env, plan: Plan) -> Plan:
         except PlaceError as exc:
             refused = {id(op) for op in exc.ops}
             ops: list[Op] = []
+            seen: set[ItemRef] = set()
             for op in plan.ops:
-                ops += _conflicts(op, str(exc)) if id(op) in refused else [op]
-            plan = replace(plan, ops=ops, places=None)
-
-
-def _conflicts(op: Op, reason: str) -> list[Op]:
-    refs = op.claims + op.releases or ((op.subject,) if isinstance(op, RunCli) else ())
-    return [
-        Conflict(ref.tool, ref.kind, mask_name(ref.key), reason, _shown(op), subject=ref)
-        for ref in refs
-    ]
+                if id(op) not in refused:
+                    ops.append(op)
+                    continue
+                for ref in sorted(_refs(op) - seen, key=_triple):
+                    seen.add(ref)
+                    ops.append(
+                        Conflict(ref.tool, ref.kind, mask_name(ref.key), str(exc), _shown(op), ref)
+                    )
+            if not seen:
+                raise  # no reportable item: never silently discard work or retry unchanged
+            plan = replace(plan, ops=ops, places=None, composed_refs=plan.composed_refs | seen)
 
 
 # -- the check under the lock --------------------------------------------------------------------
@@ -228,17 +364,48 @@ def _refs(op: Op) -> set[ItemRef]:
     refs = {*op.claims, *op.releases}
     if isinstance(op, (Link, Transfer)):
         refs.update(want.ref for want in op.consumers)
-    elif isinstance(op, RunCli):
+    elif isinstance(op, RunCli) and op.subject is not None:
         refs.add(op.subject)
     return refs
 
 
-def _check_file(op: EditFile) -> None:
-    real = resolve_target(Path(op.path))
-    state = backup.describe(real)
+def edit_target(op: EditFile, at: Place, config_dir: Path) -> Path:
+    """Check every route of a prepared edit, including the path used for capture and undo."""
+    frozen = op.transform
+    if not isinstance(frozen, compose.Frozen):
+        return resolve_target(Path(op.path))
+    try:
+        if compose.in_source(at[1:], config_dir):
+            raise OSError
+        for path in frozen.routes:
+            if (
+                place(replace(op, path=path)) != at
+                or fsops.entry_key(compose.physical(path)) != at[2]
+            ):
+                raise OSError
+        if (
+            fsops.entry_key(frozen.target) != at[2]
+            or compose.physical(frozen.target) != frozen.target
+        ):
+            raise OSError
+    except (PlaceError, OSError, ValueError) as exc:
+        raise StaleError("a file route changed. Run the command again") from exc
+    return frozen.target
+
+
+def _check_file(op: EditFile, at: Place, config_dir: Path) -> None:
+    real = edit_target(op, at, config_dir)
+    try:
+        state = backup.describe(real)
+    except backup.FileChangedError as exc:
+        if isinstance(op.transform, compose.Frozen):
+            raise StaleError(f"{exc}; {AGAIN}") from exc
+        raise
     if state["state"] not in ("absent", "file"):
         raise PlanError(f"{real} is not a regular file; nothing was written")
     if state.get("sha256") != op.expect_sha256:
+        if isinstance(op.transform, compose.Frozen):
+            raise StaleError(f"{real.name} changed since it was planned; {AGAIN}")
         raise PlanError(f"{real.name} changed since it was planned; {AGAIN}")
 
 
@@ -380,6 +547,7 @@ def check_batch(
     tables: Mapping[str, journal.Rows],
     adopt: Iterable[ItemRef] = (),
     *,
+    config_dir: Path,
     observer: clistep.CliObserver | None,
     wanted_links: Callable[[], Iterable[WantedLink]] | None,
     grants: Sequence[DeleteAuthority] = (),
@@ -390,8 +558,15 @@ def check_batch(
     `ops` are the work of the finalized `plan`, `tables` what the ledger says now.
     """
     recorded = set(tables[journal.OWNED])
-    if places(ops) != plan.places:
-        raise PlanError(f"a path leads to another place than in the plan; {AGAIN}")
+    if plan.composed_refs.intersection((*adopt, *disown)):
+        raise PlanError("an item of combined edits cannot change owner separately")
+    for op, at in zip(ops, plan.places, strict=True):
+        if isinstance(op, EditFile) and isinstance(op.transform, compose.Frozen):
+            # A route that was safe at confirmation and now fails to resolve is stale.
+            edit_target(op, at, config_dir)
+        elif place(op) != at:
+            raise PlanError(f"a path leads to another place than in the plan; {AGAIN}")
+    check_places(ops, plan.places)
     touched = sorted({ref for op in ops for ref in _refs(op)}, key=_triple)
     if plan.owned is not None:
         now_baselines = tables[journal.BASELINE]
@@ -413,7 +588,7 @@ def check_batch(
     try:
         _check_grants(grants, ops, owned, observer, now)
         check_disown(disown, recorded, observer)
-        for op in ops:
+        for op, at in zip(ops, plan.places, strict=True):
             if isinstance(op, RecordBaseline):
                 _check_records(op, plan, observer)
                 continue
@@ -424,7 +599,7 @@ def check_batch(
                     "nothing was written"
                 )
             if isinstance(op, EditFile):
-                _check_file(op)
+                _check_file(op, at, config_dir)
                 if has_links:
                     coming |= folders.above(op.path)
             elif isinstance(op, Transfer):

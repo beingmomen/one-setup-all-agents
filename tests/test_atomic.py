@@ -89,7 +89,8 @@ class AtomicWriteTests(WorkDirCase):
         real.write_bytes(b"old")
         link = self.dir / "config.json"
         os.symlink(real, link)
-        atomic.atomic_write(link, b"new")
+        atomic.atomic_write(link, b"first")
+        atomic.atomic_write(link, b"new", expect_sha256=sha(b"first"))
         self.assertTrue(link.is_symlink(), "the link was replaced by a regular file")
         self.assertEqual(real.read_bytes(), b"new")
         self.assertEqual(os.path.realpath(link), os.path.realpath(real))
@@ -104,6 +105,70 @@ class AtomicWriteTests(WorkDirCase):
         with self.assertRaises(atomic.AtomicWriteError):
             atomic.atomic_write(link, b"x")
         self.assertFalse((self.dir / "missing-target.json").exists())
+
+    def test_pinned_write_refuses_a_directory_before_making_a_temp_file(self):
+        with mock.patch.object(atomic.os, "open") as create, self.assertRaises(atomic.ChangedError):
+            atomic.atomic_write(self.dir.resolve(), b"new", pinned=True)
+        create.assert_not_called()
+
+    def test_pinned_write_refuses_a_redirected_parent(self):
+        if not can_symlink(self.dir):
+            self.skipTest("symlinks are not available here")
+        alias = self.dir.resolve() / "parent"
+        other = self.dir / "other"
+        other.mkdir()
+        os.symlink(other, alias, target_is_directory=True)
+        with self.assertRaises(atomic.ChangedError):
+            atomic.atomic_write(alias / "settings", b"new", pinned=True, expect_sha256=None)
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_pinned_write_rechecks_a_new_link_before_replacement_and_on_retry(self):
+        if not can_symlink(self.dir):
+            self.skipTest("symlinks are not available here")
+        target = self.dir.resolve() / "settings"
+        other = self.dir / "other"
+        other.write_bytes(b"old")
+
+        def retarget(*_args):
+            target.unlink()
+            os.symlink(other, target)
+
+        def retarget_during_final_digest(data):
+            if self.leftovers():
+                retarget()
+            return sha(data)
+
+        for phase in ("fsync", "digest", "retry"):
+            with self.subTest(phase=phase):
+                target.write_bytes(b"old")
+                digest = retarget_during_final_digest if phase == "digest" else sha
+                sync = retarget if phase == "fsync" else None
+                with (
+                    mock.patch.object(atomic.sys, "platform", "win32"),
+                    mock.patch.object(atomic.os, "fsync", side_effect=sync),
+                    mock.patch.object(atomic, "_sha256", side_effect=digest),
+                    mock.patch.object(atomic.os, "replace", side_effect=PermissionError) as replace,
+                    mock.patch.object(atomic.time, "sleep", side_effect=retarget),
+                    self.assertRaises(atomic.ChangedError),
+                ):
+                    atomic.atomic_write(target, b"new", pinned=True, expect_sha256=sha(b"old"))
+                self.assertEqual(replace.call_count, 1 if phase == "retry" else 0)
+                self.assertTrue(target.is_symlink())
+                self.assertTrue(target.samefile(other))
+                self.assertEqual(other.read_bytes(), b"old")
+                self.assertEqual(self.leftovers(), [])
+                target.unlink()
+
+    def test_pinned_write_rechecks_the_digest_after_writing_the_temp_file(self):
+        target = self.dir.resolve() / "settings"
+        target.write_bytes(b"old")
+        with (
+            mock.patch.object(atomic.os, "fsync", side_effect=lambda fd: target.write_bytes(b"other")),
+            self.assertRaises(atomic.ChangedError),
+        ):
+            atomic.atomic_write(target, b"new", pinned=True, expect_sha256=sha(b"old"))
+        self.assertEqual(target.read_bytes(), b"other")
+        self.assertEqual(self.leftovers(), [])
 
     def test_expect_sha256_refuses_a_file_that_changed(self):
         f = self.dir / "c.txt"

@@ -247,6 +247,38 @@ class DeletesTheUsersEntries(ExampleAdapter):
         return [wiped]
 
 
+class ImpureEditor(ExampleAdapter):
+    def plan_mcp(self, env, scope, desired, owned):
+        ops = super().plan_mcp(env, scope, desired, owned)
+        return [self.tamper(op, env) if isinstance(op, EditFile) else op for op in ops]
+
+
+class ReadsFile(ImpureEditor):
+    def tamper(self, op, env):
+        return replace(op, transform=lambda old: op.path.read_bytes() if op.path.exists() else b"")
+
+
+class ReadsInPredicate(ImpureEditor):
+    def tamper(self, op, env):
+        present = op.path.exists()
+        return replace(op, postcondition=lambda raw: op.path.exists() == present)
+
+
+class WritesInPredicate(ImpureEditor):
+    def tamper(self, op, env):
+        def holds(raw):
+            (env.state_dir / "probe").touch()
+            return True
+
+        return replace(op, postcondition=holds)
+
+
+class VariesOnRepeat(ImpureEditor):
+    def tamper(self, op, env):
+        values = iter((b"first", b"second"))
+        return replace(op, transform=lambda old: next(values))
+
+
 class NeverClaims(ExampleAdapter):
     """Does the work but does not tell the ledger which items it created."""
 
@@ -382,6 +414,15 @@ class BrokenAdaptersAreCaught(unittest.TestCase):
         self.assert_caught(
             WritesWhilePlanning, "test_reading_and_planning_write_nothing", "changed the home"
         )
+
+    def test_impure_file_callbacks(self):
+        for adapter, problem in (
+            (ReadsFile, "read the backing file"),
+            (ReadsInPredicate, "postcondition failed"),
+            (WritesInPredicate, "postcondition wrote to disk"),
+            (VariesOnRepeat, "non-deterministic transform"),
+        ):
+            self.assert_caught(adapter, "test_file_callbacks_are_pure", problem)
 
     def test_overwrite_of_an_unowned_mcp_server(self):
         self.assert_caught(

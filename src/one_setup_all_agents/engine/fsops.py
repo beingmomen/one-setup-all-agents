@@ -28,7 +28,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .._core.fsutil import is_junction
-from .atomic import atomic_write, fsync_dir
+from .atomic import ChangedError, atomic_write, fsync_dir
 from .errors import BackupError
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -105,9 +105,47 @@ def make_dirs(directory: Path) -> None:
     os.makedirs(os_path(directory), exist_ok=True)
 
 
-def remove_empty_dirs(dirs: list[Path]) -> None:
+def make_pinned_dir(directory: Path) -> bool:
+    """Create one physical directory. Return False if another writer made it first."""
+    try:
+        os.mkdir(os_path(directory))
+    except FileExistsError as exc:
+        if link_kind(directory) != "dir":
+            raise ChangedError(f"{directory.name} is no longer a real directory") from exc
+        return False
+    return True
+
+
+def check_pinned(path: Path, *, directory: bool = False) -> None:
+    """A recorded physical path may be missing, but no component may now be a link (0041)."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise BackupError("invalid pinned path in the journal")
+    for part in (*reversed(path.parents), path):
+        try:
+            mode = os.lstat(os_path(part)).st_mode
+        except FileNotFoundError:
+            return  # an absent suffix cannot redirect a restore
+        except OSError as exc:
+            raise BackupError(f"cannot check the physical path {part}") from exc
+        expected = stat.S_ISDIR if directory or part != path else stat.S_ISREG
+        if not expected(mode) or is_junction(os_path(part)):
+            raise BackupError(f"{part} changed. Restore the original physical path and retry")
+
+
+def unlink_pinned(path: Path) -> None:
+    """Remove only a regular file at its recorded physical location, if still present."""
+    check_pinned(path)
+    try:
+        os.unlink(os_path(path))
+    except FileNotFoundError:
+        pass
+
+
+def remove_empty_dirs(dirs: list[Path], *, pinned: bool = False) -> None:
     """Remove each folder if it is empty (deepest first); a folder with content is left alone."""
     for directory in dirs:
+        if pinned:
+            check_pinned(directory, directory=True)
         try:
             os.rmdir(os_path(directory))
         except OSError:
@@ -446,7 +484,7 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path, onerror=_rmtree_onerror)
 
 
-def rename_entry(src: Path, dest: Path, *, replace: bool = False) -> None:
+def rename_entry(src: Path, dest: Path, *, replace: bool = False, pinned: bool = False) -> None:
     """Rename a file, folder or link, with the short Windows retry of 0006.
 
     `dest` must not exist, unless `replace` is set: then a file (or, on POSIX, a link) that is
@@ -455,6 +493,9 @@ def rename_entry(src: Path, dest: Path, *, replace: bool = False) -> None:
     rename = os.replace if replace else os.rename
     attempts = 5 if IS_WINDOWS else 1
     for attempt in range(1, attempts + 1):
+        if pinned:
+            check_pinned(src)
+            check_pinned(dest)
         try:
             rename(os_path(src), os_path(dest))
             break
