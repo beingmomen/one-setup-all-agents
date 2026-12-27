@@ -19,7 +19,7 @@ from pathlib import Path
 from .._core.comments import lost_comments
 from .._core.mask import looks_like_credential, mask_name, printable
 from .._core.secret_text import masked_lines, scan_text
-from ..adapters._common import inspect_skill_dest
+from ..adapters._common import inspect_skill_dest, sha256_hex
 from ..adapters.base import ConfigUnreadable, ToolAdapter
 from ..config_source import (
     SKILLS_DIRNAME,
@@ -221,6 +221,7 @@ class _Planned:
     settled: tuple[ItemRef, ...] = ()  # what the plan writes and must be equal afterwards
     stored: Mapping[ItemRef, tuple[bytes | None, bytes | None]] = field(default_factory=dict)
     lost_in_tool: tuple[str, ...] = ()
+    deferred: bool = False  # preview MCP members only after their file is composed
 
 
 @dataclass
@@ -231,17 +232,14 @@ class _Widened:
     adopt: list[ItemRef] = field(default_factory=list)
     disown: list[ItemRef] = field(default_factory=list)
     skills: list[tuple[World, Mapping[ItemRef, bool]]] = field(default_factory=list)
-    lost_in_tool: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
-    def add(self, tool: str, part: _Planned, refs: Iterable[ItemRef]) -> None:
+    def add(self, part: _Planned, refs: Iterable[ItemRef]) -> None:
         """A blocker of `part` that names no item is one of this tool."""
         blockers = dict(part.blockers)
         if reasons := blockers.pop(None, None):
             for ref in refs:
                 blockers[ref] = [*blockers.get(ref, ()), *reasons]
         self.parts.append(replace(part, blockers=blockers))
-        if part.lost_in_tool:
-            self.lost_in_tool[tool] = part.lost_in_tool
 
 
 @dataclass(frozen=True)
@@ -1005,15 +1003,10 @@ class World:
             self._plan_text(ref, decision, desired[self.tool], wishes)
             for ref, decision in texts.items()
         ]
-        lost_in_tool = {}
         if mcp:
-            part = self._plan_mcp(mcp, desired[self.tool], wishes.approved, wishes.adopt)
-            parts.append(part)
-            if part.lost_in_tool:
-                lost_in_tool[self.tool] = part.lost_in_tool
+            parts.append(self._plan_mcp(mcp, desired[self.tool], wishes.approved, wishes.adopt))
         widened = self._widened(decisions, source, desired, spread)
         parts += widened.parts
-        lost_in_tool.update(widened.lost_in_tool)
         if skills:
             parts.append(self._plan_skills(skills, desired, wishes, widened.skills))
         self._still_shown(spread)
@@ -1035,11 +1028,30 @@ class World:
                 plan = preflight.finalize(self.env, plan)
             except PlaceError as exc:
                 blockers = {None: [str(exc)]}
+            else:
+                for conflict in plan.conflicts:
+                    ref = conflict_ref(conflict)
+                    selected = ref in decisions or ref in spread.shown
+                    blockers.setdefault(ref if selected else None, []).append(conflict.reason)
         if blockers:
             return Batch(decisions, _frozen(blockers))
-        removals = {ref: op for op in plan.executable for ref in op.releases}
         adopt = (*(r for part in parts for r in part.adopt), *widened.adopt)
         disown = (*wishes.disown, *widened.disown)
+        if plan.composed_refs.intersection((*adopt, *disown)):
+            return Batch(decisions, {None: ("a combined edit also changes an ownership decision",)})
+        for i, part in enumerate(parts):
+            if part.deferred:
+                refs = set(part.settled)
+                steps = [
+                    op for op in plan.executable if refs.intersection((*op.claims, *op.releases))
+                ]
+                parts[i] = self._mcp_preview(part, steps)
+                if parts[i].blockers:
+                    return Batch(decisions, _frozen(parts[i].blockers))
+        lost_in_tool = {
+            part.settled[0].tool: part.lost_in_tool for part in parts if part.lost_in_tool
+        }
+        removals = {ref: op for op in plan.executable for ref in op.releases}
         text_edit = next((edit for edit in edits if edit.content is not None), None)
         return Batch(
             decisions,
@@ -1093,24 +1105,30 @@ class World:
             [ref.key for ref in approved],
             shown,
         )
-        blockers = _in_the_way(plan, approved)
+        part = _Planned(
+            plan, _in_the_way(plan, approved), adopt=(*adopt, *same), settled=tuple(approved)
+        )
+        if part.blockers:
+            return part
+        if any(isinstance(op, EditFile) and op.postcondition is not None for op in plan.ops):
+            return replace(part, deferred=True)
+        return self._mcp_preview(part, plan.ops)
+
+    def _mcp_preview(self, part: _Planned, ops: Sequence[Op]) -> _Planned:
+        """Compare the shown members with the single approved result for their file."""
         stored = {
             ref: (
-                self.items[ref].member,
-                self.adapter.planned_member(self.env, Scope.GLOBAL, ref.key, plan.ops),
+                part.plan.observed[ref].member,
+                self.adapters[ref.tool].planned_member(self.env, Scope.GLOBAL, ref.key, ops),
             )
-            for ref in approved
+            for ref in part.settled
         }
-        for ref, entries_of in stored.items():
-            if UNKNOWN in entries_of and ref not in blockers:
-                blockers[ref] = [NOT_SHOWN]
-        return _Planned(
-            plan,
-            blockers,
-            adopt=(*adopt, *same),
-            settled=tuple(approved),
+        blockers = {ref: [NOT_SHOWN] for ref, pair in stored.items() if UNKNOWN in pair}
+        return replace(
+            part,
             stored=stored,
-            lost_in_tool=() if blockers else _lost_in_files(plan),
+            blockers=blockers,
+            lost_in_tool=() if blockers else _lost_in_files(ops),
         )
 
     # -- the other tools -----------------------------------------------------------------------
@@ -1253,7 +1271,7 @@ class World:
             if mcp:
                 approved = {ref: ref.key in desired[tool].mcp for ref in mcp}
                 part = world._plan_mcp(mcp, desired[tool], approved, ())
-                found.add(tool, part, mcp)
+                found.add(part, mcp)
             if skills:
                 found.skills.append((world, skills))
         return found
@@ -1288,7 +1306,7 @@ class World:
                 )
                 return
         part = self._plan_text(ref, Decision(decision.choice), desired, _Wishes())
-        found.add(self.tool, part, [ref])
+        found.add(part, [ref])
         if not part.blockers:
             texts.append((file, len(found.parts) - 1, ref))
 
@@ -1650,22 +1668,20 @@ def _advice(fields: Iterable[str]) -> str:
     return ", or ".join(dict.fromkeys(ADVICE.get(name, IN_ENV_VARS) for name in fields))
 
 
-def _lost_in_files(plan: Plan) -> tuple[str, ...]:
-    """The comments that the edits of `plan` lose. `PlanError` when a file is not as planned."""
+def _lost_in_files(ops: Sequence[Op]) -> tuple[str, ...]:
+    """Compare each file's original bytes with its final bytes once."""
     lost: list[str] = []
-    texts: dict[object, bytes] = {}
-    for op in plan.executable:
+    for op in ops:
         if not isinstance(op, EditFile):
             continue
         try:
-            old = texts.get(op.path)
-            if old is None:
-                old = op.path.read_bytes() if op.path.exists() else b""
+            old = op.path.read_bytes() if op.path.exists() else None
+            if op.expect_sha256 != (None if old is None else sha256_hex(old)):
+                raise StaleError(f"a file of the tool changed; {preflight.AGAIN}")
             new = op.transform(old)
         except (OSError, ValueError) as exc:
             raise PlanError(f"a file of the tool changed; {preflight.AGAIN}") from exc
-        texts[op.path] = new
-        sides = (data.decode("utf-8", "replace") for data in (old, new))
+        sides = (data.decode("utf-8", "replace") for data in (old or b"", new))
         lost += lost_comments(*sides, is_toml=op.path.suffix == ".toml")
     return tuple(lost)
 

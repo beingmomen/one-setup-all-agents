@@ -351,7 +351,8 @@ def build_plan(
     limits the kinds asked (default: all, in `KIND_ORDER`). Links to one entry from several
     adapters are merged (`merge_links`). The ops are in the order they run (`preflight.ordered`):
     CLI steps first, and within one phase adapter by adapter, kind by kind. Two ops that meet in one
-    place are only refused by `preflight.finalize`, which `sync` and `apply_plan` call.
+    place are composed or refused by `preflight.finalize`. This plan is provisional until
+    that step, which must precede confirmation (0041).
 
     `consumers` are all enabled and installed tools (default: `adapters`), also those that are not
     selected for writing, and `desired` covers them too. Nothing is planned for them; they only
@@ -422,6 +423,8 @@ def plan_items(
     their baseline says: the person saw how they are now. `desired` holds only those of them that
     the tool must have afterwards; the others are removed. The adapter is asked about nothing else,
     so every other item stays as it is.
+
+    Finalize the combined batch before showing it for confirmation (0041).
 
     `shown` is how each chosen item was when the person decided. `PlanError` when one is not so any
     more, because then the decision was about something else.

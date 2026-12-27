@@ -20,7 +20,7 @@ from ..detect import detect_all, mask_home, render_detections
 from ..drift import report
 from ..drift.model import Recommendation, Record, State
 from ..engine import journal
-from ..engine.errors import EngineError, PlanError, recovery_command
+from ..engine.errors import EngineError, PlanError, StaleError, recovery_command
 from ..engine.plan import build_plan
 from ..engine.preflight import show_refusals
 from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
@@ -148,6 +148,8 @@ def _checked(record: Record, world: World, plan: Plan, seen_in: dict[str, World]
         if record.tool not in seen_in:
             seen_in[record.tool] = world.look_at(record.tool, plan)
         return seen_in[record.tool].finding(record).record
+    except StaleError:
+        raise
     except (EngineError, SourceError, ConfigUnreadable, OSError, UnicodeError, RecursionError):
         return replace(record, recommendation=Recommendation.INSPECT)  # `resolve` would stop too
 
@@ -288,20 +290,23 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         plan = build_plan(ctx.env, active_adapters, desired) if active_adapters else Plan()
         plan = show_refusals(ctx.env, plan)
         ledger = journal.owned(ctx.env.state_dir)
-    except (journal.JournalError, PlanError) as exc:
+    except (journal.JournalError, PlanError, StaleError) as exc:
         return report_error(exc)
 
     views = tool_views(source_config, active_adapters, readings, desired, ledger)
     shown_ids = set(only_tools or adapters_by_id)
     world = World(ctx.env, adapters_by_id, detections, source_config, desired, views, "", {})
     seen_in: dict[str, World] = {}
-    records = [
-        _checked(record, world, plan, seen_in)
-        for record in drift_records(
-            ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
-        )
-        if record.tool in shown_ids
-    ]
+    try:
+        records = [
+            _checked(record, world, plan, seen_in)
+            for record in drift_records(
+                ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
+            )
+            if record.tool in shown_ids
+        ]
+    except StaleError as exc:
+        return report_error(exc)
 
     tools_data: list[dict] = []
     supported_kinds = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
@@ -347,12 +352,13 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                 # 2. Conflict in plan
                 conflicts = [c for c in plan.conflicts if c.tool == a.id and c.kind == k]
                 if conflicts:
+                    conflicts.sort(key=lambda c: mask_name(mask_text(mask_home(c.key, ctx.env))))
                     kinds_data[k.value] = {
                         "state": "conflict",
                         # one item per conflict: two names that mask alike stay two items
-                        "items": sorted(
+                        "items": [
                             mask_name(mask_text(mask_home(c.key, ctx.env))) for c in conflicts
-                        ),
+                        ],
                         "reasons": [mask_text(mask_home(c.reason, ctx.env)) for c in conflicts],
                     }
                     continue

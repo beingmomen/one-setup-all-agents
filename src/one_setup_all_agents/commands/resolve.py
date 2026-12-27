@@ -51,6 +51,7 @@ from ..engine.errors import (
     OpenOperationError,
     PlaceError,
     PlanError,
+    StaleError,
     recovery_command,
     undo_command,
 )
@@ -148,7 +149,7 @@ def _stop_for(ctx: CommandContext, exc: Exception) -> _Stop:
         return _Stop(UNFINISHED, "needs_inspection", reason, op_id=exc.op_id)
     if isinstance(exc, PlaceError):
         return _Stop(BLOCKED, "blocked", str(exc))
-    if isinstance(exc, PlanError):
+    if isinstance(exc, (PlanError, StaleError)):
         return _Stop(STALE, "error", str(exc))
     if isinstance(exc, JournalError):
         return _Stop(ERROR, "error", exc.advice())

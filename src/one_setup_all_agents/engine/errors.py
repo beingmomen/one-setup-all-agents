@@ -36,7 +36,7 @@ class PlaceError(PlanError):
 
 
 class StaleError(EngineError):
-    """Something is not as the confirmed plan saw it, noticed while the run was already going on."""
+    """A planned input changed during preparation or execution."""
 
 
 class BackupError(EngineError):

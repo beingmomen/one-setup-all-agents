@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.mask import mask_text
 from ..model import Env
-from . import backup, clistep, journal, revert
+from . import backup, clistep, fsops, journal, revert
 from .apply import recover_locked
 from .errors import RevertError, undo_command
 from .lock import engine_lock
@@ -131,6 +131,7 @@ def undo(
         # path only when no step is acknowledged as put back by hand (docs/decisions/0022).
         by_hand = revert.check_cli(env, target_op, observer, force=force)
         pending = [e for e in target_op.entries if not e.get("reverted")]
+        revert.check_pinned_routes(target_op)
         if not force or by_hand:
             records, which = revert.drifted_records(env, target_op)
             drifted = drifted_paths(pending) + records
@@ -172,6 +173,8 @@ def undo(
             entry_type = entry.get("type")
             if entry_type in ("edit_file", "link") and p is not None and current_state is not None:
                 if current_state["state"] in ("file", "copy_tree"):
+                    if entry.get("pinned_path"):
+                        fsops.check_pinned(p)
                     before = backup.capture(
                         env.state_dir, undo_op.id, p, slot, current=current_state
                     )

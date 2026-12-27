@@ -18,6 +18,11 @@ docs/decisions/0009-adapter-interface-v1.md:
 - Every executable op (`EditFile`, `RunCli`, `Link`) lists the items it creates or updates in
   `claims` and the items it removes in `releases`. This is how the ledger learns what is owned.
   Ops that create nothing new and remove nothing carry neither.
+- A file transform depends only on its input bytes (None for absence) and fixed planning
+  inputs. No reads of files, environment, processes or mutable state. Return bytes. To opt
+  into composition (0041), parse both sides, verify the intended changes and preserve
+  everything outside the declared items on each step. Supply a pure `postcondition` that
+  checks the complete native values and actual removals on the final bytes of the chain.
 - Ops that are never executed: `Unsupported` (the tool cannot express the kind) and
   `Conflict` (the item is in the way or cannot be written). They keep the plan honest.
 - `read_*` return what is configured now, including entries the user made. Reading what a

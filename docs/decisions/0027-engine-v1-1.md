@@ -206,8 +206,8 @@ values mean stale. A ref in both claims and releases is a `PlanError`. Modes mus
 result is sensitive if any part is. Each transform must parse and must leave everything outside its
 own items unchanged. Every constituent edit's postcondition is verified against the final composed
 bytes; a valid final parse alone is not enough. Conflicting constituent effects block the composed
-write, and a transform that fails turns its items into `Conflict`s. Until #18, overlapping edits are
-refused.
+write, and a transform that fails turns its items into `Conflict`s. The opt-in contract and the
+remaining overlap refusals are in [0041](0041-composing-file-edits.md).
 
 **Split of #16.** All three parts land before #17 writes anything, in this order for 16b and 16c.
 No release is needed between 16b and 16c, but each part must be correct on its own.

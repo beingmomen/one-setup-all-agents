@@ -336,10 +336,15 @@ class EditFile:
 
     The engine applies it atomically (docs/decisions/0006), verifies `expect_sha256`
     before writing (None means "the file must not exist"), and journals the change.
+
+    To share a file (0041), also supply a pure `postcondition` proving every claim and
+    removal on the final bytes. The transform must check its own edit against its immediate
+    input, including that nothing outside the declared items changed. Neither callback may
+    depend on anything but the supplied bytes and immutable inputs captured at planning.
     """
 
     path: Path
-    transform: Callable[[bytes | None], bytes]
+    transform: Callable[[bytes | None], bytes] = field(repr=False)
     expect_sha256: str | None
     description: str
     sensitive: bool = False  # new file gets mode 0600 instead of the umask default
@@ -347,6 +352,7 @@ class EditFile:
     claims: tuple[ItemRef, ...] = ()  # items this op creates or updates: they become `owned`
     releases: tuple[ItemRef, ...] = ()  # items this op removes: they leave `owned`
     affected: Affected = ()
+    postcondition: Callable[[bytes], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -527,6 +533,8 @@ class Plan:
     observed: Mapping[ItemRef, Observation] = field(default_factory=dict, repr=False, compare=False)
     #: What the shared config wants of each item, for all enabled and installed tools.
     wanted: Mapping[ItemRef, ItemValue] = field(default_factory=dict, repr=False, compare=False)
+    #: Even a refused composition must not change ownership via adoption or disowning.
+    composed_refs: frozenset[ItemRef] = field(default=frozenset(), repr=False, compare=False)
 
     @property
     def executable(self) -> list[Op]:

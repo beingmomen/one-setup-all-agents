@@ -37,6 +37,19 @@ from .journal import op_dir
 BACKUP_DIR = "files"
 
 
+class FileChangedError(BackupError):
+    """A regular file changed or disappeared while being described or captured."""
+
+
+@contextlib.contextmanager
+def _reading_file(path: Path):
+    """Only disappearance of the observed file is drift. Payload storage errors propagate."""
+    try:
+        yield
+    except FileNotFoundError as exc:
+        raise FileChangedError(f"{path.name} disappeared while it was being read") from exc
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -65,12 +78,10 @@ def describe(path: Path) -> dict:
         return {"state": "symlink", "target": target}
     real = Path(fsops.os_path(path))
     if kind == "file":
-        data = real.read_bytes()
-        return {
-            "state": "file",
-            "sha256": _sha256(data),
-            "mode": stat.S_IMODE(os.stat(real).st_mode),
-        }
+        with _reading_file(real):
+            data = real.read_bytes()
+            mode = stat.S_IMODE(os.stat(real).st_mode)
+        return {"state": "file", "sha256": _sha256(data), "mode": mode}
     if kind == "dir":
         marker = fsops.read_marker(real)
         if marker is None:
@@ -129,9 +140,10 @@ def capture(
     path = Path(path)
     state = dict(describe(path) if current is None else current)
     if state["state"] == "file":
-        data = path.read_bytes()
+        with _reading_file(path):
+            data = path.read_bytes()
         if _sha256(data) != state["sha256"]:
-            raise BackupError(f"{path.name} changed while it was being backed up")
+            raise FileChangedError(f"{path.name} changed while it was being backed up")
         ref = backup_ref(slot)
         target = payload_path(state_dir, op_id, ref)
         fsops.ensure_private_dir(target.parent)
@@ -171,10 +183,11 @@ def _payload(state_dir: Path, op_id: str, path: Path, state: dict) -> Path:
     return payload
 
 
-def _build(staged: Path, state: dict, payload: Path | None) -> None:
+def _build(staged: Path, state: dict, payload: Path | None, *, pinned: bool = False) -> None:
     """Make the entry that `state` describes at the absent path `staged`."""
     wanted = state["state"]
-    staged = Path(fsops.os_path(staged))
+    if not pinned:
+        staged = Path(fsops.os_path(staged))
     if wanted == "file":
         mode = state.get("mode")
         atomic_write(
@@ -182,6 +195,7 @@ def _build(staged: Path, state: dict, payload: Path | None) -> None:
             payload.read_bytes(),
             sensitive=mode is not None and (mode & 0o077) == 0,
             mode=None if fsops.IS_WINDOWS else mode,
+            pinned=pinned,
         )
     elif wanted == "copy_tree":
         fsops.copy_tree(payload, staged)
@@ -214,7 +228,7 @@ def _drop(staged: Path, aside: Path) -> None:
     fsops.remove_entry(staged)
 
 
-def settle(op_id: str, path: Path, state: dict) -> None:
+def settle(op_id: str, path: Path, state: dict, *, pinned: bool = False) -> None:
     """Clear up after a `restore` of `path` to `state` that was killed half way.
 
     Either the wanted entry was already in place, and the old one is dropped, or the old one is
@@ -222,6 +236,11 @@ def settle(op_id: str, path: Path, state: dict) -> None:
     """
     path = Path(path)
     staged, aside = fsops.swap_siblings(path, op_id)
+    if pinned:
+        # A pinned restore replaces a regular file in one step. It never moves anything aside.
+        fsops.check_pinned(path)
+        fsops.unlink_pinned(staged)
+        return
     if fsops.link_kind(aside) != "absent":
         if _matches(path, state):
             _drop(staged, aside)
@@ -258,7 +277,31 @@ def _check(path: Path, state: dict, name: str) -> None:
         raise BackupError(f"restoring {name} did not produce the recorded state")
 
 
-def restore(state_dir: Path, op_id: str, path: Path, state: dict) -> None:
+def _restore_pinned(path: Path, staged: Path, state: dict, payload: Path | None) -> None:
+    """Restore a composed edit without switching to the general link and directory swap."""
+    if state["state"] == "absent":
+        fsops.unlink_pinned(path)
+    else:
+        created = []
+        try:
+            for directory in reversed(fsops.missing_ancestors(path)):
+                fsops.check_pinned(directory, directory=True)
+                if fsops.make_pinned_dir(directory):
+                    created.insert(0, directory)
+            _build(staged, state, payload, pinned=True)
+            _check(staged, state, path.name)
+            fsops.rename_entry(staged, path, replace=True, pinned=True)
+        except BaseException:
+            fsops.unlink_pinned(staged)
+            fsops.remove_empty_dirs(created, pinned=True)
+            raise
+    fsops.check_pinned(path)
+    _check(path, state, path.name)
+
+
+def restore(
+    state_dir: Path, op_id: str, path: Path, state: dict, *, pinned: bool = False
+) -> None:
     """Put `path` back to the recorded `state`, then check that it really is.
 
     Whatever is at the path now is replaced, except a real folder without a marker (refused).
@@ -271,7 +314,9 @@ def restore(state_dir: Path, op_id: str, path: Path, state: dict) -> None:
         raise BackupError(f"unknown state {wanted!r}")
     if state.get("kind") == "junction" and not fsops.IS_WINDOWS:
         raise BackupError(f"{path.name} was a junction; junctions exist on Windows only")
-    settle(op_id, path, state)
+    if pinned and wanted not in ("absent", "file"):
+        raise BackupError(f"{path.name} has an invalid pinned before-state")
+    settle(op_id, path, state, pinned=pinned)
     current = describe(path)
     if states_match(current, state):
         return
@@ -279,6 +324,9 @@ def restore(state_dir: Path, op_id: str, path: Path, state: dict) -> None:
     if wanted in ("file", "copy_tree"):
         payload = _payload(state_dir, op_id, path, state)
     staged, aside = fsops.swap_siblings(path, op_id)
+    if pinned:
+        _restore_pinned(path, staged, state, payload)
+        return
     new_dirs = [] if wanted == "absent" else fsops.missing_ancestors(path)
     try:
         if wanted != "absent":

@@ -10,7 +10,9 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 import contract_applier
@@ -24,13 +26,14 @@ from one_setup_all_agents.adapters.codex import (
     decode_server,
     encode_server,
 )
-from one_setup_all_agents.engine import journal
+from one_setup_all_agents.engine import journal, preflight
 from one_setup_all_agents.model import (
     INSTRUCTIONS_KEY,
     Conflict,
     EditFile,
     Env,
     HeaderRef,
+    ItemRef,
     Kind,
     Link,
     McpServer,
@@ -991,6 +994,76 @@ class UneditableLayoutTests(Base):
         ops = self.plan_mcp({"a": self.stdio("a"), "b": self.stdio("b")})
         self.assertEqual({o.key for o in ops if isinstance(o, Conflict)}, {"a", "b"})
         self.assertTrue(path.is_file())
+
+
+class ComposedMcpTests(Base):
+    def test_native_checks_are_local_per_step_and_exact_on_the_final_file(self):
+        raw = (
+            b'\xef\xbb\xbf# keep\r\nvalues = [{flags = [true]}]\r\n'
+            b'[mcp_servers.demo]\r\ncommand = "old"\r\nextra = {flags = [1]}\r\n'
+        )
+        path = self.write_config(raw)
+        desired = {"demo": McpServer("demo", command="new")}
+        edit, = self.plan_mcp(desired, ["demo"])
+        other = replace(
+            edit, claims=(ItemRef("codex", Kind.HOOKS, "flag"),),
+            transform=lambda current: current.replace(b"# keep", b"flag = true\r\n# keep"),
+            postcondition=lambda final: tomllib.loads(final.decode("utf-8-sig"))["flag"] is True,
+        )
+        plan = preflight.finalize(self.env, Plan([other, edit]))
+        self.assertEqual(len(plan.work), 1)
+        receipt = self.applier.apply(plan)
+        final = path.read_bytes()
+        self.assertTrue(final.startswith(b"\xef\xbb\xbfflag = true\r\n# keep\r\n"))
+        self.assertNotIn(b"\n", final.replace(b"\r\n", b""))
+        self.assertTrue(edit.postcondition(final))
+        self.assertFalse(edit.postcondition(b"[broken"))
+        self.assertFalse(edit.postcondition(b""))
+        for value in (b"true", b"1.0"):
+            self.assertFalse(edit.postcondition(final.replace(b"[1]", b"[" + value + b"]")))
+        self.applier.undo(receipt)
+        self.assertEqual(path.read_bytes(), raw)
+        edited = edit.transform(raw).decode("utf-8-sig")
+        for text in (edited.replace("[true]", "[1]"), edited.replace("[1]", "[1.0]"), "["):
+            with mock.patch.object(toml_edit, "edit", return_value=text):
+                self.assertEqual(len(preflight.finalize(self.env, Plan([edit, other])).conflicts), 2)
+
+    def test_nested_float_zero_sign_survives_the_step_and_final_proof(self):
+        for zero, flipped in (("-0.0", "0.0"), ("0.0", "-0.0")):
+            raw = (
+                f"other = {{offsets = [{zero}]}}\n"
+                '[mcp_servers.demo]\ncommand = "old"\n'
+                f"extra = {{limits = [{zero}]}}\n"
+            ).encode()
+            self.write_config(raw)
+            (edit,) = self.plan_mcp({"demo": self.stdio("demo")}, ["demo"])
+            final = edit.transform(raw)
+            self.assertTrue(edit.postcondition(final))
+            with self.subTest(zero=zero, check="final server"):
+                changed = final.replace(
+                    f"limits = [{zero}]".encode(), f"limits = [{flipped}]".encode()
+                )
+                self.assertFalse(edit.postcondition(changed))
+            with self.subTest(zero=zero, check="untouched table"):
+                changed = final.decode().replace(f"offsets = [{zero}]", f"offsets = [{flipped}]")
+                with mock.patch.object(toml_edit, "edit", return_value=changed):
+                    with self.assertRaisesRegex(ValueError, "other than the planned servers"):
+                        edit.transform(raw)
+
+    def test_release_requires_a_table_and_actual_absence(self):
+        raw = b'[mcp_servers.demo]\ncommand = "old"\n'
+        self.write_config(raw)
+        remove, = self.plan_mcp({}, ["demo"])
+        self.assertTrue(remove.postcondition(b""))
+        for final in (raw, b"mcp_servers = []", b"mcp_servers = 1", b"[broken"):
+            self.assertFalse(remove.postcondition(final))
+            other = replace(
+                remove, claims=(ItemRef("codex", Kind.HOOKS, "flag"),), releases=(),
+                transform=lambda current: final, postcondition=lambda data: True,
+            )
+            plan = preflight.finalize(self.env, Plan([remove, other]))
+            self.assertEqual(len(plan.conflicts), 2)
+            self.assertFalse(plan.work)
 
 
 # -- skills --------------------------------------------------------------------------------------

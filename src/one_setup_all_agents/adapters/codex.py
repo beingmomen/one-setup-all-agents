@@ -81,9 +81,11 @@ on Linux and macOS with a live tool, and anything on macOS at all (CI only).
 from __future__ import annotations
 
 import json
+import math
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -243,10 +245,14 @@ def parse_config(path: Path, raw: bytes | None) -> _Config:
     if not raw.strip():
         return _Config(path, raw, {}, {})
     doc = _parse(raw, path.name)
+    return _Config(path, raw, doc, dict(_servers(doc)))
+
+
+def _servers(doc: dict) -> dict:
     servers = doc.get("mcp_servers", {})
     if not isinstance(servers, dict):
         raise ConfigUnreadable('"mcp_servers" is not a table')
-    return _Config(path, raw, doc, dict(servers))
+    return servers
 
 
 # -- neutral model <-> Codex table ---------------------------------------------------------------
@@ -615,12 +621,43 @@ def _apply_edit(current: bytes | None, spec: _McpEdit) -> bytes:
 
 def _without(doc: dict, names: Sequence[str]) -> dict:
     out = dict(doc)
-    servers = {k: v for k, v in out.get("mcp_servers", {}).items() if k not in names}
+    servers = {k: v for k, v in _servers(doc).items() if k not in names}
     if servers:
         out["mcp_servers"] = servers
     else:
         out.pop("mcp_servers", None)
     return out
+
+
+def _native_equal(left: object, right: object) -> bool:
+    """TOML distinguishes booleans, integers and floats, also inside arrays and tables."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _native_equal(v, right[k]) for k, v in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _native_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float) and left == right == 0.0:
+        return math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
+
+
+def _holds(doc: dict, spec: _McpEdit) -> bool:
+    servers = _servers(doc)
+    return all(_native_equal(servers.get(n), table) for n, table in spec.upserts) and all(
+        n not in servers for n in spec.removes
+    )
+
+
+def _postcondition(raw: bytes, spec: _McpEdit) -> bool:
+    try:
+        return _holds(_parse(raw, "the file"), spec)
+    except ConfigUnreadable:
+        return False
 
 
 def _check_result(old_doc: dict, new_text: str, spec: _McpEdit) -> None:
@@ -629,17 +666,10 @@ def _check_result(old_doc: dict, new_text: str, spec: _McpEdit) -> None:
         new_doc = tomllib.loads(new_text)
     except ValueError as exc:
         raise ValueError(f"the edited Codex config does not parse ({exc})") from exc
-    if _without(new_doc, spec.names) != _without(old_doc, spec.names):
+    if not _native_equal(_without(new_doc, spec.names), _without(old_doc, spec.names)):
         raise ValueError("the edit would change something other than the planned servers")
-    servers = new_doc.get("mcp_servers", {})
-    for name, entry in spec.upserts:
-        if servers.get(name) != entry:
-            raise ValueError(
-                f"the edited Codex config does not hold the server {mask_name(name)!r}"
-            )
-    for name in spec.removes:
-        if name in servers:
-            raise ValueError(f"the edited Codex config still holds the server {mask_name(name)!r}")
+    if not _holds(new_doc, spec):
+        raise ValueError("the edited Codex config does not hold the planned servers")
 
 
 # -- the adapter ---------------------------------------------------------------------------------
@@ -916,7 +946,8 @@ class CodexAdapter(ToolAdapter):
             upserts.append((name, _patched(old, fresh) if isinstance(old, dict) else fresh))
             claimed.append(name)
         removals = tuple(n for n in sorted(owned - desired.keys()) if n in config.servers)
-        spec = _McpEdit(tuple(upserts), removals)
+        # Native extensions can include mutable tables and arrays from the cached parse.
+        spec = _McpEdit(tuple(deepcopy(upserts)), removals)
         if not spec.empty:
             try:
                 _apply_edit(config.raw, spec)  # a dry run on the very bytes the engine will pass
@@ -937,6 +968,7 @@ class CodexAdapter(ToolAdapter):
                         sensitive=True,
                         claims=tuple(ItemRef(self.id, Kind.MCP, n) for n in claimed),
                         releases=tuple(ItemRef(self.id, Kind.MCP, n) for n in removals),
+                        postcondition=lambda raw, spec=spec: _postcondition(raw, spec),
                     )
                 )
         if gaps:

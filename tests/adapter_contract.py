@@ -19,6 +19,7 @@ What it checks, per capability the adapter declares:
 - a second plan after the apply is empty (`Plan.is_empty`)
 - undo returns the whole home to its earlier bytes (files, folders, links); absent stays absent
 - `detect`, `paths`, `read_*` and every `plan_*` write nothing
+- file transforms and final predicates are deterministic without access to the backing file
 - entries the user made (not owned) are left alone; an owned entry that left `desired` goes
 - an existing, unowned destination is a `Conflict`, never an overwrite
 - every path an adapter names stays under the `Env` it was given
@@ -412,6 +413,57 @@ class AdapterContract:
                 touch_everything(h.changed(d))
                 touch_everything(h.reduced(d))
                 self.assertEqual(h.snap(), after_sync, "an update/removal plan wrote to disk")
+
+    def test_file_callbacks_are_pure(self):
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                h = Harness(self, seed)
+                desired = h.desired()
+                self._check_edits(h, h.plan(desired))
+                h.sync(desired)
+                self._check_edits(h, h.plan(h.changed(desired)))
+                self._check_edits(h, h.plan(h.reduced(desired)))
+
+    def _check_edits(self, h: Harness, plan: Plan):
+        for op in plan.executable:
+            if not isinstance(op, EditFile):
+                continue
+            self.assertTrue(is_under(op.path.resolve(), h.root))
+            old = op.path.read_bytes() if op.path.exists() else None
+
+            def invoke():
+                before = snapshot(h.root)  # including state
+                try:
+                    result = op.transform(old)
+                    self.assertIsInstance(result, bytes, "a transform must return bytes")
+                    self.assertTrue(snapshot(h.root) == before, "a transform wrote to disk")
+                    if op.postcondition is not None:
+                        self.assertIs(op.postcondition(result), True, "postcondition failed")
+                        self.assertTrue(snapshot(h.root) == before, "a postcondition wrote to disk")
+                except Exception as exc:
+                    if isinstance(exc, AssertionError):
+                        raise
+                    self.fail(f"file callback raised {type(exc).__name__}")
+                return result
+
+            expected = invoke()
+            self.assertTrue(invoke() == expected, "non-deterministic transform")
+            missing = []
+            for parent in op.path.parents:
+                if parent.exists():
+                    break
+                missing.append(parent)
+            op.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                op.path.write_bytes(b"changed after planning")
+                self.assertTrue(invoke() == expected, "transform read the backing file")
+            finally:
+                if old is None:
+                    op.path.unlink(missing_ok=True)
+                else:
+                    op.path.write_bytes(old)
+                for parent in missing:
+                    parent.rmdir()
 
     def test_reading_what_a_plan_produces_returns_the_desired_state(self):
         for seed in (False, True):
