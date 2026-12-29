@@ -93,7 +93,8 @@ Transport is inferred from whether `command` or `url` is present (there is no `t
 
 ### Disable a server in selected tools
 
-Edit `mcp.jsonc` by hand. In the example above, Antigravity stores the local server switched
+Use `all-agents resolve --tool codex --item demo-server` or edit `mcp.jsonc` by hand.
+In the example above, Antigravity stores the local server switched
 off. OpenCode and Codex store the remote server switched off, Claude Code gets it active,
 and Antigravity is outside its targets. Remove an ID from `disabled_for` to turn the server
 back on there when globally enabled. A global `"enabled": false` wins everywhere in scope
@@ -108,10 +109,12 @@ To withdraw an owned entry, set `tools` to the remaining targets and remove the 
 `disabled_for`. Omitting `tools` targets all enabled tools. Normal baseline and deletion
 checks still apply. A per-tool disable on Claude Code conflicts because it has no switch.
 The entry, ownership and baseline stay unchanged, including when the entry is missing.
-Foreign literal headers remain protected. Only skip is available for that request in
-`resolve`. A promotion from a tool correctly switched off can change the shared command
-while retaining the global switch and selectors. A switch mismatch blocks promotion.
-Import never infers a disable list.
+Foreign literal headers remain protected. Name the server in `resolve` and choose `enable`
+here to clear that request in the source alone. A later sync may install the server.
+
+A promotion from a tool correctly switched off can change the shared command while retaining
+the global switch and selectors. A switch mismatch blocks promotion. Import never infers a
+disable list.
 
 Global disable on Claude Code skips installation, removes safe owned entries and keeps
 foreign or unsafe entries. Use `status --details` to see each effect in the MCP capability
@@ -425,7 +428,17 @@ See the individual reports in [`docs/verification/`](verification/) and the [Sup
 - **No loss without a word:** `import` and `promote` are also blocked when the tool has something that the shared config cannot hold exactly. For Antigravity that includes every header, because it does not expand variables there.
 - **Settings that only one tool knows:** `resolve` names them, and says that the shared config does not get them; they stay in the tool. A setting that may limit what the server can do, such as `enabled_tools`, `disabled_tools` or `blocked_hosts`, blocks `import` and `promote`, because the other tools would get the server without the limit. An empty one blocks them too, except an empty list of what is forbidden, such as `disabled_tools: []`: that one forbids nothing. It is only named, as are a setting that gives a right, such as `autoApprove`, and a limit that is `false`, such as `disabled`.
 - **References in a command:** `${NAME}`, `{env:NAME}` or `{file:PATH}` in `command`, `args`, `url`, `cwd` or a value of `env` blocks `import` and `promote`, because the other tools would take it as plain text. What `mcp.jsonc` already has there stays as it is.
-- **On and off:** `resolve` does not turn a server on or off for all tools. A server that is turned off in the tool cannot be imported, and `promote` is blocked when only one side is turned off.
+- **On and off:** Name a server with `--item` to see applicable `enable` or `disable` choices
+  even when it is in sync. Changes for one tool never propagate. A server that is off in
+  the tool cannot be imported, and `promote` is blocked when only one side is off.
+- **Global disable** asks about every target without a switch, including inactive ones.
+  Choosing removal everywhere sets `enabled` to false and retains individual exclusions.
+  Choosing keep everywhere clears those tools' exclusions and disables all targets with
+  switches. The source cannot express mixed answers. Global enable preserves exclusions,
+  including unsupported ones.
+- **Immediate effects** are listed separately from later sync work. Foreign members stay
+  unowned. If ordinary sync would change other native fields too, the policy edit leaves
+  the existing member and baseline alone.
 - **`remove-shared` checks every enabled tool first:** If one of them cannot be read, or has a server whose name differs only in upper or lower case, it is blocked. A server that you added to a tool yourself stays there.
 - **Several versions:** If other tools hold another version of the server, `resolve` shows them and asks which one the shared config gets. The tool you named then gets that version too. A version is offered only if `promote` from that tool would be possible.
 

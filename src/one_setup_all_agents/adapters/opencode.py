@@ -99,6 +99,8 @@ from ._common import (
     sha256_hex,
     stored_item,
     stored_keys,
+    switch_change,
+    unambiguous_switch,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -670,6 +672,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class OpenCodeAdapter(ToolAdapter):
+    mcp_atomic_replace: ClassVar[bool] = True
     mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "opencode"
     label: ClassVar[str] = "OpenCode"
@@ -788,6 +791,18 @@ class OpenCodeAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def policy_structure(self, raw, name, *, writing):
+        if not writing or not raw or not raw.strip():
+            return True
+        container, legacy = _locate(parse_jsonc(raw))
+        return container is None or unambiguous_switch(
+            raw, (*container, name), "enabled" if legacy else "disabled"
+        )
+
+    def switch_only(self, env, before, after, enabled):
+        key = "enabled" if load_config(self.paths(env, Scope.GLOBAL).mcp).v1 else "disabled"
+        return switch_change(before, after, enabled, key)
 
     def planned_member(
         self, env: Env, scope: Scope, name: str, ops: Sequence[Op]

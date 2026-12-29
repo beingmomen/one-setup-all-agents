@@ -81,7 +81,6 @@ on Linux and macOS with a live tool, and anything on macOS at all (CI only).
 from __future__ import annotations
 
 import json
-import math
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -134,7 +133,9 @@ from ._common import (
     sha256_hex,
     stored_item,
     stored_keys,
+    switch_change,
 )
+from ._common import native_equal as _native_equal
 from .base import ConfigUnreadable, ToolAdapter
 
 CONFIG_HOME_ENV = "CODEX_HOME"
@@ -629,21 +630,6 @@ def _without(doc: dict, names: Sequence[str]) -> dict:
     return out
 
 
-def _native_equal(left: object, right: object) -> bool:
-    """TOML distinguishes booleans, integers and floats, also inside arrays and tables."""
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _native_equal(v, right[k]) for k, v in left.items()
-        )
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _native_equal(a, b) for a, b in zip(left, right, strict=True)
-        )
-    if isinstance(left, float) and left == right == 0.0:
-        return math.copysign(1.0, left) == math.copysign(1.0, right)
-    return left == right
 
 
 def _holds(doc: dict, spec: _McpEdit) -> bool:
@@ -680,6 +666,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class CodexAdapter(ToolAdapter):
+    mcp_atomic_replace: ClassVar[bool] = True
     mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "codex"
     label: ClassVar[str] = "Codex"
@@ -825,6 +812,10 @@ class CodexAdapter(ToolAdapter):
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).servers)
+
+    def switch_only(self, env, before, after, enabled):
+        key = "enabled"
+        return switch_change(before, after, enabled, key)
 
     def planned_member(
         self, env: Env, scope: Scope, name: str, ops: Sequence[Op]

@@ -7,7 +7,7 @@ This updates the source layout of [0015](0015-source-layout-v1.md) and
 in [0011](0011-claude-code-adapter.md), the shared skill links of
 [0012](0012-codex-adapter-and-shared-links.md), and adds a capability flag to the adapter interface
 of [0009](0009-adapter-interface-v1.md). It is implemented by #18, except `drift_warning`, which is
-accepted by #19. Manual per-tool MCP disable, adapter capabilities and global-disable reporting are implemented. Resolve disable and enable actions, shared skill folders and drift warnings remain pending.
+accepted by #19. Manual per-tool MCP disable, adapter capabilities and global-disable reporting are implemented. MCP disable and enable in resolve are implemented in [0042](0042-resolve-mcp-policy.md). Shared skill folders and drift warnings remain pending.
 
 ## Context
 

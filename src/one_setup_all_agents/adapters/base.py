@@ -82,6 +82,7 @@ class ToolAdapter(ABC):
     """Base class for one AI coding tool."""
 
     #: Short stable id used on the command line and in the journal.
+    mcp_atomic_replace: ClassVar[bool] = False
     mcp_disable_supported: ClassVar[bool] = False
     id: ClassVar[str]
     #: Human-readable name.
@@ -151,6 +152,14 @@ class ToolAdapter(ABC):
         problems, instead of per item (docs/decisions/0024).
         """
         return UNKNOWN
+
+    def policy_structure(self, raw: bytes | None, name: str, *, writing: bool) -> bool:
+        """Extra checks on the exact MCP storage snapshot, beyond raw_keys and raw_member."""
+        return True
+
+    def switch_only(self, env: Env, before: bytes, after: bytes, enabled: bool) -> bool:
+        """Can this adapter prove that only its effective switch changes?"""
+        return False
 
     def planned_member(
         self, env: Env, scope: Scope, name: str, ops: Sequence[Op]

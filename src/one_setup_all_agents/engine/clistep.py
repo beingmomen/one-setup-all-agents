@@ -36,6 +36,8 @@ class CliObserver:
     local: Callable[[ItemRef, bytes | None | Unknown, str], bytes | None | Unknown] = (
         lambda _ref, _member, _basis: UNKNOWN
     )
+    #: Extra storage checks required by opted-in CLI entries, including after restart.
+    guarded_member: Callable[[ItemRef], bytes | None | Unknown] | None = None
 
 
 @dataclass(frozen=True)
@@ -68,12 +70,15 @@ def storage_id(path: Path | None) -> str | None:
     return hashlib.sha256(fsops.resolved(path).encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def observe(observer: CliObserver | None, ref: ItemRef) -> Observed:
+def observe(observer: CliObserver | None, ref: ItemRef, *, guarded: bool = False) -> Observed:
     """Look at `ref` now. Whatever goes wrong gives an unknown state, which matches nothing."""
     if observer is None:
         return Observed(None, UNKNOWN)
     try:
-        return Observed(storage_id(observer.storage(ref)), observer.member(ref))
+        member = observer.guarded_member if guarded else observer.member
+        if member is None:
+            return Observed(None, UNKNOWN)
+        return Observed(storage_id(observer.storage(ref)), member(ref))
     except Exception:
         return Observed(None, UNKNOWN)
 

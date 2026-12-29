@@ -81,6 +81,8 @@ from ..model import (
     Observation,
     Op,
     Plan,
+    RecordBaseline,
+    RunCli,
     Scope,
     SkillRef,
     Transfer,
@@ -90,6 +92,7 @@ from ..model import (
 )
 from ..model import Link as LinkOp
 from ..reader import ToolReading, read_tool
+from . import _policy
 from ._cli import cli_observer
 from ._drift import ToolView, observe
 
@@ -160,7 +163,10 @@ class Batch:
     secret_warnings: Mapping[ItemRef, tuple[SecretWarning, ...]] = field(default_factory=dict)
     #: The skill folders that go into the shared config, as they were read.
     imports: Mapping[ItemRef, skill_tree.Staged] = field(default_factory=dict, repr=False)
-    #: The skills that were read for an `import` and cannot be copied: it is not offered again.
+    #: Prospective sync evidence, including consumers outside the write scope.
+    policy: Mapping[ItemRef, _policy.Effect] = field(default_factory=dict, repr=False)
+    routes: Mapping = field(default_factory=dict, repr=False)
+    #: The skills whose import failed its content check.
     refused_content: Set[ItemRef] = frozenset()
 
 
@@ -288,7 +294,7 @@ class World:
 
     # -- what can be chosen --------------------------------------------------------------------
 
-    def finding(self, record: Record) -> Finding:
+    def finding(self, record: Record, *, named=False) -> Finding:
         """`record` with the actions that work, each tried on its own."""
         offered = resolve.choices_for(record)
         refused, stays_behind, warnings = {}, (), ()
@@ -300,6 +306,15 @@ class World:
             stays_behind += batch.stays_behind.get(record.ref, ())
             warnings += batch.secret_warnings.get(record.ref, ())
         choices = tuple(choice for choice in offered if choice not in refused)
+        policy = {}
+        if (
+            named
+            and record.kind is Kind.MCP
+            and record.ref in self.items
+            and record.state is not State.UNREADABLE
+        ):
+            policy = _policy.options(self, record)
+            choices += tuple(c for c in resolve.POLICY if c.value in policy.get("scopes", {}))
         is_text = record.kind is Kind.INSTRUCTIONS
         is_tried = record.kind is not Kind.MCP
         if is_tried and not choices and record.recommendation is Recommendation.RESOLVE:
@@ -314,8 +329,9 @@ class World:
         return Finding(
             record,
             choices=choices,
+            policy=policy,
             refused=refused,
-            blockers=() if offered else resolve.why_no_choice(record, file),
+            blockers=() if offered or choices else resolve.why_no_choice(record, file),
             stays_behind=stays_behind,
             shared=self._shared(record),
             secret_warnings=warnings,
@@ -915,6 +931,12 @@ class World:
         )
 
     def _mcp_part(self, ref: ItemRef, decision: Decision, wishes: _Wishes) -> None:
+        if decision.choice in resolve.POLICY:
+            try:
+                wishes.entries[ref.key] = _policy.candidate(self, ref, decision)
+            except Refused as exc:
+                wishes.blockers[ref] = [str(exc)]
+            return
         for tool in {ref.tool, decision.origin or ref.tool}:
             if ref.key in blocked_names(self.adapters[tool], self.desired[tool]):
                 wishes.blockers[ref] = [DISABLE_REASON]
@@ -1020,13 +1042,20 @@ class World:
         if refused:
             return Batch(decisions, _frozen(refused))
 
+        policies = {r: d for r, d in mcp.items() if d.choice in resolve.POLICY}
+        try:
+            effects = _policy.evaluate(self, policies, source, desired)
+        except Refused as exc:
+            return Batch(decisions, {None: (str(exc),)})
         parts = [
             self._plan_text(ref, decision, desired[self.tool], wishes)
             for ref, decision in texts.items()
         ]
         if mcp:
-            parts.append(self._plan_mcp(mcp, desired[self.tool], wishes.approved, wishes.adopt))
-        widened = self._widened(decisions, source, desired, spread)
+            parts.append(
+                self._plan_mcp(mcp, desired[self.tool], wishes.approved, wishes.adopt, effects)
+            )
+        widened = self._widened(decisions, source, desired, spread, effects)
         parts += widened.parts
         if skills:
             parts.append(self._plan_skills(skills, desired, wishes, widened.skills))
@@ -1044,6 +1073,7 @@ class World:
                 parts[0].plan if parts else self._no_op_plan(),
                 ops=[*written, *(op for part in parts for op in part.plan.ops)],
                 observed=observed,
+                wanted=wanted_items([v.adapter for v in self.views.values()], desired),
             )
             try:
                 plan = preflight.finalize(self.env, plan)
@@ -1074,9 +1104,32 @@ class World:
         }
         removals = {ref: op for op in plan.executable for ref in op.releases}
         text_edit = next((edit for edit in edits if edit.content is not None), None)
+        stored = {ref: pair for part in parts for ref, pair in part.stored.items()}
+        try:
+            routes = _policy.storage(self, plan.executable) if effects else {}
+            if effects:
+                for ref in effects.keys() & stored.keys():
+                    _policy.verify_final_switch(self, ref, plan.executable)
+                for op in plan.executable:
+                    if isinstance(op, RunCli) and not _policy.evidence(self, op.subject).writable:
+                        raise Refused("ambiguous MCP container; cannot safely run the CLI")
+        except Refused as exc:
+            return Batch(decisions, {None: (str(exc),)})
+        for ref, effect in effects.items():
+            if ref.tool != self.tool and ref not in spread.shown:
+                continue
+            if effect.work in ("claim", "release"):
+                if stored.get(ref) != (effect.seen.member, effect.after):
+                    return Batch(
+                        decisions, {ref: ("final native change differs from guarded sync",)}
+                    )
+            elif ref in stored:
+                return Batch(decisions, {ref: ("unexpected policy write",)})
         return Batch(
             decisions,
             {},
+            policy=effects,
+            routes=routes,
             plan=plan,
             source=source,
             adopt=adopt,
@@ -1088,7 +1141,7 @@ class World:
                 for ref in wishes.grants
             ),
             settled=(*(r for part in parts for r in part.settled), *adopt, *disown),
-            stored={ref: pair for part in parts for ref, pair in part.stored.items()},
+            stored=stored,
             spread_shown={ref: item.member for ref, item in spread.shown.items()},
             lost_comments=tuple(c for edit in edits for c in edit.lost_comments),
             lost_in_tool=lost_in_tool,
@@ -1102,9 +1155,15 @@ class World:
         desired: DesiredState,
         approved: Mapping[ItemRef, bool],
         adopt: Sequence[ItemRef],
+        effects: Mapping[ItemRef, _policy.Effect],
     ) -> _Planned:
         """The servers of this tool. `approved` are those that may be written, and whether each
         must be there then; `adopt` are in the tool already."""
+        guarded = {r: e for r, e in effects.items() if r in decisions and e.work}
+        decisions = {
+            r: d for r, d in decisions.items() if d.choice not in resolve.POLICY or r in guarded
+        }
+        approved = {r: v for r, v in approved.items() if r not in effects}
         protected = blocked_names(self.adapter, desired)
         problems = {
             ref: [DISABLE_REASON] for ref in (*decisions, *approved, *adopt) if ref.key in protected
@@ -1123,7 +1182,10 @@ class World:
 
         items = {ref: self.items[ref] for ref in decisions}
         shown = {ref: Observation(item.member, item.view) for ref, item in items.items()}
+        moves = {r: e.work == "claim" for r, e in guarded.items() if e.work != "baseline"}
+        expected = {**approved, **moves}
         want = {ref.key: servers[ref.key] for ref, there in approved.items() if there}
+        want.update({r.key: servers[r.key] for r in guarded})
         plan = plan_items(
             self.env,
             self.adapter,
@@ -1136,10 +1198,20 @@ class World:
             ),
             [ref.key for ref in approved],
             shown,
+            guarded=[r.key for r in guarded],
         )
-        part = _Planned(
-            plan, _in_the_way(plan, approved), adopt=(*adopt, *same), settled=tuple(approved)
-        )
+        problems = _in_the_way(plan, expected)
+        if guarded:
+            claims = {r for op in plan.executable for r in op.claims}
+            releases = {r for op in plan.executable for r in op.releases}
+            records = {r for op in plan.ops if isinstance(op, RecordBaseline) for r in op.refs}
+            if (
+                claims != {r for r, v in expected.items() if v}
+                or releases != {r for r, v in expected.items() if not v}
+                or records != guarded.keys() - moves.keys()
+            ):
+                problems[None] = ["guarded ownership or baseline effects changed"]
+        part = _Planned(plan, problems, adopt=(*adopt, *same), settled=tuple(expected))
         if part.blockers:
             return part
         if any(isinstance(op, EditFile) and op.postcondition is not None for op in plan.ops):
@@ -1195,6 +1267,14 @@ class World:
         for tool, world in worlds.items():
             for ref in refs:
                 theirs = replace(ref, tool=tool)
+                if batch.decisions[ref].choice in resolve.POLICY:
+                    effect = batch.policy.get(theirs)
+                    if effect and effect.work and theirs in seen:
+                        offered.setdefault(tool, []).append(ref)
+                        shown[theirs] = seen[theirs]
+                    elif effect:
+                        refused.setdefault(tool, []).append((ref, effect.message))
+                    continue
                 if theirs.kind in unread[tool]:
                     reason = f"its {ref.kind.value} cannot be read"
                     refused.setdefault(tool, []).append((ref, reason))
@@ -1284,9 +1364,11 @@ class World:
         source: SourceConfig,
         desired: Mapping[str, DesiredState],
         spread: Spread,
+        effects: Mapping[ItemRef, _policy.Effect] | None = None,
     ) -> _Widened:
         """What the tools of `spread` bring into the plan. Each tool is planned by its own adapter,
         for its approved items alone; the skills are planned with those of the selected tool."""
+        effects = effects or {}
         found = _Widened()
         texts: list[tuple[Path, int, ItemRef]] = []  # the files with instructions so far
         for tool, chosen in spread.offered.items():
@@ -1295,6 +1377,13 @@ class World:
             skills: dict[ItemRef, bool] = {}
             for ref in chosen:
                 theirs, decision = replace(ref, tool=tool), decisions[ref]
+                if decision.choice in resolve.POLICY and (
+                    decision.scope != "global" or theirs not in effects or not effects[theirs].work
+                ):
+                    found.add(
+                        _Planned(Plan(), {theirs: ["policy effect no longer eligible"]}), [theirs]
+                    )
+                    continue
                 if ref.kind is Kind.MCP and ref.key in blocked_names(world.adapter, desired[tool]):
                     found.add(_Planned(Plan(), {theirs: [DISABLE_REASON]}), [theirs])
                     continue
@@ -1312,7 +1401,7 @@ class World:
                     world._widen_text(theirs, decision, source, desired[tool], texts, found)
             if mcp:
                 approved = {ref: ref.key in desired[tool].mcp for ref in mcp}
-                part = world._plan_mcp(mcp, desired[tool], approved, ())
+                part = world._plan_mcp(mcp, desired[tool], approved, (), effects)
                 found.add(part, mcp)
             if skills:
                 found.skills.append((world, skills))
@@ -1377,10 +1466,23 @@ class World:
         would plan for the kinds of the chosen items then. Only looked at: nothing of it runs."""
         key = tuple(
             sorted(
-                (ref.tool, ref.kind.value, ref.key, d.choice.value, d.origin or "")
+                (
+                    ref.tool,
+                    ref.kind.value,
+                    ref.key,
+                    d.choice.value,
+                    d.origin or "",
+                    d.scope,
+                    d.answers,
+                )
                 for ref, d in batch.decisions.items()
             )
         )
+        if batch.policy:
+            key += tuple(
+                (name, entry.server.enabled, entry.disabled_for, entry.tools)
+                for name, entry in sorted(batch.source.servers.items())
+            )
         if key not in self._oracles:
             desired = desired_all(batch.source or self.source, list(self.views))
             if batch.imports:
@@ -1397,7 +1499,11 @@ class World:
 
     def later(self, batch: Batch) -> list[tuple[str, ItemRef, str]]:
         """`(tool, item, what the next sync does there)` for the shared items that change."""
-        changed = [r for r, d in batch.decisions.items() if d.choice in resolve.WRITES_SOURCE]
+        changed = [
+            r
+            for r, d in batch.decisions.items()
+            if d.choice in resolve.WRITES_SOURCE and d.choice not in resolve.POLICY
+        ]
         if not changed or not self.others:
             return []
         desired, plan = self._after_plan(batch)
@@ -1516,12 +1622,15 @@ class World:
             return "keeps it there, because all-agents did not put it there"
         return None  # equal, absent on both sides, or never meant for this tool
 
-    def _gap(self, ref: ItemRef, server: McpServer) -> str:
+    def _gap(self, ref: ItemRef, server: McpServer, state=None) -> str:
         """What the tool cannot store of `server`, in the words of its adapter; empty: nothing."""
-        if ref.key in blocked_names(self.adapters[ref.tool], self.desired[ref.tool]):
+        if ref.key in blocked_names(self.adapters[ref.tool], state or self.desired[ref.tool]):
             return DISABLE_REASON
+        owned = frozenset({ref.key})
+        if state is not None and ref.key not in self.views[ref.tool].owned.get("mcp", ()):
+            owned = frozenset()
         ops = self.adapters[ref.tool].plan_mcp(
-            self.env, Scope.GLOBAL, {ref.key: server}, frozenset({ref.key})
+            self.env, Scope.GLOBAL, {ref.key: server}, owned
         )
         reasons = [op.reason for op in ops if isinstance(op, Unsupported)]
         parts = "; ".join(reasons).split("; ")
@@ -1557,6 +1666,19 @@ class World:
         if _shared_parts(now) != _shared_parts(self.source) or now.tools != self.source.tools:
             raise PlanError(f"the shared config changed; {preflight.AGAIN}")
         try:
+            if batch.policy:
+                try:
+                    policies = {
+                        r: d for r, d in batch.decisions.items() if d.choice in resolve.POLICY
+                    }
+                    desired = desired_all(batch.source, list(self.views))
+                    if (
+                        _policy.storage(self, batch.plan.executable) != batch.routes
+                        or _policy.evaluate(self, policies, batch.source, desired) != batch.policy
+                    ):
+                        raise PlanError(f"MCP policy evidence changed; {preflight.AGAIN}")
+                except Refused as exc:
+                    raise PlanError(str(exc)) from exc
             for ref, shown in (*batch.origins.items(), *batch.spread_shown.items()):
                 is_same = observer.member(ref) == shown
                 if is_same and ref.kind is Kind.MCP:  # the reader ignores some edits
@@ -1602,6 +1724,12 @@ class World:
         if _shared_parts(now) != _shared_parts(batch.source):
             raise StaleError("the shared config is not as it was shown")
         desired = desired_all(now, list(self.views))
+        for ref, effect in batch.policy.items():
+            if effect.work == "baseline" and (ref.tool == self.tool or ref in batch.spread_shown):
+                if observer.member(ref) != effect.seen.member:
+                    raise StaleError("the member to record differs from the preview")
+            if ref in batch.stored and observer.member(ref) != effect.after:
+                raise StaleError("the native MCP result differs from the preview")
         for ref in batch.settled:
             wanted = desired[ref.tool].items(ref.kind).get(ref.key)
             if not observer.view(ref, observer.member(ref), wanted).agrees:
@@ -1612,6 +1740,8 @@ class World:
 def _spreads(ref: ItemRef, decision: Decision) -> bool:
     """Can this choice reach other tools in the same run (docs/decisions/0039)? An imported skill
     gets to them with the next `sync`, and `delete-local` is about one tool."""
+    if decision.choice in resolve.POLICY:
+        return decision.scope == "global"
     if decision.choice is Choice.DELETE_LOCAL:
         return False
     return ref.kind is not Kind.SKILLS or decision.choice is not Choice.IMPORT

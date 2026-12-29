@@ -386,6 +386,8 @@ class _Run:
             before_fingerprint=self.left.get(op.subject, op.before),
             after_fingerprint=None,
         )
+        if self.observer is not None and self.observer.guarded_member is not None:
+            entry["guarded_storage"] = True
         self.op.append(entry)
         try:  # after the write-ahead, so that nothing slow comes between this look and the launch
             self._check_place(op, place)  # so `storage` is the identity that the plan had
