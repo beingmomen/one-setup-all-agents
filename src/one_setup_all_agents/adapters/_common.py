@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -655,3 +656,61 @@ def parse_version(output: str, *, prefer: str | None = None) -> str | None:
             return parse_version(match.group(1))
     match = _VERSION.search(text)
     return match.group(1) if match else None
+
+
+def native_equal(left: object, right: object) -> bool:
+    """TOML distinguishes booleans, integers and floats, also inside arrays and tables."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            native_equal(v, right[k]) for k, v in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            native_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float) and left == right == 0.0:
+        return math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
+
+
+def unambiguous_switch(raw: bytes, path: tuple[str, ...], switch: str) -> bool:
+    """Inspect the target in JSONC before normal dict decoding discards repeated keys."""
+    class Pairs(list):
+        pass
+
+    node = json.loads(jsonc.strip_jsonc(decode_text(raw)[0]), object_pairs_hook=Pairs)
+    for key in path:
+        if not isinstance(node, Pairs):
+            return False
+        values = [v for k, v in node if k == key]
+        if not values:
+            return True
+        if len(values) != 1:
+            return False
+        node = values[0]
+    if not isinstance(node, Pairs):
+        return False
+    flags = [(k, v) for k, v in node if k in ("enabled", "disabled")]
+    return not flags or (
+        len(flags) == 1 and flags[0][0] == switch and isinstance(flags[0][1], bool)
+    )
+
+
+def switch_change(before: bytes, after: bytes, enabled: bool, key: str) -> bool:
+    """Compare full native objects. Missing switches mean enabled."""
+    other = "disabled" if key == "enabled" else "enabled"
+    try:
+        left, right = json.loads(before), json.loads(after)
+        if any(not isinstance(obj, dict) or other in obj for obj in (left, right)):
+            return False
+        default = key == "enabled"
+        target = enabled if default else not enabled
+        return (
+            left.pop(key, default) is (not target)
+            and right.pop(key, default) is target
+            and native_equal(left, right)
+        )
+    except (ValueError, RecursionError):
+        return False

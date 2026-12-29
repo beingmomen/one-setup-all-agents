@@ -792,6 +792,33 @@ class ClaudeCodeAdapter(ToolAdapter):
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
 
+    def policy_structure(self, raw, name, *, writing):
+        if raw is None or not raw.strip():
+            return True
+
+        class Pairs(list):
+            pass
+
+        try:
+            def checked(pairs):
+                if writing and len(dict(pairs)) != len(pairs):
+                    raise ValueError("duplicate object key")
+                return Pairs(pairs)
+
+            root = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=checked)
+            if not isinstance(root, Pairs):
+                return False
+            groups = [v for k, v in root if k == "mcpServers"]
+            if not groups:
+                return True
+            if len(groups) != 1 or not isinstance(groups[0], Pairs):
+                return False
+            keys = [key for key, _ in groups[0]]
+            matches = [key for key in keys if key.casefold() == name.casefold()]
+            return matches in ([], [name])
+        except (ValueError, RecursionError):
+            return False
+
     def planned_member(
         self, env: Env, scope: Scope, name: str, ops: Sequence[Op]
     ) -> bytes | None | Unknown:

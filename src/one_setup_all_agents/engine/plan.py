@@ -293,6 +293,7 @@ def _plan_owned(
     state: DesiredState,
     owned: frozenset[str],
     baselines: Mapping[tuple[str, str, str], object],
+    overrides: frozenset[str] = frozenset(),
 ) -> tuple[list[Op], dict[ItemRef, Observation], dict[ItemRef, str]]:
     """The ops of one core kind, what they were planned from, and the links that may not change.
 
@@ -300,10 +301,10 @@ def _plan_owned(
     was compared with the baselines must still be there then, or an edit from in between would count
     as what `sync` itself left.
     """
-    filtered, allowed, conflicts = state, owned, []
+    filtered, allowed, conflicts = state, owned | overrides, []
     if kind is Kind.MCP and scope is Scope.GLOBAL and (blocked := blocked_names(adapter, state)):
         filtered, conflicts = _partition(adapter, env, state, owned, blocked)
-        allowed = owned - blocked
+        allowed -= blocked
     for _ in range(_TRIES):
         planned = _plan_kind(adapter, env, scope, kind, filtered, allowed)
         seen = _observe(adapter, env, scope, kind, state, owned)
@@ -489,6 +490,7 @@ def plan_items(
     approved: Collection[str],
     shown: Mapping[ItemRef, Observation],
     *,
+    guarded: Collection[str] = (),
     scope: Scope = Scope.GLOBAL,
 ) -> Plan:
     """The plan for the items of one tool and kind that a person decided on (docs/decisions/0026).
@@ -498,6 +500,7 @@ def plan_items(
     the tool must have afterwards; the others are removed. The adapter is asked about nothing else,
     so every other item stays as it is.
 
+    Guarded MCP names share the native transform but use ordinary ownership and baselines.
     Finalize the combined batch before showing it for confirmation (0041).
 
     `shown` is how each chosen item was when the person decided. `PlanError` when one is not so any
@@ -516,7 +519,20 @@ def plan_items(
             }
             desired, ops = _partition(adapter, env, desired, real, blocked)
             allowed -= blocked
-    if allowed:
+    if guarded:
+        if kind is not Kind.MCP or allowed.intersection(guarded):
+            raise PlanError("invalid guarded MCP scope")
+        owned = frozenset(
+            key for key in guarded if (adapter.id, kind.value, key) in tables[journal.OWNED]
+        )
+        guarded_ops, seen, _ = _plan_owned(
+            adapter, env, scope, kind, desired, owned, tables[journal.BASELINE], overrides=allowed
+        )
+        ops += guarded_ops
+        if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in ops):
+            ops = _hold_back(ops, adapter.id, kind)
+        ops += _baselines_to_record(seen, tables[journal.BASELINE], ops)
+    elif allowed:
         ops += _plan_kind(adapter, env, scope, kind, desired, allowed)
         if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in ops):
             ops = _hold_back(ops, adapter.id, kind)

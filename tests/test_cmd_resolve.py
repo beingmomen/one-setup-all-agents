@@ -80,7 +80,7 @@ class ConflictTests(ActionCase):
         code, out, err = self.run_command(
             "resolve", "--tool", "claude", "--preview", "--item", "held"
         )
-        self.assertEqual(code, 3, out + err)
+        self.assertEqual(code, 0, out + err)
         self.assertIn("1 item(s) need attention", out)
         self.assertIn("disabled_for", out)
         self.assertNotIn("differ from the shared config", out)
@@ -99,11 +99,11 @@ class ConflictTests(ActionCase):
         self.assertIn("disabled_for", str(result["blockers"]))
         self.assertEqual(result["choices"][0]["actions"], ["skip"])
 
-    def test_protected_name_or_id_only_allows_skip(self):
+    def test_protected_name_or_id_only_allows_policy_and_skip(self):
         self.source(text=None, servers={"held": dict(OLD, disabled_for=["claude"]), "ok": NEW})
         for selector in ("held", self.id("claude", "held")):
-            result = self.preview("claude", "--item", selector, expect=3)
-            self.assertEqual(result["choices"][0]["actions"], ["skip"])
+            result = self.preview("claude", "--item", selector)
+            self.assertEqual(result["choices"][0]["actions"], ["disable", "enable", "skip"])
         self.preview("claude", "--item", "ok")
 
     def test_promote_disabled_origin_preserves_policy_and_undo(self):
@@ -862,12 +862,13 @@ class InspectionTests(ActionCase):
     def test_no_difference(self):
         self.source(servers={"change": OLD})
         self.sync()
-        for flags in ((), ("--item", "change")):
-            data = self.preview("codex", *flags)
-            self.assertEqual((data["state"], data["choices"]), ("noop", []))
-            code, out, _err = self.resolve("codex", *flags)
-            self.assertEqual(code, 0)
-            self.assertIn("There is nothing to choose.", out)
+        data = self.preview("codex")
+        self.assertEqual((data["state"], data["choices"]), ("noop", []))
+        code, out, _err = self.resolve("codex")
+        self.assertEqual(code, 0)
+        self.assertIn("There is nothing to choose.", out)
+        named = self.preview("codex", "--item", "change")
+        self.assertEqual(named["choices"][0]["actions"], ["disable", "skip"])
 
     def test_nothing_that_can_be_chosen_without_an_item(self):
         self.source(text=None, skills=("demo",))

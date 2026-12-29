@@ -18,6 +18,7 @@ from .model import Record, State, item_id
 from .resolve import (
     LINKED,
     NO_DELETE,
+    POLICY,
     SAME_FILE,
     SECRET_WARNING,
     SKILL_LINK,
@@ -38,6 +39,8 @@ _KINDS = {"instructions": "instructions", "mcp": "MCP server", "skills": "skill"
 
 #: What each action does, in the list of actions. `{tool}` is the label of the selected tool.
 MEANING = {
+    Choice.DISABLE: "change the shared disable policy",
+    Choice.ENABLE: "lift a shared disable policy",
     Choice.INSTALL: "write the shared version into {tool}",
     Choice.IMPORT: "add it to the shared config, for all tools",
     Choice.APPLY_SHARED: "replace the version in {tool} with the shared one",
@@ -126,6 +129,10 @@ def _state(finding: Finding, label: str) -> str:
         return f"{label} and the shared config have different versions"
     if record.state is State.UNREADABLE:
         return "cannot be read"
+    if finding.policy and not record.blockers:
+        if finding.policy["absent"]:
+            return "absent on both sides under the current policy"
+        return f"{label} and the shared config are equal."
     return "equal as far as all-agents compares it, but something is in the way"
 
 
@@ -141,6 +148,21 @@ def finding_lines(
     lines += [f"  file: {printable(path)}" for path in details.paths]
     lines += [f"  {text}" for text in link_lines(finding.link, record.kind)]
     lines += [f"  | {printable(line)}" for line in details.diff]
+    if finding.policy:
+        p = finding.policy
+        lines.append(
+            f"  globally enabled: {p['enabled']}; "
+            f"disabled_for: {', '.join(p['disabled_for']) or 'none'}"
+        )
+        lines.append(f"  effectively disabled: {', '.join(p['effective_disabled']) or 'none'}")
+        for action, scopes in p["scopes"].items():
+            lines.append(f"  {action}: {', '.join(scopes)}")
+        if p["required_switchless"]:
+            lines.append(
+                "  global disable needs individual consent: " + ", ".join(p["required_switchless"])
+            )
+        for branch, reasons in p["blockers"].items():
+            lines.extend(f"  {branch}: {_reason(reason)}" for reason in reasons)
     if finding.choices and with_choices:
         lines.append("  you can choose:")
         lines += [f"    {meaning(c, finding, label)}" for c in (*finding.choices, Choice.SKIP)]
@@ -300,6 +322,8 @@ def _outcome(effect: ItemEffect, labels: Mapping[str, str], label: str) -> str:
         return _text_outcome(effect, origin, label)
     if record.kind is Kind.SKILLS:
         return _skill_outcome(effect, label)
+    if choice in POLICY:
+        return f"Shared policy change ({effect.decision.scope}). See actual effects below."
     if choice is Choice.INSTALL:
         return f"{label} gets it from the shared config."
     if choice is Choice.APPLY_SHARED:
@@ -326,7 +350,7 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
     leaves = choice in (Choice.DELETE_LOCAL, Choice.REMOVE_SHARED) or removes
     # an imported skill is not claimed: the folder of the tool stays as it is
     is_copy = record.kind is Kind.SKILLS and choice is Choice.IMPORT
-    if not record.owned and not leaves and not is_copy:
+    if choice not in POLICY and not record.owned and not leaves and not is_copy:
         lines.append(f"  {LOOKS_AFTER.format(label=label)}")
     lines += [f"  {printable(note)}" for note in effect.notes]
     if effect.in_tool or effect.tool_words:  # the file is written
@@ -346,7 +370,7 @@ def effect_lines(effect: ItemEffect, labels: Mapping[str, str], label: str) -> l
         lines += [f"    {printable(line)}" for line in changed]
     lines += _behind_lines(effect.stays_behind, labels.get(effect.decision.origin or "", label))
     if effect.later:
-        lines.append("  other tools:")
+        lines.append("  policy effects:" if choice in POLICY else "  other tools:")
         lines += [f"    {printable(mask_text(line))}" for line in effect.later]
     return lines
 
@@ -398,6 +422,8 @@ def choice_json(finding: Finding, details: report.Details) -> dict:
         "actions": actions,
         "not_taken_over": [mask_text(name) for name in finding.stays_behind],
     }
+    if finding.policy:
+        document["policy"] = finding.policy
     is_text = finding.record.kind is Kind.INSTRUCTIONS
     if is_text and any(choice in TAKES_LOCAL for choice in finding.choices):
         document["secret_warnings"] = [  # no text: a caller can read the line itself

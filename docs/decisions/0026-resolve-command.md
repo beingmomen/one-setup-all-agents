@@ -111,8 +111,8 @@ effect) is available everywhere. `unreadable` items allow only inspection and `s
   limit (Antigravity 24,000 bytes) before apply.
 
 **Not in the first release.** No `forget` action: a stale ownership entry is handled by the baseline
-rule of 0027, and `disown` is used only inside `remove-shared`. No `disable` or `enable` until #18
-([0028](0028-source-schema-disable-and-shared-skills.md)). No `defer` until #19
+rule of 0027, and `disown` is used only inside `remove-shared`. Named MCP policy actions are now implemented in #18
+([0042](0042-resolve-mcp-policy.md)). No `defer` until #19
 ([0025](0025-session-notice-and-host-surfaces.md)). No hook actions.
 
 **Source edits.** All approved changes to one physical source file form one engine `EditFile`; for

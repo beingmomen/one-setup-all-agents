@@ -18,6 +18,7 @@ from ..engine.errors import (
     recovery_command,
 )
 from ..ui import say, warn
+from . import _policy
 from ._cli import cli_observer
 from ._state import protect_existing_state
 
@@ -86,7 +87,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             recover_id=recover_id,
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
-            observer=cli_observer(ctx.env),
+            observer=_policy.undo_observer(ctx.env, cli_observer(ctx.env)),
         )
     except BackupError as exc:
         msg = mask_home(str(exc), ctx.env)

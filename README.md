@@ -131,6 +131,19 @@ undone operation 20261110T024601Z-3b2f (sync)
 1 more can be undone
 ```
 
+To change a shared MCP server even when it is already in sync, name it explicitly.
+The first command inspects the choices. The second asks for a decision in a terminal.
+
+```sh
+all-agents resolve --tool codex --item demo-server --preview --json
+all-agents resolve --tool codex --item demo-server
+```
+
+Choose `disable` here for Codex alone, or globally for the server's targets.
+Global disable asks separately about each target without a switch, including inactive tools.
+Global `enable` keeps individual exclusions. Check the preview for what changes now,
+what stays protected and what a later sync may do.
+
 To keep an MCP server configured but switched off in selected tools, add
 `"disabled_for": ["codex", "opencode", "agy"]` to its entry in `mcp.jsonc`, listing only
 its targets. Claude Code has no per-server switch. See [disable and withdrawal](docs/mcp.md#disable-a-server-in-selected-tools)

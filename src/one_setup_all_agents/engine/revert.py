@@ -239,7 +239,9 @@ def _subject(entry: dict) -> ItemRef | None:
 
 def _look(entry: dict, observer: clistep.CliObserver | None) -> clistep.Observed:
     subject = _subject(entry)
-    return clistep.observe(None if subject is None else observer, subject)
+    return clistep.observe(
+        None if subject is None else observer, subject, guarded=entry.get("guarded_storage", False)
+    )
 
 
 def _is_unchecked(op: journal.Operation, entry: dict) -> bool:
@@ -363,7 +365,15 @@ class _CliRevert:
             entry["revert_note"] = f"manual recovery acknowledged; {action}"
             return
         entry["inverse_started"] = True
-        self.op.save()  # durable first: from here on the outcome is unknown until it is verified
+        self.op.save()
+        if checked and entry.get("guarded_storage"):
+            # Storage may have changed during the durable save. No process has started yet.
+            wrong = clistep.mismatch(_look(entry, self.observer), entry["storage"], state)
+            if wrong:
+                entry.pop("inverse_started")
+                raise _changed_since(
+                    self.env, self.op, entry, self.recovery_id, wrong, partial=partial
+                )
         try:
             _run_inverse(
                 entry, self.runner, self.report, force=self.skip_failing and not checked

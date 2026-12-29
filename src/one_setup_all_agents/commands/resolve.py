@@ -61,6 +61,7 @@ from ..model import Detection, EditFile, ItemRef, Kind, Link, Plan, Transfer, Un
 from ..paths import config_dir_option, state_dir_option
 from ..reader import read_all
 from ..ui import choose, choose_many, confirm, say, say_json, warn
+from . import _policy
 from ._cli import cli_observer
 from ._decide import Batch, Spread, World
 from ._drift import ToolView, details, observe, tool_views
@@ -250,8 +251,21 @@ def _survey(
                         general, ref=ref, disable_blocked=True, blockers=reasons, action=Action.NONE
                     )
                 )
+        recorded = {row.ref for row in records}
+        for ref, item in world.items.items():
+            if (
+                ref.kind is Kind.MCP
+                and ref not in recorded
+                and ref.key in desired[args.tool].mcp
+                and Kind.MCP in world.adapter.capabilities
+            ):
+                records.append(
+                    Record(ref.tool, ref.kind, ref, owned=item.owned, origin=item.origin)
+                )
         records, settled = _selected(args.item, view, records, list(inventory))
-    findings = [world.finding(record) for record in sorted(records, key=_order)]
+    findings = [
+        world.finding(record, named=bool(args.item)) for record in sorted(records, key=_order)
+    ]
     return _Look(world, plan, findings, bool(args.item), settled)
 
 
@@ -329,7 +343,15 @@ def _show_findings(ctx: CommandContext, look: _Look, *, with_choices: bool) -> N
         what = "" if look.is_selected else f"{look.label} and the shared config are equal. "
         say(ctx, f"{what}There is nothing to choose.")
         return
-    if any(f.record.state is None for f in look.findings):
+    if all(
+        f.policy
+        and f.record.state is None
+        and not f.record.blockers
+        and not f.record.disable_blocked
+        for f in look.findings
+    ):
+        say(ctx, f"{look.label}: named MCP policy choices.")
+    elif any(f.record.state is None for f in look.findings):
         say(ctx, f"{look.label}: {len(look.findings)} item(s) need attention.")
     else:
         say(ctx, f"{look.label}: {len(look.findings)} item(s) differ from the shared config.")
@@ -405,6 +427,11 @@ def _choose_batch(ctx: CommandContext, look: _Look, findings: Sequence[Finding])
     decisions: dict[ItemRef, Decision] = {}
     for finding in findings:
         choice = same or _choose_one(ctx, look, finding)
+        if choice in resolve.POLICY:
+            policy = _choose_policy(ctx, look, finding, choice)
+            if policy:
+                decisions[finding.record.ref] = policy
+            continue
         origin = _choose_version(ctx, look, finding, choice) if choice in TAKES_LOCAL else None
         if choice is Choice.SKIP or (choice in TAKES_LOCAL and origin is None):
             continue
@@ -416,7 +443,7 @@ def _choose_batch(ctx: CommandContext, look: _Look, findings: Sequence[Finding])
 
 def _choose_for_all(ctx: CommandContext, look: _Look, findings: Sequence[Finding]) -> Choice | None:
     """One action for all of `findings`, or None to choose one by one."""
-    common = common_choices(findings)
+    common = [c for c in common_choices(findings) if c not in resolve.POLICY]
     # the same action must also mean the same: `apply-shared` can write an item or remove it
     alike = {(f.record.kind, f.record.state, f.record.owned, f.shared) for f in findings}
     if not common or len(alike) > 1:
@@ -435,6 +462,46 @@ def _choose_one(ctx: CommandContext, look: _Look, finding: Finding) -> Choice:
         say(ctx, "No number from the list, so it is skipped.")
         return Choice.SKIP
     return choices[number - 1]
+
+
+def _choose_policy(ctx, look, finding, choice):
+    scopes = finding.policy["scopes"][choice.value]
+    scope = scopes[0]
+    if len(scopes) > 1:
+        number = choose(
+            ctx,
+            "Which scope?",
+            [f"here ({look.world.tool})" if s == "here" else "global" for s in scopes],
+        )
+        if not number:
+            return None
+        scope = scopes[number - 1]
+    answers = []
+    if scope == "global" and choice is Choice.DISABLE:
+        for tool in finding.policy["required_switchless"]:
+            ref = replace(finding.record.ref, tool=tool)
+            seen = _policy.evidence(look.world, ref)
+            say(
+                ctx,
+                _policy.describe(look.world, ref, seen) + ": no native switch. "
+                "Remove prevents installation and allows only safe owned withdrawal "
+                "in confirmed scope or on later sync. "
+                "Keep allows activation on sync and clears this tool's exclusion.",
+            )
+            for outcome, description in finding.policy["switchless_effects"].get(tool, {}).items():
+                say(ctx, f"  {outcome}, if chosen everywhere: {description}")
+            answer = choose(ctx, f"Policy for {tool}?", ["remove", "keep active"])
+            if not answer:
+                return None
+            answers.append((tool, "remove" if answer == 1 else "keep"))
+    decision = Decision(choice, scope=scope, answers=tuple(answers))
+    if answers and all(value == "keep" for _, value in answers):
+        try:
+            _policy.candidate(look.world, finding.record.ref, decision)
+        except resolve.Refused as exc:
+            say(ctx, f"{exc}; skipping this item.")
+            return None
+    return decision
 
 
 def _choose_version(
@@ -587,6 +654,24 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
         lines = list(later.get(ref, ()))
         if decision.choice is Choice.REMOVE_SHARED:
             lines += [f"{labels[tool]}: {what}." for tool, what in world.inactive(ref.key)]
+        if decision.choice in resolve.POLICY:
+            entry = batch.source.servers[ref.key]
+            retained = ", ".join(entry.disabled_for) or "none"
+            lines.append(f"Globally enabled: {entry.server.enabled}; disabled_for: {retained}.")
+            for other, effect in batch.policy.items():
+                if other.key != ref.key:
+                    continue
+                now = effect.work and (other == ref or other in batch.spread_shown)
+                when = (
+                    "now"
+                    if now
+                    else "later only if still safe on sync"
+                    if effect.work
+                    else "no immediate write"
+                )
+                lines.append(
+                    f"{_policy.describe(world, other, effect.seen)}: {when}: {effect.message}"
+                )
         kept_by: tuple[str, ...] = ()
         if ref.kind is Kind.INSTRUCTIONS:
             (in_source, source_words), (in_tool, tool_words) = _text_changes(look, batch, ref)
@@ -800,6 +885,8 @@ def _tool_diff(look: _Look, batch: Batch, ref: ItemRef) -> tuple[str, ...]:
 def _apply(ctx: CommandContext, look: _Look, batch: Batch) -> int:
     world, env = look.world, ctx.env
     observer = cli_observer(env)
+    if batch.policy:
+        observer = _policy.guard_cli(world, batch.plan, observer)
     active = [view.adapter for view in world.views.values()]
     after = desired_all(batch.source or world.source, list(world.views))
 

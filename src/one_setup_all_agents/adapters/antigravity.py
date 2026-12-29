@@ -148,6 +148,8 @@ from ._common import (
     stored_keys,
     stored_skill,
     stored_skill_names,
+    switch_change,
+    unambiguous_switch,
 )
 from .base import ConfigUnreadable, ToolAdapter
 
@@ -736,6 +738,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class AntigravityAdapter(ToolAdapter):
+    mcp_atomic_replace: ClassVar[bool] = True
     mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "agy"
     label: ClassVar[str] = "Antigravity"
@@ -862,6 +865,15 @@ class AntigravityAdapter(ToolAdapter):
             return _stored_skill(env, key)
         paths = self.paths(env, scope)
         return stored_item(paths, kind, key, lambda path: load_config(path).members)
+
+    def policy_structure(self, raw, name, *, writing):
+        if not writing or not raw or not raw.strip():
+            return True
+        return unambiguous_switch(raw, ("mcpServers", name), "disabled")
+
+    def switch_only(self, env, before, after, enabled):
+        key = "disabled"
+        return switch_change(before, after, enabled, key)
 
     def planned_member(
         self, env: Env, scope: Scope, name: str, ops: Sequence[Op]

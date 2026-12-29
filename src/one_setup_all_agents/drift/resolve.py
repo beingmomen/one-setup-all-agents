@@ -25,13 +25,16 @@ class Choice(enum.Enum):
     PROMOTE = "promote"
     DELETE_LOCAL = "delete-local"
     REMOVE_SHARED = "remove-shared"
+    DISABLE = "disable"
+    ENABLE = "enable"
     SKIP = "skip"
 
 
 #: These take the version of a tool into the shared config.
 TAKES_LOCAL = (Choice.IMPORT, Choice.PROMOTE)
 #: These write the shared config.
-WRITES_SOURCE = (*TAKES_LOCAL, Choice.REMOVE_SHARED)
+POLICY = (Choice.DISABLE, Choice.ENABLE)
+WRITES_SOURCE = (*TAKES_LOCAL, Choice.REMOVE_SHARED, *POLICY)
 
 UNREADABLE = "it cannot be read, so nothing can be decided about it here"
 
@@ -292,6 +295,7 @@ class Finding:
     stays_behind: tuple[str, ...] = ()  # what an action in `TAKES_LOCAL` does not take over
     shared: Shared = Shared.NO  # for a `local_only` item
     secret_warnings: tuple[SecretWarning, ...] = ()  # of what an action in `TAKES_LOCAL` copies
+    policy: Mapping = field(default_factory=dict)
     link: Link | None = None  # of the file, for instructions
 
 
@@ -328,6 +332,8 @@ class Decision:
 
     choice: Choice
     origin: str | None = None
+    scope: str | None = None
+    answers: tuple[tuple[str, str], ...] = ()
 
 
 # -- selectors -----------------------------------------------------------------------------------
