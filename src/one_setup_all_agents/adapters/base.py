@@ -82,6 +82,7 @@ class ToolAdapter(ABC):
     """Base class for one AI coding tool."""
 
     #: Short stable id used on the command line and in the journal.
+    mcp_disable_supported: ClassVar[bool] = False
     id: ClassVar[str]
     #: Human-readable name.
     label: ClassVar[str]

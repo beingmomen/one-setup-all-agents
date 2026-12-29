@@ -46,6 +46,7 @@ Every entry under `servers` may use only the following fields:
 | `auth` | `"oauth"`, `"none"`, or `null` | both | Documentation-only marker. Not written to any tool. |
 | `enabled` | boolean | both | Whether the server is enabled (default `true`). |
 | `tools` | list of strings | both | Target adapter IDs (`"opencode"`, `"claude"`, `"codex"`, `"agy"`). When omitted, the server targets every enabled tool. |
+| `disabled_for` | list of strings | both | Unique registered tool IDs to disable within the targets. Omitted and `[]` mean no per-tool disable. |
 | `description` | string or `null` | both | Optional human-readable note kept on the source-side `ServerEntry` and preserved through source round trips (`load_source` -> `render_mcp_source` -> `load_source`). Not stored on the tool-neutral `McpServer` and never written to any tool. Checked against legacy `{{VAR}}` syntax. |
 
 ### Transport rules (`stdio` vs `http`)
@@ -74,7 +75,8 @@ Transport is inferred from whether `command` or `url` is present (there is no `t
       },
       "env_vars": ["EXAMPLE_API_KEY"],
       "startup_timeout_sec": 30,
-      "enabled": true
+      "enabled": true,
+      "disabled_for": ["agy"]
     },
     "demo-remote": {
       "url": "https://example.test/mcp",
@@ -82,11 +84,46 @@ Transport is inferred from whether `command` or `url` is present (there is no `t
         "Authorization": "Bearer ${EXAMPLE_TOKEN}"
       },
       "auth": "oauth",
-      "tools": ["opencode", "claude", "codex"]
+      "tools": ["opencode", "claude", "codex"],
+      "disabled_for": ["opencode", "codex"]
     }
   }
 }
 ```
+
+### Disable a server in selected tools
+
+Edit `mcp.jsonc` by hand. In the example above, Antigravity stores the local server switched
+off. OpenCode and Codex store the remote server switched off, Claude Code gets it active,
+and Antigravity is outside its targets. Remove an ID from `disabled_for` to turn the server
+back on there when globally enabled. A global `"enabled": false` wins everywhere in scope
+and preserves the list for later.
+
+The source stays at version 1. Older readers reject the new field. Every ID must appear
+once and belong to `tools` if supplied, so `"tools": []` allows only an empty list.
+The loader rejects null, non-arrays, non-string elements, unknown IDs and duplicates even
+for inactive tools, global disable and filtered runs.
+
+To withdraw an owned entry, set `tools` to the remaining targets and remove the ID from
+`disabled_for`. Omitting `tools` targets all enabled tools. Normal baseline and deletion
+checks still apply. A per-tool disable on Claude Code conflicts because it has no switch.
+The entry, ownership and baseline stay unchanged, including when the entry is missing.
+Foreign literal headers remain protected. Only skip is available for that request in
+`resolve`. A promotion from a tool correctly switched off can change the shared command
+while retaining the global switch and selectors. A switch mismatch blocks promotion.
+Import never infers a disable list.
+
+Global disable on Claude Code skips installation, removes safe owned entries and keeps
+foreign or unsafe entries. Use `status --details` to see each effect in the MCP capability
+gap summary, including pending removals and unverified entries. Absence or foreign inventory
+alone exits 0. A blocker or pending removal exits 2. Filter with `--tool`. Quiet status
+warns once for conflicts and exits 0. Unfinished operations take priority.
+
+An unsupported per-tool request blocks only a selected, listed, enabled and installed
+tool in MCP scope. With a conflict, `sync --dry-run` or a run with no eligible work exits 3.
+With independent work, a noninteractive run without `--yes` or `--dry-run` previews and
+exits 0, as does declining confirmation. Confirming applies only eligible work and exits 3.
+Source or state errors still exit 1.
 
 ### What the loader refuses
 

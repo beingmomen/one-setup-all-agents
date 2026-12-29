@@ -71,6 +71,7 @@ class DesiredState:
     hooks: object | None = None
     permissions: object | None = None
     memory: object | None = None
+    mcp_disabled_here: frozenset[str] = frozenset()
 
     def items(self, kind: Kind) -> dict[str, ItemValue]:
         """The wanted value of every item of a core kind, by key. Empty for an unmanaged kind."""
@@ -97,6 +98,55 @@ def _state_for(desired: DesiredState | Mapping[str, DesiredState], tool: str) ->
     if isinstance(desired, Mapping):
         return desired.get(tool, DesiredState())
     return desired
+
+
+DISABLE_REASON = (
+    "this tool has no declared per-server disable switch. The local entry and ownership "
+    "stay unchanged. Remove the tool from disabled_for to clear the request. To withdraw "
+    "an owned entry, also leave the tool out of the target list in tools. Normal deletion "
+    "and baseline guards apply."
+)
+
+
+def blocked_names(adapter: ToolAdapter, state: DesiredState) -> frozenset[str]:
+    return frozenset() if adapter.mcp_disable_supported else state.mcp_disabled_here
+
+
+def _partition(
+    adapter: ToolAdapter,
+    env: Env,
+    state: DesiredState,
+    real_owned: Collection[str],
+    blocked: frozenset[str],
+) -> tuple[DesiredState, list[Conflict]]:
+    """Keep blocked names out of both sides of reconciliation, even on retries."""
+    headers = set()
+    if blocked.difference(real_owned):
+        headers = {
+            n.server
+            for n in adapter.import_notes(env, Scope.GLOBAL)
+            if n.field == "header" and not n.server_hidden and n.server not in real_owned
+        }
+    path = adapter.paths(env, Scope.GLOBAL).mcp
+    conflicts = []
+    for key in sorted(blocked):
+        prefix = (
+            "An unowned MCP server has literal headers and was left alone. "
+            if key in headers
+            else ""
+        )
+        conflicts.append(
+            Conflict(
+                adapter.id,
+                Kind.MCP,
+                mask_name(key),
+                prefix + DISABLE_REASON,
+                path,
+                ItemRef(adapter.id, Kind.MCP, key),
+                disable_blocked=True,
+            )
+        )
+    return replace(state, mcp={k: v for k, v in state.mcp.items() if k not in blocked}), conflicts
 
 
 def _plan_kind(
@@ -209,7 +259,26 @@ def _plan_rest(
         rest = replace(state, mcp=left)
     else:
         rest = replace(state, skills=tuple(left.values()))
-    return ops + _plan_kind(adapter, env, scope, kind, rest, owned - keys)
+    retry = _plan_kind(adapter, env, scope, kind, rest, owned - keys)
+    lost = tuple(
+        (ref, text)
+        for op in planned
+        if isinstance(op, Unsupported)
+        for ref, text in op.global_gaps
+        if ref in problems
+    )
+    if lost:
+        for i, op in enumerate(retry):
+            if isinstance(op, Unsupported) and (op.global_gaps or op.other_gaps):
+                retry[i] = replace(
+                    op,
+                    global_gaps=op.global_gaps + lost,
+                    reason="; ".join([op.reason, *(text for _, text in lost)]),
+                )
+                break
+        else:
+            retry.append(Unsupported(adapter.id, kind, "; ".join(t for _, t in lost), lost))
+    return ops + retry
 
 
 #: How often one kind is planned when its items keep changing meanwhile.
@@ -231,17 +300,21 @@ def _plan_owned(
     was compared with the baselines must still be there then, or an edit from in between would count
     as what `sync` itself left.
     """
+    filtered, allowed, conflicts = state, owned, []
+    if kind is Kind.MCP and scope is Scope.GLOBAL and (blocked := blocked_names(adapter, state)):
+        filtered, conflicts = _partition(adapter, env, state, owned, blocked)
+        allowed = owned - blocked
     for _ in range(_TRIES):
-        planned = _plan_kind(adapter, env, scope, kind, state, owned)
+        planned = _plan_kind(adapter, env, scope, kind, filtered, allowed)
         seen = _observe(adapter, env, scope, kind, state, owned)
         problems = _unproven(adapter, env, scope, planned, seen, baselines)
         links_of = {ref for op in planned if isinstance(op, Link) for ref in _changed_refs(op)}
         held = {ref: problems.pop(ref) for ref in links_of & problems.keys()}
         if not problems:
-            return planned, seen, held
-        planned = _plan_rest(adapter, env, scope, kind, state, owned, planned, problems)
+            return [*conflicts, *planned], seen, held
+        planned = _plan_rest(adapter, env, scope, kind, filtered, allowed, planned, problems)
         if _observe(adapter, env, scope, kind, state, owned) == seen:
-            return planned, seen, held
+            return [*conflicts, *planned], seen, held
     raise PlanError(
         f"the {kind.value} items of {adapter.id} keep changing while they are compared; "
         f"{preflight.AGAIN}"
@@ -261,6 +334,7 @@ def _baselines_to_record(
         if isinstance(op, (*EXECUTABLE_OPS, Transfer))
         for ref in (*op.claims, *op.releases)
     }
+    changing.update(op.subject for op in ops if isinstance(op, Conflict) and op.disable_blocked)
     groups: dict[tuple[str, Kind], list[tuple[ItemRef, str, str]]] = {}
     for ref, found in items.items():
         now = None if ref in changing else baseline.agreed(found.view)
@@ -430,14 +504,25 @@ def plan_items(
     more, because then the decision was about something else.
     """
     ops: list[Op] = []
-    if approved:
-        ops = _plan_kind(adapter, env, scope, kind, desired, frozenset(approved))
+    tables = journal.tables(env.state_dir)
+    allowed = frozenset(approved)
+    if kind is Kind.MCP and scope is Scope.GLOBAL:
+        blocked = blocked_names(adapter, desired) & allowed
+        if blocked:
+            real = {
+                key
+                for tool, k, key in tables[journal.OWNED]
+                if tool == adapter.id and k == kind.value
+            }
+            desired, ops = _partition(adapter, env, desired, real, blocked)
+            allowed -= blocked
+    if allowed:
+        ops += _plan_kind(adapter, env, scope, kind, desired, allowed)
         if any(isinstance(op, RunCli) and runcli_has_secret(op) for op in ops):
             ops = _hold_back(ops, adapter.id, kind)
     for ref, found in shown.items():
         if adapter.raw_member(env, scope, ref.kind, ref.key) != found.member:
             raise PlanError(f"an item of {ref.tool} changed since it was shown; {preflight.AGAIN}")
-    tables = journal.tables(env.state_dir)
     return Plan(
         ops,
         owned=frozenset(tables[journal.OWNED]),

@@ -51,6 +51,14 @@ def rows(items, *ops, unfinished=False):
 
 
 class StateTests(unittest.TestCase):
+    def test_protected_local_member_does_not_offer_removal(self):
+        held = item(desired=None, owned=True)
+        conflict = Conflict("one", MCP, "demo", "blocked", subject=held.ref, disable_blocked=True)
+        for unfinished, advice in ((False, Recommendation.INSPECT), (True, Recommendation.RECOVER)):
+            (row,) = rows([held], conflict, unfinished=unfinished)
+            self.assertEqual((row.state, row.action), (State.LOCAL_ONLY, Action.NONE))
+            self.assertEqual(row.recommendation, advice)
+
     def test_every_pair_of_sides(self):
         for expected, member, local, desired in (
             (None, None, None, None),

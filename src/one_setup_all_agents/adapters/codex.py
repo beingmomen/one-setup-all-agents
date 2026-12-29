@@ -680,6 +680,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class CodexAdapter(ToolAdapter):
+    mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "codex"
     label: ClassVar[str] = "Codex"
     capabilities: ClassVar[frozenset[Kind]] = frozenset({Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS})

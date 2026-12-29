@@ -85,6 +85,84 @@ class BaselineCase(StatusCase):
 
 
 class CommonFlowTests(BaselineCase):
+    def test_disable_partial_apply_and_undo_leave_the_protected_record_alone(self):
+        self.source(text=None, servers={"held": OLD})
+        self.sync()
+        self.edit_tool("claude", "held")
+        key = ("claude", "mcp", "held")
+        before = self.baselines()
+        self.source(text=None, servers={"held": dict(NEW, disabled_for=["claude"]), "other": KEEP})
+        def members():
+            adapter = adapters.get_adapter("claude")
+            return {name: adapter.raw_member(self.env, adapters.base.Scope.GLOBAL, Kind.MCP, name)
+                    for name in ("held", "other")}
+
+        original = members()
+        self.sync(expect=3)
+        self.assertEqual(members()["held"], original["held"])
+        self.assertIsNotNone(members()["other"])
+        row = self.rows("--details")[key]
+        self.assertTrue(row["owned"])
+        self.assertEqual((row["sync_action"], row["recommendation"]), ("none", "inspect"))
+        self.assertFalse(row["details"]["diff"])
+        self.assertEqual(self.baselines()[key], before[key])
+        code, out, err = self.run_command("undo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.baselines(), before)
+        self.assertEqual(members(), original)
+
+    def test_global_disable_replan_keeps_one_gap_and_the_edited_member(self):
+        self.source(text=None, servers={"change": OLD, "remove": OLD})
+        self.sync()
+        self.edit_tool("claude")
+        off = dict(OLD, enabled=False)
+        self.source(text=None, servers={"change": off, "remove": off, "other": dict(NEW, cwd="d")})
+        _, data = self.status("--tool", "claude", "--details")
+        reasons = data["tools"][0]["kinds"]["mcp"]["reasons"]
+        self.assertIn("change: blocked and kept", str(reasons))
+        self.assertIn("remove: removal planned", str(reasons))
+        self.assertIn("cwd", str(reasons))
+        shown = self.yes("--tool", "claude", expect=3)
+        self.assertEqual(shown.count("change: disabled in the source"), 1)
+        self.assertEqual(shown.count("remove: disabled in the source"), 1)
+        self.assertIn(("claude", "mcp", "change"), journal.owned_items(self.state))
+
+    def test_blocked_owned_never_reaches_reconciliation_even_on_replan(self):
+        self.source(text=None, servers={"held": OLD, "changed": OLD})
+        self.sync()
+        self.edit_tool("claude", "changed")
+        self.source(
+            text=None,
+            servers={
+                "held": dict(OLD, disabled_for=["claude"]),
+                "changed": NEW,
+                "independent": KEEP,
+            },
+        )
+        key = ("claude", "mcp", "held")
+        before = self.baselines()[key]
+        adapter = type(adapters.get_adapter("claude"))
+        original = adapter.plan_mcp
+        calls = []
+
+        def spy(tool, env, scope, desired, owned):
+            calls.append((set(desired), set(owned)))
+            return original(tool, env, scope, desired, owned)
+
+        with mock.patch.object(adapter, "plan_mcp", spy):
+            self.sync(expect=3)
+            self.sync(expect=3)
+        self.assertGreaterEqual(len(calls), 4)
+        for wanted, owned in calls:
+            self.assertNotIn("held", wanted | owned)
+        self.assertEqual(before, self.baselines()[key])
+        self.assertIn(key, journal.owned_items(self.state))
+        self.version_1()
+        self.write_servers("claude", {})
+        self.yes("--tool", "claude", expect=3)
+        self.assertNotIn(key, self.baselines())
+        self.assertIn(key, journal.owned_items(self.state))
+
     """Ordinary use never meets a conflict, in any of the four tools."""
 
     def test_init_and_then_sync(self):

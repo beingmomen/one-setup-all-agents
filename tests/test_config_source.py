@@ -1,6 +1,7 @@
 """Tests for config_source loader, validator, and renderers."""
 
 import dataclasses
+import json
 import re
 import tempfile
 import unittest
@@ -35,6 +36,39 @@ PLANTED_SECRET = FIXTURE_SECRETS[0]
 
 
 class ConfigSourceTests(unittest.TestCase):
+    def test_disabled_for_is_registered_policy_independent_of_installation(self):
+        def load(fields):
+            raw = json.dumps({"version": 1, "servers": {"demo": fields}})
+            return load_source_texts("version = 1", self.adapter_ids, mcp_jsonc=raw)
+
+        for transport in ({"command": "run"}, {"url": "https://example.org"}):
+            for bad in (None, 1, "example", {}, [False], [[]], ["example"] * 2, [PLANTED_SECRET]):
+                with self.assertRaisesRegex(SourceError, "disabled_for") as error:
+                    load(dict(transport, enabled=False, disabled_for=bad))
+                self.assertNotIn(PLANTED_SECRET, str(error.exception))
+            for tools in ([], ["other"]):
+                with self.assertRaisesRegex(SourceError, "position #1"):
+                    load(dict(transport, tools=tools, disabled_for=["example"]))
+            for empty in (transport, dict(transport, disabled_for=[])):
+                self.assertNotIn("disabled_for", render_mcp_source(load(empty).servers))
+            policy = dict(transport, disabled_for=["other", "example"])
+            local = desired_for(load(policy), "example")
+            global_off = load(dict(policy, enabled=False))
+            self.assertEqual(global_off.servers["demo"].disabled_for, ("other", "example"))
+            rendered = render_mcp_source(global_off.servers)
+            self.assertEqual(
+                load_source_texts("version = 1", self.adapter_ids, mcp_jsonc=rendered).servers,
+                global_off.servers,
+            )
+            self.assertEqual(local.mcp, desired_for(global_off, "example").mcp)
+            self.assertNotEqual(local, desired_for(global_off, "example"))
+            self.assertEqual(local.mcp_disabled_here, {"demo"})
+            outside = desired_for(
+                load(dict(transport, tools=["other"], disabled_for=["other"])), "example"
+            )
+            self.assertEqual(outside.mcp, {})
+            self.assertFalse(outside.mcp_disabled_here)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.config_dir = Path(self.tmp.name)

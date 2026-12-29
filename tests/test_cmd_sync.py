@@ -27,6 +27,48 @@ PLANTED_SECRET = "sk-" + "a1b2c3d4" * 6
 
 
 class CmdSyncTests(EngineCase):
+    def test_disable_conflict_exits_and_scope(self):
+        entry = {"command": "run", "disabled_for": ["claude"], "tools": ["claude", "codex"]}
+        path = self.env.config_dir / MCP_NAME
+        path.write_text(json.dumps({"version": 1, "servers": {"held": entry}}), "utf-8")
+        for flags, expected, interactive in (
+            (["--only", "skills"], 0, False),
+            (["--tool", "claude"], 3, False),
+            (["--dry-run"], 3, False),
+            ([], 0, False),
+            ([], 0, True),
+            (["--yes"], 3, False),
+            (["--yes"], 3, False),
+            (["--tool", "codex"], 0, False),
+        ):
+            ctx, out, err = self._ctx(is_interactive=interactive, read_line=lambda _: "n")
+            code = main(["sync", *flags], context=ctx)
+            self.assertEqual(code, expected, out.getvalue() + err.getvalue())
+            owned = journal.owned_items(self.env.state_dir)
+            self.assertNotIn(("claude", "mcp", "held"), owned)
+            self.assertEqual(
+                ("codex", "mcp", "held") in owned, "--yes" in flags or "codex" in flags
+            )
+
+    def test_disable_provenance_checked_under_lock(self):
+        path = self.env.config_dir / MCP_NAME
+        entry = {"command": "run", "tools": ["codex"], "disabled_for": ["codex"]}
+
+        def write():
+            path.write_text(json.dumps({"version": 1, "servers": {"demo": entry}}), "utf-8")
+
+        write()
+
+        def change(_):
+            entry["enabled"] = False
+            write()
+            return "y"
+
+        ctx, out, err = self._ctx(is_interactive=True, read_line=change)
+        self.assertEqual(main(["sync"], context=ctx), 1, out.getvalue() + err.getvalue())
+        self.assertIn("changed", err.getvalue())
+        self.assertNotIn(("codex", "mcp", "demo"), journal.owned_items(self.env.state_dir))
+
     def setUp(self):
         super().setUp()
         self.runner = FakeRunner()

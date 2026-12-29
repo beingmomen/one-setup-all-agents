@@ -55,6 +55,16 @@ class SourceEditCase(unittest.TestCase):
 
 
 class EditTests(SourceEditCase):
+    def test_policy_comments_and_empty_selectors_survive(self):
+        for ids in ((), ("demo",)):
+            raw = '["demo"]' if ids else "[]"
+            selector = '"disabled_for": /* keep */ ' + raw
+            other = '"two": {"command":"y", "disabled_for": []}'
+            self.write('{"one":{"command":"old", ' + selector + "}, " + other + "}")
+            text = self.after(one=replace(ONE, disabled_for=ids))
+            self.assertIn(selector, text)
+            self.assertIn(other, text)
+
     def test_unusual_layouts(self):
         for servers in ("{}", "{ }", "{\n}", '{"two": {"command": "y"}}', "{ // none\n}"):
             with self.subTest(servers=servers):

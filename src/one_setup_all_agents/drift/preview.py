@@ -115,6 +115,8 @@ _WHERE = {
 
 def _state(finding: Finding, label: str) -> str:
     record = finding.record
+    if record.disable_blocked and record.state is not State.UNREADABLE:
+        return "per-tool disable is blocked"
     if record.state is State.LOCAL_ONLY:
         by = "all-agents looks after it" if record.owned else "all-agents does not look after it"
         return f"{_WHERE[finding.shared].format(tool=label)} ({by})"

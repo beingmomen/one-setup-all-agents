@@ -56,7 +56,9 @@ from ..engine import fsops, journal, preflight
 from ..engine.clistep import CliObserver, fingerprint
 from ..engine.errors import PlaceError, PlanError, StaleError
 from ..engine.plan import (
+    DISABLE_REASON,
     DesiredState,
+    blocked_names,
     build_plan,
     link_consumers,
     merge_links,
@@ -349,11 +351,17 @@ class World:
             theirs, view = self.server(tool, ref.key), self.views[tool]
             if theirs is None or mine is None or ref.key in view.excluded.get(Kind.MCP, ()):
                 continue
+            if ref.key in blocked_names(view.adapter, view.desired):
+                continue
             shared = view.wanted(Kind.MCP).get(ref.key)
+            intended = self.desired[self.tool].mcp.get(ref.key)
+            projected = mine
+            if shared and intended and mine.enabled == intended.enabled:
+                projected = replace(mine, enabled=shared.enabled)
             held = self.as_held(tool, theirs)
             if held is None:  # written by hand in a way that all-agents never writes there
                 continue
-            if resolve.differs(self.as_held(tool, mine), held) and (
+            if resolve.differs(self.as_held(tool, projected), held) and (
                 shared is None or resolve.differs(self.as_held(tool, shared), held)
             ):
                 found.append(tool)
@@ -559,12 +567,12 @@ class World:
             entry = ServerEntry(resolve.in_source_form(server))
         else:
             merged = resolve.promoted(
-                shared.server,
+                self.desired[tool].mcp.get(name, shared.server),
                 server,
                 lambda s: self.adapters[tool].mcp_stored_fields(s, self.env),
                 lambda s: self.as_held(tool, s),
             )
-            entry = replace(shared, server=merged)
+            entry = replace(shared, server=replace(merged, enabled=shared.server.enabled))
         references = resolve.with_references(entry.server, shared and shared.server)
         if references:
             raise Refused(
@@ -907,6 +915,10 @@ class World:
         )
 
     def _mcp_part(self, ref: ItemRef, decision: Decision, wishes: _Wishes) -> None:
+        for tool in {ref.tool, decision.origin or ref.tool}:
+            if ref.key in blocked_names(self.adapters[tool], self.desired[tool]):
+                wishes.blockers[ref] = [DISABLE_REASON]
+                return
         item, choice = self.items[ref], decision.choice
         if choice in TAKES_LOCAL:
             theirs = replace(ref, tool=decision.origin)
@@ -941,9 +953,18 @@ class World:
                     wishes.blockers[ref] = [NAME_IN_RECORD.format(what="server")]
 
     def _why_inexact(self, ref: ItemRef, desired: Mapping[str, DesiredState]) -> str:
+        if ref.key in blocked_names(self.adapters[ref.tool], desired[ref.tool]):
+            return DISABLE_REASON
         wanted = desired[ref.tool].mcp.get(ref.key)
         gap = "" if wanted is None else self._gap(ref, wanted)
         return f"{NOT_EXACT}: {gap}" if gap else NOT_EXACT
+
+    def check_version(self, batch: Batch) -> None:
+        """Reject a changed MCP origin before rebuilding the chosen batch."""
+        for ref, shown in batch.origins.items():
+            adapter = self.adapters[ref.tool]
+            if adapter.raw_member(self.env, Scope.GLOBAL, ref.kind, ref.key) != shown:
+                raise PlanError(f"an item of {ref.tool} changed; {preflight.AGAIN}")
 
     def _member(self, ref: ItemRef) -> bytes | None | Unknown:
         """The stored entry of `ref`, for the selected tool as it was shown."""
@@ -1084,6 +1105,12 @@ class World:
     ) -> _Planned:
         """The servers of this tool. `approved` are those that may be written, and whether each
         must be there then; `adopt` are in the tool already."""
+        protected = blocked_names(self.adapter, desired)
+        problems = {
+            ref: [DISABLE_REASON] for ref in (*decisions, *approved, *adopt) if ref.key in protected
+        }
+        if problems:
+            return _Planned(Plan(), problems)
         servers = desired.mcp
         # the version of another tool can be the one that this tool holds already, as far as it can
         same = [
@@ -1101,7 +1128,12 @@ class World:
             self.env,
             self.adapter,
             Kind.MCP,
-            DesiredState(mcp=want),
+            DesiredState(
+                mcp=want,
+                mcp_disabled_here=desired.mcp_disabled_here.intersection(
+                    ref.key for ref in (*decisions, *approved)
+                ),
+            ),
             [ref.key for ref in approved],
             shown,
         )
@@ -1167,6 +1199,9 @@ class World:
                     reason = f"its {ref.kind.value} cannot be read"
                     refused.setdefault(tool, []).append((ref, reason))
                     continue
+                if ref.kind is Kind.MCP and ref.key in blocked_names(world.adapter, desired[tool]):
+                    refused.setdefault(tool, []).append((ref, DISABLE_REASON))
+                    continue
                 world = replace(world, items={**world.items, theirs: seen[theirs]})
                 wanted = desired[tool].items(ref.kind).get(ref.key)
                 is_offered, reason = world._verdict(
@@ -1208,6 +1243,10 @@ class World:
     ) -> tuple[bool, str | None]:
         """`(can this tool get the item in this run, why not)`. No reason: nothing is to be done
         there. `after` is the plan of a plain `sync` of the other tools once the run is over."""
+        if ref.kind is Kind.MCP and ref.key in blocked_names(
+            self.adapter, desired_for(source, self.tool)
+        ):
+            return False, DISABLE_REASON
         item = self.items[ref]
         if item.member is UNKNOWN:
             return False, CANNOT_READ
@@ -1256,6 +1295,9 @@ class World:
             skills: dict[ItemRef, bool] = {}
             for ref in chosen:
                 theirs, decision = replace(ref, tool=tool), decisions[ref]
+                if ref.kind is Kind.MCP and ref.key in blocked_names(world.adapter, desired[tool]):
+                    found.add(_Planned(Plan(), {theirs: [DISABLE_REASON]}), [theirs])
+                    continue
                 if decision.origin == tool:
                     found.adopt.append(theirs)  # it holds the new shared version already
                 elif (
@@ -1450,7 +1492,11 @@ class World:
             if conflict_ref(conflict) == ref:
                 return f"leaves it as it is there, because {conflict.reason}"
         gap = ""
-        if ref.kind is Kind.MCP and wanted is not None and wanted.enabled:
+        if (
+            ref.kind is Kind.MCP
+            and wanted is not None
+            and (wanted.enabled or self.adapters[ref.tool].mcp_disable_supported)
+        ):
             gap = self._gap(ref, wanted)
         for op in plan.executable:
             if ref in op.claims:
@@ -1472,6 +1518,8 @@ class World:
 
     def _gap(self, ref: ItemRef, server: McpServer) -> str:
         """What the tool cannot store of `server`, in the words of its adapter; empty: nothing."""
+        if ref.key in blocked_names(self.adapters[ref.tool], self.desired[ref.tool]):
+            return DISABLE_REASON
         ops = self.adapters[ref.tool].plan_mcp(
             self.env, Scope.GLOBAL, {ref.key: server}, frozenset({ref.key})
         )

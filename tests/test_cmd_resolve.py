@@ -22,6 +22,103 @@ from status_support import TOOLS
 
 
 class ConflictTests(ActionCase):
+    def test_disable_variant_projects_only_policy_switch_differences(self):
+        entry = dict(OLD, disabled_for=["codex"])
+        self.source(text=None, servers={"change": entry})
+        self.sync()
+        self.write_servers("codex", {"change": dict(NEW, enabled=False)})
+        self.set_commands("agy", {"change": "new"})
+        shown = self.settle("codex", "change", "promote")
+        self.assertNotIn("Which version", shown)
+        self.undo()
+        self.set_commands("agy", {"change": "another"})
+        shown = self.settle("codex", "change", "promote", "2")
+        self.assertEqual(self.shared()["change"], dict(entry, command="another"))
+        self.assertIn("version of Antigravity", shown)
+
+    def test_variant_disappears_while_showing_validated_versions(self):
+        self.source(text=None, servers={"change": dict(OLD, disabled_for=["codex"])})
+        self.sync()
+        self.write_servers("codex", {"change": dict(NEW, enabled=False)})
+        self.set_commands("agy", {"change": "another"})
+        number = self.actions("codex", "change").index("promote") + 1
+        say = command.say
+
+        def disappear(ctx, line):
+            say(ctx, line)
+            if line.startswith("Other tools have their own version"):
+                self.write_servers("codex", {})
+                self.before = self.everything()
+
+        with mock.patch.object(command, "say", disappear):
+            code, out, err = self.resolve("codex", answers=[str(number), "1"])
+        self.assertEqual(code, 4, out + err)
+        self.assertEqual(self.everything(), self.before)
+        versions = out.split("Other tools have their own version")[1]
+        self.assertIn('"command": "new"', versions)
+        self.assertIn('"command": "another"', versions)
+        self.assertNotIn('"enabled": false', versions)
+
+    def test_unreadable_selectors_only_get_their_own_disable_reason(self):
+        self.source(text=None, servers={"held": dict(OLD, disabled_for=["claude"]), "ok": NEW})
+        self.break_mcp("claude")
+        ordinary = self.preview("claude", "--item", "ok", expect=3)
+        held = self.preview("claude", "--item", "held", expect=3)
+        for result in (ordinary, held):
+            self.assertEqual(len(result["choices"]), 1)
+            self.assertEqual(result["choices"][0]["state"], "unreadable")
+            self.assertEqual(result["choices"][0]["actions"], ["skip"])
+        errors = [b["reason"] for b in ordinary["blockers"]]
+        self.assertTrue(errors)
+        self.assertNotIn("disabled_for", str(errors))
+        reasons = [b["reason"] for b in held["blockers"]]
+        self.assertIn("cannot parse", errors[0])
+        self.assertCountEqual(reasons, [*errors, next(r for r in reasons if "disabled_for" in r)])
+
+    def test_absent_protected_server_is_an_issue_without_a_difference(self):
+        self.source(text=None, servers={"held": dict(OLD, disabled_for=["claude"])})
+        code, out, err = self.run_command(
+            "resolve", "--tool", "claude", "--preview", "--item", "held"
+        )
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("1 item(s) need attention", out)
+        self.assertIn("disabled_for", out)
+        self.assertNotIn("differ from the shared config", out)
+
+    def test_disable_ambiguous_name_and_unreadable_selection(self):
+        self.source(
+            text=None, servers={"held": dict(OLD, disabled_for=["claude"])}, skills=("held",)
+        )
+        self.break_mcp("claude")
+        code, out, err = self.run_command(
+            "resolve", "--tool", "claude", "--preview", "--item", "held"
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("more than one item", out + err)
+        result = self.preview("claude", "--item", self.id("claude", "held"), expect=3)
+        self.assertIn("disabled_for", str(result["blockers"]))
+        self.assertEqual(result["choices"][0]["actions"], ["skip"])
+
+    def test_protected_name_or_id_only_allows_skip(self):
+        self.source(text=None, servers={"held": dict(OLD, disabled_for=["claude"]), "ok": NEW})
+        for selector in ("held", self.id("claude", "held")):
+            result = self.preview("claude", "--item", selector, expect=3)
+            self.assertEqual(result["choices"][0]["actions"], ["skip"])
+        self.preview("claude", "--item", "ok")
+
+    def test_promote_disabled_origin_preserves_policy_and_undo(self):
+        entry = dict(OLD, disabled_for=["codex"], description="keep")
+        self.source(text=None, servers={"change": entry})
+        self.sync()
+        self.write_servers("codex", {"change": dict(NEW, enabled=False)})
+        before = self.files()
+        self.settle("codex", "change", "promote")
+        self.assertEqual(self.shared()["change"], dict(entry, command="new"))
+        self.undo()
+        self.assertEqual(self.files(), before)
+        self.write_servers("codex", {"change": NEW})
+        self.assertNotIn("promote", self.actions("codex", "change"))
+
     """Every conflict that the recorded versions of 0024 can make has a way out."""
 
     def edited(self, tool: str) -> None:

@@ -131,6 +131,11 @@ undone operation 20261110T024601Z-3b2f (sync)
 1 more can be undone
 ```
 
+To keep an MCP server configured but switched off in selected tools, add
+`"disabled_for": ["codex", "opencode", "agy"]` to its entry in `mcp.jsonc`, listing only
+its targets. Claude Code has no per-server switch. See [disable and withdrawal](docs/mcp.md#disable-a-server-in-selected-tools)
+before changing its targets or disabling a server globally.
+
 ## When `sync` Leaves an Item Alone
 
 `sync` changes or removes an item only while it is as the last `sync` left it. If you, or the tool, changed it in the tool, `sync` reports a conflict, exits `3` and syncs everything else. `--yes` does not override this.

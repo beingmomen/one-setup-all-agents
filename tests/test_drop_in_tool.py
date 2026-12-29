@@ -154,6 +154,21 @@ class DropInHome:
 
 
 class RegistryTests(unittest.TestCase):
+    def test_disable_requires_explicit_capability(self):
+        class Native(DemoToolAdapter):
+            mcp_disable_supported = True
+
+        home = DropInHome(self)
+        server = McpServer("example", command="run", enabled=False)
+        desired = DesiredState(mcp={"example": server}, mcp_disabled_here=frozenset({"example"}))
+        blocked = build_plan(home.env, [DemoToolAdapter()], desired)
+        self.assertEqual(len(blocked.conflicts), 1)
+        self.assertFalse(blocked.work)
+        with mock.patch.object(adapters, "ADAPTERS", (*REAL_ADAPTERS, Native)):
+            home.apply(build_plan(home.env, [Native()], desired))
+        self.assertFalse(Native().read_mcp(home.env, Scope.GLOBAL)["example"].enabled)
+        self.assertFalse(build_plan(home.env, [Native()], desired).work)
+
     def test_the_real_registry_is_unchanged_by_these_tests(self):
         self.assertEqual([cls.id for cls in adapters.ADAPTERS], REAL_IDS)
         with self.assertRaises(KeyError):

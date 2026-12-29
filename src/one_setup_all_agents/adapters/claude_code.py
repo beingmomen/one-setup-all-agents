@@ -845,6 +845,7 @@ class ClaudeCodeAdapter(ToolAdapter):
         refused: list[Conflict] = []
         gaps: list[str] = []
         disabled: set[str] = set()
+        global_gaps = []
         steps: list[tuple[str, list[RunCli]]] = []  # (server name, its ops in order)
 
         def state(name: str) -> str:
@@ -889,9 +890,13 @@ class ClaudeCodeAdapter(ToolAdapter):
                 continue
             if not server.enabled:
                 disabled.add(name)
-                gaps.append(
-                    f"{name}: disabled in the source; Claude Code has no per-server switch, "
-                    "so it is not written"
+                global_gaps.append(
+                    (
+                        ItemRef(self.id, Kind.MCP, name),
+                        f"{mask_name(name)}: disabled in the source; "
+                        "Claude Code has no per-server switch, "
+                        "so it is not written",
+                    )
                 )
                 continue
             fatal = _fatal(server)
@@ -980,8 +985,9 @@ class ClaudeCodeAdapter(ToolAdapter):
                 ops += [Conflict(self.id, Kind.MCP, name, problem, path) for name, _g in steps]
             else:
                 ops += [op for _name, group in steps for op in group]
-        if gaps:
-            ops.append(Unsupported(self.id, Kind.MCP, "; ".join(gaps)))
+        if gaps or global_gaps:
+            reason = "; ".join([*gaps, *(text for _, text in global_gaps)])
+            ops.append(Unsupported(self.id, Kind.MCP, reason, tuple(global_gaps), tuple(gaps)))
         return ops
 
     def plan_skills(

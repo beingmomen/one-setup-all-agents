@@ -210,7 +210,7 @@ _SKILL_CHOICES = {
 
 def choices_for(record: Record) -> tuple[Choice, ...]:
     """The actions that the state of an item allows, without `skip`, which is always there."""
-    if record.ref is None:
+    if record.ref is None or record.disable_blocked:
         return ()
     if record.kind is Kind.INSTRUCTIONS:  # never deleted, also not when all-agents wrote them
         return _TEXT_CHOICES.get(record.state, ())

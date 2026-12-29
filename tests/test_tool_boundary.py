@@ -128,6 +128,8 @@ class ToolBoundaryTests(unittest.TestCase):
         names = {p.relative_to(PACKAGE).as_posix() for p in scanned_files()}
         for must in (
             "cli.py",
+            "commands/_decide.py",
+            "commands/status.py",
             "model.py",
             "adapters/__init__.py",
             "adapters/base.py",

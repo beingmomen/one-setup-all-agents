@@ -18,16 +18,17 @@ from ..config_source import (
 from ..context import CommandContext
 from ..detect import detect_all, mask_home, render_detections
 from ..drift import report
+from ..drift.classify import conflict_ref
 from ..drift.model import Recommendation, Record, State
 from ..engine import journal
 from ..engine.errors import EngineError, PlanError, StaleError, recovery_command
 from ..engine.plan import build_plan
 from ..engine.preflight import show_refusals
-from ..model import SOURCE_SCOPE, Kind, Plan, RecordBaseline, Unsupported
+from ..model import SOURCE_SCOPE, UNKNOWN, ItemRef, Kind, Plan, RecordBaseline, Unsupported
 from ..reader import read_all
 from ..ui import say, say_json, warn
 from ._decide import World
-from ._drift import details, drift_records, tool_views
+from ._drift import Observed, ToolView, details, observe, tool_views
 
 #: One row of `changes`, with its details when they were asked for.
 Row = tuple[Record, report.Details | None]
@@ -196,6 +197,42 @@ def _render_human_status(tools_data: list[dict], undoable_count: int, rows: Sequ
     return "\n".join(lines)
 
 
+def _global_effects(view: ToolView, observed: Observed, plan: Plan) -> list[str]:
+    """Describe global off from finalized work and evidence, independent of summary priority."""
+    if view.adapter.mcp_disable_supported:
+        return []
+    tool = view.adapter.id
+    items = {i.ref: i for i in observed.items if i.ref.tool == tool}
+    effects = []
+    for name, server in sorted(view.wanted(Kind.MCP).items()):
+        if server.enabled or name in view.desired.mcp_disabled_here:
+            continue
+        ref = ItemRef(tool, Kind.MCP, name)
+        item = items.get(ref)
+        if item is None or item.member is UNKNOWN:
+            effect = "unverified"
+        elif any(conflict_ref(c) == ref for c in plan.conflicts):
+            effect = "blocked and kept" if item.member is not None else "blocked, absent"
+        elif any(ref in op.claims for op in plan.executable):
+            effect = "disabled entry planned"
+        elif item.member is None:
+            effect = "absent, not installed"
+        elif any(ref in op.releases for op in plan.executable):
+            effect = "removal planned"
+        elif item.view.agrees and item.view.desired is not None:
+            effect = "stored disabled"
+        else:
+            effect = "foreign entry kept" if not item.owned else "owned entry kept"
+        effects.append(f"{mask_name(name)}: {effect}")
+    if not effects:
+        return []
+    reasons = []
+    for op in plan.ops:
+        if isinstance(op, Unsupported) and op.tool == tool and op.kind is Kind.MCP:
+            reasons.extend(op.other_gaps if op.global_gaps else [op.reason])
+    return [*reasons, "Capability gap (global disable): " + "; ".join(effects)]
+
+
 def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     """Run the status command: inspect whether tools match shared source config."""
     versions = bool(getattr(args, "versions", False))
@@ -298,11 +335,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     world = World(ctx.env, adapters_by_id, detections, source_config, desired, views, "", {})
     seen_in: dict[str, World] = {}
     try:
+        observed = observe(ctx.env, list(views.values()), plan, unfinished=bool(unfinished))
         records = [
             _checked(record, world, plan, seen_in)
-            for record in drift_records(
-                ctx.env, list(views.values()), plan, unfinished=bool(unfinished)
-            )
+            for record in observed.records(plan, unfinished=bool(unfinished))
             if record.tool in shown_ids
         ]
     except StaleError as exc:
@@ -410,6 +446,19 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
                     "items": [],
                     "reasons": [],
                 }
+
+            if with_details:
+                summary = kinds_data[Kind.MCP.value]
+                if summary["state"] == "unreadable":
+                    extra = [
+                        c.reason for c in plan.conflicts if c.tool == a.id and c.disable_blocked
+                    ]
+                else:
+                    extra = []
+                effects = _global_effects(views[a.id], observed, plan)
+                if effects and summary["state"] == "unsupported":
+                    summary["reasons"] = []
+                summary["reasons"].extend(mask_text(mask_home(r, ctx.env)) for r in extra + effects)
 
             # Overall tool state
             kind_states = {kd["state"] for kd in kinds_data.values()}

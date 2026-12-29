@@ -189,6 +189,7 @@ class InitMcpTests(unittest.TestCase):
 
         prop = propose_mcp([r1], [a1], self.env)
         self.assertFalse(prop.servers["demo"].server.enabled)
+        self.assertEqual(prop.servers["demo"].disabled_for, ())
 
     def test_secret_literal_env_value_note_present_and_value_absent(self):
         adapter = all_adapters()[0]
