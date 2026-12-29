@@ -418,6 +418,8 @@ class Unsupported:
     tool: str
     kind: Kind
     reason: str
+    global_gaps: tuple[tuple[ItemRef, str], ...] = field(default=(), repr=False, compare=False)
+    other_gaps: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -437,6 +439,7 @@ class Conflict:
     path: Path | None = None  # the destination that is in the way, if there is one
     #: The exact item, set when `key` holds a masked name. Never shown.
     subject: ItemRef | None = field(default=None, repr=False, compare=False)
+    disable_blocked: bool = False
 
 
 # ---------------------------------------------------------------------------

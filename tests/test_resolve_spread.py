@@ -249,6 +249,19 @@ class QuestionTests(SpreadCase):
 
 
 class McpTests(SpreadCase):
+    def test_disable_protects_recipient_until_shared_entry_is_removed(self):
+        self.synced(change=OLD)
+        self.source(text=None, servers={"change": dict(NEW, disabled_for=["claude"])})
+        before = self.file_bytes("claude")
+        shown = self.run_spread("codex", "change", "apply-shared")
+        self.assertNotIn("Claude Code", self.offered(shown))
+        self.assertIn("disabled_for", shown)
+        self.assertEqual(self.file_bytes("claude"), before)
+        self.set_commands("codex", {})
+        shown = self.run_spread("codex", "change", "remove-shared")
+        self.assertIn("Claude Code", self.offered(shown))
+        self.assertNotIn("change", self.commands("claude"))
+
     def test_install_spreads_to_owned_and_absent_consumers(self):
         self.only_for(("codex",), new=OLD)
         self.source(text=None, servers={"new": NEW})
@@ -838,6 +851,37 @@ class PlanTests(SpreadCase):
             )
         self.assertEqual(code, 0, out + err)
         return found
+
+    def test_disable_rechecked_for_origin_and_forced_scope(self):
+        self.source(text=None, servers={"new": NEW, "held": dict(OLD, disabled_for=["claude"])})
+        world, decisions, _, batch = self.planned()[-1]
+        ref = replace(next(iter(decisions)), key="held")
+        for choice in (resolve.Choice.DELETE_LOCAL, resolve.Choice.REMOVE_SHARED):
+            refused = world.batch({ref: world.decision(choice)})
+            self.assertIn("disabled_for", str(refused.blockers))
+            self.assertFalse(refused.grants or refused.disown or refused.plan.work)
+        other = replace(world, tool="codex")
+        theirs = replace(ref, tool="codex")
+        decision = other.decision(resolve.Choice.PROMOTE, "claude")
+        self.assertTrue(other.batch({theirs: decision}).blockers)
+        forced = _decide.Spread(offered={"claude": (theirs,)})
+        for action in (decision, other.decision(resolve.Choice.REMOVE_SHARED)):
+            widened = other._widened({theirs: action}, world.source, world.desired, forced)
+            self.assertFalse(widened.adopt or widened.disown)
+            self.assertTrue(widened.parts[0].blockers)
+        self.source(text=None, servers={"new": NEW, "held": OLD})
+        with self.assertRaisesRegex(PlanError, "shared config changed"):
+            world.check_again(batch, cli_observer(self.env))
+
+    def test_disable_still_reports_lossy_and_fatal_storage(self):
+        remote = {"url": "https://example.org", "headers": {"X-Key": "${DEMO_VAR}"}}
+        for fields, field in ((dict(NEW, env_vars=["DEMO_VAR"]), "env_vars"), (remote, "header")):
+            self.source(text=None, servers={"new": dict(fields, disabled_for=["agy"])})
+            world, decisions, _, batch = self.planned()[-1]
+            desired, plan = world._after_plan(batch)
+            ref = replace(next(iter(decisions)), tool="agy")
+            effect = world._later_effect(plan, ref, desired["agy"].mcp["new"])
+            self.assertIn(field, effect)
 
     def test_no_other_tool_in_scope_plans_as_without_the_argument(self):
         self.source(text=None, servers={"new": NEW})

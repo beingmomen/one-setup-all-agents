@@ -41,6 +41,74 @@ def brief(row: dict) -> tuple:
 
 
 class DirectionTests(StatusCase):
+    def test_disable_literal_header_precedence_and_masking(self):
+        self.write_servers(
+            "claude",
+            {
+                "held": {
+                    "type": "http",
+                    "url": "https://example.org",
+                    "headers": {"X-Demo": "private-value"},
+                }
+            },
+        )
+        for enabled in (True, False):
+            self.source(
+                text=None,
+                servers={
+                    "held": {
+                        "command": "x",
+                        "enabled": enabled,
+                        "tools": ["claude"],
+                        "disabled_for": ["claude"],
+                    }
+                },
+            )
+            row = self.rows("--details")[("claude", "mcp", "held")]
+            (reason,) = row["blockers"]
+            self.assertIn("literal headers", reason)
+            self.assertEqual("disabled_for" in reason, enabled)
+            code, out, err = self.run_command("sync", "--yes")
+            self.assertEqual(code, 3)
+            self.assertNotIn("private-value", out + err + str(row))
+
+    def test_blocked_off_is_an_issue_even_when_absent(self):
+        self.source(text=None, servers={"demo": {"command": "x", "disabled_for": ["claude"]}})
+        for present in (False, True):
+            if present:
+                self.user_server("claude", "demo")
+            before = self.everything()
+            row = self.rows("--details")[("claude", "mcp", "demo")]
+            self.assertEqual(
+                brief(row), ("local_only" if present else None, False, "none", "inspect")
+            )
+            self.assertFalse(row["details"]["diff"])
+            self.assertIn("disabled_for", str(row["blockers"]))
+            self.assertEqual(before, self.everything())
+        self.break_mcp("claude")
+        row = self.rows()[("claude", "mcp", None)]
+        self.assertEqual(row["state"], "unreadable")
+        self.assertIn("disabled_for", str(row["blockers"]))
+
+    def test_native_disable_and_reenable_in_both_layouts(self):
+        for legacy in (False, True):
+            if legacy:
+                self.source(text=None)
+                self.sync()
+                self.paths("opencode").mcp.write_text(
+                    '{"mcp":{"user":{"type":"local","command":["run"]}}}', "utf-8"
+                )
+            tools = ["codex", "opencode", "agy"]
+            for enabled in (False, True):
+                entry = {"command": "run", "tools": tools, "disabled_for": [] if enabled else tools}
+                self.source(text=None, servers={"demo": entry})
+                self.sync()
+                for tool in tools:
+                    stored = adapters.get_adapter(tool).read_mcp(self.env, Scope.GLOBAL)
+                    self.assertEqual(stored["demo"].enabled, enabled)
+                self.assertEqual(self.status()[0], 0)
+                self.sync()
+
     def drift(self) -> None:
         """Every kind of change in every tool at once, after a first sync."""
         self.source(
@@ -790,6 +858,35 @@ class DropInTests(StatusCase):
         (tool,) = [t for t in data["tools"] if t["id"] == self.TOOL]
         states = {kind: info["state"] for kind, info in tool["kinds"].items()}
         return code, {row["kind"]: row for row in data["changes"]}, states
+
+    def test_global_disable_coarse_absence_is_unverified(self):
+        self.source(text=None, servers={"held": {"command": "run", "enabled": False}})
+        code, data = self.status("--tool", self.TOOL, "--details")
+        self.assertIn("held: unverified", str(data["tools"]))
+        self.assertNotIn("absent, not installed", str(data["tools"]))
+
+    def test_disable_without_mcp_capability_uses_kind_row(self):
+        self.source(text=None, servers={"held": {"command": "run", "disabled_for": [self.TOOL]}})
+        with (
+            mock.patch.object(CoarseAdapter, "raw_member", DemoToolAdapter.raw_member),
+            mock.patch.object(CoarseAdapter, "capabilities", frozenset()),
+        ):
+            code, rows, _ = self.compat()
+            self.assertEqual(code, 2)
+            self.assertIn("disabled_for", str(rows["mcp"]["blockers"]))
+
+    def test_disable_legacy_selection(self):
+        self.source(text=None, servers={"held": {"command": "run", "disabled_for": [self.TOOL]}})
+        code, rows, _ = self.compat()
+        self.assertEqual(code, 2)
+        self.assertIn("disabled_for", str(rows["mcp"]["blockers"]))
+        ref = ItemRef(self.TOOL, Kind.MCP, "held")
+        for selector in ("held", item_id(ref)):
+            code, out, _ = self.run_command(
+                "resolve", "--tool", self.TOOL, "--preview", "--json", "--item", selector
+            )
+            self.assertEqual(code, 3, out)
+            self.assertEqual(json.loads(out)["choices"][0]["actions"], ["skip"])
 
     def test_the_directions_and_the_summary(self):
         self.source(servers={"a": {"command": "a"}}, skills=("one",))

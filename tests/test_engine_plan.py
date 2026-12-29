@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from engine_support import EngineCase, can_make_dir_link
@@ -15,6 +16,7 @@ from one_setup_all_agents.engine.plan import (
     DesiredState,
     build_plan,
     merge_links,
+    plan_items,
     render_plan,
 )
 from one_setup_all_agents.engine.revert import revert_operation
@@ -76,6 +78,16 @@ class PlanCase(EngineCase):
 
 
 class BuildPlanTests(PlanCase):
+    def test_disable_protects_approved_removal_with_no_wanted_member(self):
+        adapter = get_adapter("claude")
+        state = DesiredState(mcp={}, mcp_disabled_here=frozenset({"held", "outside"}))
+        with patch.object(adapter, "plan_mcp", wraps=adapter.plan_mcp) as spy:
+            plan = plan_items(self.env, adapter, Kind.MCP, state, ["held"], {})
+        spy.assert_not_called()
+        (conflict,) = plan.conflicts
+        self.assertEqual(conflict.subject, ItemRef("claude", Kind.MCP, "held"))
+        self.assertFalse(plan.work)
+
     def test_the_ops_of_every_kind_are_collected_in_a_fixed_order(self):
         plan = build_plan(self.env, [ExampleAdapter()], self.desired())
         kinds = [

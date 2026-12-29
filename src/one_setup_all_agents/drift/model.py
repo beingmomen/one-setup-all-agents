@@ -79,6 +79,7 @@ class Record:
     blockers: tuple[str, ...] = ()
     recommendation: Recommendation = Recommendation.NONE
     origin: str = ORIGIN_UNKNOWN
+    disable_blocked: bool = False
 
     @property
     def needs_attention(self) -> bool:

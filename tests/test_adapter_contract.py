@@ -86,6 +86,12 @@ class ExampleCliContract(AdapterContract, unittest.TestCase):
 
 
 class ExampleSpecificTests(unittest.TestCase):
+    def test_disable_is_opt_in(self):
+        self.assertFalse(ExampleAdapter.mcp_disable_supported)
+        self.assertEqual(
+            {a.id for a in ADAPTERS if a.mcp_disable_supported}, {"codex", "opencode", "agy"}
+        )
+
     """Behavior of the example adapter that the generic suite cannot know about."""
 
     # the hooks `Harness` asks its test case for

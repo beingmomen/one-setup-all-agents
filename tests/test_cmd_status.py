@@ -18,8 +18,56 @@ from one_setup_all_agents.config_source import INSTRUCTIONS_NAME, MCP_NAME, SOUR
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.detect import ProbeResult
 from one_setup_all_agents.model import Scope
+from status_support import StatusCase
 
 PLANTED_SECRET = "sk-" + "a1b2c3d4" * 6
+
+
+class DisableStatusTests(StatusCase):
+    def test_global_disable_absent_has_no_drift(self):
+        entry = {"command": "run", "enabled": False, "tools": ["claude"]}
+        self.source(text=None, servers={"demo": entry})
+        code, data = self.status("--details", "--tool", "claude")
+        self.assertEqual((code, data["changes"]), (0, []))
+        self.assertIn("absent, not installed", str(data["tools"]))
+
+    def test_global_disable_effects_share_one_summary(self):
+        off = {"command": "run", "enabled": False, "disabled_for": ["claude"]}
+        self.source(text=None, servers={"owned": {"command": "run"}})
+        self.sync()
+        self.write_servers(
+            "claude",
+            {
+                "owned": {"type": "stdio", "command": "run", "args": [], "env": {}},
+                "foreign": {"command": "run"},
+            },
+        )
+        self.source(text=None, servers=dict.fromkeys(["owned", "foreign", "missing"], off))
+        flags = ("--tool", "claude", "--details")
+        code, data = self.status(*flags)
+        self.assertEqual(code, 2)
+        summary = data["tools"][0]["kinds"]["mcp"]
+        self.assertEqual(summary["state"], "differs")
+        human = self.run_command("status", *flags)[1]
+        for output in (str(summary["reasons"]), human):
+            self.assertEqual(output.count("Capability gap"), 1)
+            for effect in (
+                "owned: removal planned",
+                "foreign: foreign entry kept",
+                "missing: absent",
+            ):
+                self.assertIn(effect, output)
+        self.sync()
+        self.assertEqual(self.status(*flags)[0], 0)
+
+    def test_conflict_quiet_and_filtered(self):
+        self.source(
+            text=None,
+            servers={"demo": {"command": "x", "tools": ["claude"], "disabled_for": ["claude"]}},
+        )
+        self.assertEqual(self.status("--tool", "codex")[0], 0)
+        code, out, err = self.run_command("status", "--quiet")
+        self.assertEqual((code, out, len(err.splitlines())), (0, "", 1))
 
 
 class CmdStatusTests(EngineCase):

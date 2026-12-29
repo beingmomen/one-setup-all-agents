@@ -11,7 +11,7 @@ import math
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ._core import jsonc
@@ -58,6 +58,7 @@ class ServerEntry:
     server: McpServer
     tools: tuple[str, ...] | None = None
     description: str | None = None
+    disabled_for: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -266,7 +267,7 @@ def load_source_texts(
                     )
 
             # Check for {{VAR}} syntax anywhere in string values
-            _check_no_double_curly(sname, sdata)
+            _check_no_double_curly(sname, {k: v for k, v in sdata.items() if k != "disabled_for"})
 
             allowed_fields = {
                 "command",
@@ -280,6 +281,7 @@ def load_source_texts(
                 "auth",
                 "enabled",
                 "tools",
+                "disabled_for",
                 "description",
             }
             for field in sdata:
@@ -415,6 +417,20 @@ def load_source_texts(
                         )
                 tools_tuple = tuple(raw_tools)
 
+            disabled = sdata.get("disabled_for", [])
+            if not isinstance(disabled, list):
+                raise SourceError(f"'disabled_for' in server '{sname}' must be an array")
+            seen = set()
+            for i, tid in enumerate(disabled, 1):
+                where = f"disabled_for entry at position #{i} in server '{sname}'"
+                if not isinstance(tid, str) or tid not in valid_ids:
+                    raise SourceError(f"{where} must be a registered tool id")
+                if tid in seen:
+                    raise SourceError(f"duplicate {where}")
+                if tools_tuple is not None and tid not in tools_tuple:
+                    raise SourceError(f"{where} is outside 'tools'")
+                seen.add(tid)
+
             # auth
             auth = None
             if "auth" in sdata:
@@ -501,7 +517,10 @@ def load_source_texts(
                 raise SourceError(f"server '{sname}' is invalid") from exc
 
             servers_map[sname] = ServerEntry(
-                server=server, tools=tools_tuple, description=description
+                server=server,
+                tools=tools_tuple,
+                description=description,
+                disabled_for=tuple(disabled),
             )
 
     warnings: list[str] = []
@@ -661,16 +680,23 @@ def desired_for(source: SourceConfig, adapter_id: str) -> DesiredState:
             rendered += "\n" + appendix.rstrip("\n") + "\n"
         inst = rendered
 
+    disabled_here = set()
     mcp: dict[str, McpServer] = {}
     for name, entry in source.servers.items():
         if entry.tools is None or adapter_id in entry.tools:
-            mcp[name] = entry.server
+            if entry.server.enabled and adapter_id in entry.disabled_for:
+                disabled_here.add(name)
+                mcp[name] = replace(entry.server, enabled=False)
+            else:
+                mcp[name] = entry.server
 
     tsettings = source.tools.get(adapter_id, ToolSettings())
     excluded = set(tsettings.skills_exclude)
     skills = [s for s in source.skills if s.name not in excluded]
 
-    return DesiredState(instructions=inst, mcp=mcp, skills=tuple(skills))
+    return DesiredState(
+        instructions=inst, mcp=mcp, skills=tuple(skills), mcp_disabled_here=frozenset(disabled_here)
+    )
 
 
 def desired_all(source: SourceConfig, adapter_ids: Sequence[str]) -> dict[str, DesiredState]:
@@ -742,6 +768,8 @@ def entry_fields(entry: ServerEntry) -> dict[str, object]:
         obj["enabled"] = False
     if entry.tools is not None:
         obj["tools"] = list(entry.tools)
+    if entry.disabled_for:
+        obj["disabled_for"] = list(entry.disabled_for)
     return obj
 
 

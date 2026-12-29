@@ -736,6 +736,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class AntigravityAdapter(ToolAdapter):
+    mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "agy"
     label: ClassVar[str] = "Antigravity"
     capabilities: ClassVar[frozenset[Kind]] = frozenset({Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS})

@@ -670,6 +670,7 @@ def parse_version_output(output: str) -> str | None:
 
 
 class OpenCodeAdapter(ToolAdapter):
+    mcp_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "opencode"
     label: ClassVar[str] = "OpenCode"
     capabilities: ClassVar[frozenset[Kind]] = frozenset({Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS})

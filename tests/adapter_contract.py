@@ -353,7 +353,20 @@ class AdapterContract:
 
     # -- the checks -----------------------------------------------------------------------------
 
+    def test_disable_capability_round_trip(self):
+        adapter = self.make_adapter()
+        self.assertIs(type(adapter.mcp_disable_supported), bool)
+        if adapter.mcp_disable_supported:
+            harness = Harness(self, False)
+            desired = harness.desired()
+            for enabled in (False, True):
+                desired.mcp["demo-off"] = McpServer("demo-off", command="run", enabled=enabled)
+                harness.sync(desired)
+                read = harness.adapter.read_mcp(harness.env, Scope.GLOBAL)
+                self.assertEqual(read["demo-off"].enabled, enabled)
+
     def test_paths_stay_under_env(self):
+
         for seed in (False, True):
             with self.subTest(seed=seed):
                 h = Harness(self, seed)

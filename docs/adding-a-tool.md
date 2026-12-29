@@ -77,6 +77,17 @@ An adapter that does not override `raw_member` can only add items: `sync` report
 - `planned_member(env, scope, name, ops)`: Returns what `raw_member` will return for the MCP server `name` once `ops` have run, without running anything. `resolve` compares it with the stored entry to show every value that is added, changed or deleted. Defaults to `UNKNOWN`, and `resolve` then does not write this tool.
 - `notes()`: Returns a list of strings documenting known limits or quirks of the tool displayed by `status`.
 
+### Native MCP disable
+
+Declare `mcp_disable_supported: ClassVar[bool] = True` only when the adapter can store,
+read and project both switch values without removing the server. Exercise off, on and
+repeat sync for every native layout in a temporary home. The default is false. For a
+per-tool disable the engine then withholds the name from both desired and owned planner
+inputs and reports a conflict. Keep global disable behavior in the adapter. For a global
+withdrawal gap, include exact item references and masked messages in `Unsupported.global_gaps`
+and unrelated messages in `other_gaps` so replanning can preserve the right explanations.
+Report unowned literal headers through `import_notes` without their values.
+
 ## Operation Rules
 
 When planning operations, every adapter must adhere to the following rules:

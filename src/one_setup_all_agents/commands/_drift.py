@@ -55,6 +55,9 @@ class ToolView:
         """An adapter without `raw_member` cannot tell its items apart: it is reported per kind."""
         return type(self.adapter).raw_member is ToolAdapter.raw_member
 
+    def reader_errors(self, kind: Kind) -> tuple[str, ...]:
+        return tuple(p.message for p in self.reading.problems if p.kind is kind)
+
     def wanted(self, kind: Kind) -> dict[str, ItemValue]:
         return self.desired.items(kind)
 
@@ -124,18 +127,23 @@ def observe(env: Env, tools: Sequence[ToolView], plan: Plan, *, unfinished: bool
     kinds = set()
     for tool in tools:
         for kind in KINDS:
-            messages = [p.message for p in tool.reading.problems if p.kind is kind]
+            messages = tool.reader_errors(kind)
+            protected = [
+                c.reason
+                for c in plan.conflicts
+                if c.disable_blocked and (c.tool, c.kind) == (tool.adapter.id, kind)
+            ]
             if messages:  # the container cannot be read: nothing is said about its members
                 records.append(
                     kind_record(
                         tool.adapter.id,
                         kind,
                         state=State.UNREADABLE,
-                        blockers=messages,
+                        blockers=[*messages, *protected],
                         unfinished=unfinished,
                     )
                 )
-            elif tool.is_legacy:
+            elif tool.is_legacy or (protected and kind not in tool.adapter.capabilities):
                 row = classify_kind(
                     tool.adapter.id, kind, plan, tool.present(kind), unfinished=unfinished
                 )
@@ -256,7 +264,7 @@ def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Deta
             places.append(local.path)
         places += [getattr(op, "path", None) or getattr(op, "link", None) for op in ops]
         places += [c.path for c in plan.conflicts if conflict_ref(c) == record.ref]
-        if record.state is not None:
+        if record.state is not None and not record.disable_blocked:
             diff = _diff(env, tool, record, local, wanted, clean)
         if record.is_ledger_only:
             diff.append(report.LEDGER_ONLY)

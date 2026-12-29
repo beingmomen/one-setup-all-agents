@@ -107,6 +107,7 @@ def classify(
     observed item becomes a kind-wide row, so that it is never lost.
     """
     effects = PlanEffects(plan)
+    protected = {c.subject for c in plan.conflicts if c.disable_blocked}
     known = {item.ref for item in items}
     blockers: dict[ItemRef, list[str]] = {}
     general: dict[tuple[str, Kind], list[str]] = {}
@@ -141,6 +142,7 @@ def classify(
             action=action,
             blockers=tuple(reasons),
             origin=item.origin,
+            disable_blocked=item.ref in protected,
         )
         advice = _recommend(row, ownership=ownership, unfinished=unfinished)
         records.append(replace(row, recommendation=advice))

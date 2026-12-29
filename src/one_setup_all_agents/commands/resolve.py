@@ -30,7 +30,7 @@ from ..config_source import (
 from ..context import CommandContext
 from ..detect import detect_all, mask_home
 from ..drift import preview, report, resolve
-from ..drift.model import Record, State, item_id
+from ..drift.model import Action, Record, State, item_id
 from ..drift.resolve import (
     TAKES_LOCAL,
     WRITES_SOURCE,
@@ -231,7 +231,26 @@ def _survey(
     )
     settled: list[ItemRef] = []
     if args.item:
-        records, settled = _selected(args.item, view, records, list(world.items))
+        inventory = dict.fromkeys(world.items)
+        for conflict in plan.conflicts:
+            ref = conflict.subject
+            if (
+                not conflict.disable_blocked
+                or ref is None
+                or ref.tool != args.tool
+                or ref in inventory
+            ):
+                continue
+            inventory[ref] = None
+            general = next((r for r in records if r.ref is None and r.kind is ref.kind), None)
+            if general:
+                reasons = (*view.reader_errors(ref.kind), conflict.reason)
+                records.append(
+                    replace(
+                        general, ref=ref, disable_blocked=True, blockers=reasons, action=Action.NONE
+                    )
+                )
+        records, settled = _selected(args.item, view, records, list(inventory))
     findings = [world.finding(record) for record in sorted(records, key=_order)]
     return _Look(world, plan, findings, bool(args.item), settled)
 
@@ -251,7 +270,7 @@ def _selected(
             keys = {*view.wanted(row.kind), *view.owned.get(row.kind.value, ())}
             refs = [ItemRef(tool, row.kind, key) for key in sorted(keys)]
             hidden += [
-                Record(tool, row.kind, ref, State.UNREADABLE, blockers=row.blockers)
+                Record(tool, row.kind, ref, State.UNREADABLE, blockers=view.reader_errors(row.kind))
                 for ref in refs
                 if ref not in items
             ]
@@ -310,7 +329,10 @@ def _show_findings(ctx: CommandContext, look: _Look, *, with_choices: bool) -> N
         what = "" if look.is_selected else f"{look.label} and the shared config are equal. "
         say(ctx, f"{what}There is nothing to choose.")
         return
-    say(ctx, f"{look.label}: {len(look.findings)} item(s) differ from the shared config.")
+    if any(f.record.state is None for f in look.findings):
+        say(ctx, f"{look.label}: {len(look.findings)} item(s) need attention.")
+    else:
+        say(ctx, f"{look.label}: {len(look.findings)} item(s) differ from the shared config.")
     for finding in look.findings:
         lines = preview.finding_lines(
             finding, look.details(finding.record), look.label, with_choices=with_choices
@@ -421,21 +443,25 @@ def _choose_version(
     """The tool whose version the shared config gets. Asked only when other tools hold another one.
     None: the person chose none of them."""
     world, ref = look.world, finding.record.ref
-    tools, blocked = [world.tool], []
-    for tool in world.variants(ref):
+    variants = world.variants(ref)
+    if not variants:
+        return world.tool
+    candidates, blocked = {}, []
+    for tool in [world.tool, *variants]:
         batch = world.batch({ref: world.decision(choice, tool)})
         if batch.blockers:
             reasons = [reason for texts in batch.blockers.values() for reason in texts]
             blocked.append(f"  {_label(world, tool)}: {'; '.join(reasons)}")
         else:
-            tools.append(tool)
-    if len(tools) == 1 and not blocked:
-        return world.tool
+            candidates[tool] = batch
+    tools = list(candidates)
+    if world.tool not in candidates:
+        raise PlanError("the selected version changed; run resolve again")
     name = preview.title(finding.record)
     say(ctx, f"Other tools have their own version of {name}:")
     apart = Apart()  # for all versions
     for tool in tools:
-        lines = _version_lines(look, ref, tool, apart)
+        lines = _version_lines(look, ref, tool, candidates[tool], apart)
         say(ctx, "\n".join([f"  {_label(world, tool)}:", *(f"  | {line}" for line in lines)]))
     if blocked:
         say(ctx, "\n".join(["These cannot be used:", *blocked]))
@@ -444,14 +470,20 @@ def _choose_version(
     if number is None:
         say(ctx, "No number from the list, so it is skipped.")
         return None
-    return tools[number - 1]
+    chosen = tools[number - 1]
+    if ref.kind is Kind.MCP:
+        world.check_version(candidates[chosen])
+    return chosen
 
 
-def _version_lines(look: _Look, ref: ItemRef, tool: str, apart: Apart) -> Sequence[str]:
+def _version_lines(
+    look: _Look, ref: ItemRef, tool: str, batch: Batch, apart: Apart
+) -> Sequence[str]:
     """The version of `tool` as the shared config would get it, masked."""
     world = look.world
     if ref.kind is not Kind.INSTRUCTIONS:
-        return report.server_lines(world.server(tool, ref.key), _home(look), apart)
+        server = batch.source.servers[ref.key].server
+        return report.server_lines(server, _home(look), apart)
     shared = world.source.instructions_core
     before = None if shared is None else (shared.rstrip("\n") + "\n").encode()
     sides = ("shared instructions now", _label(world, tool))
