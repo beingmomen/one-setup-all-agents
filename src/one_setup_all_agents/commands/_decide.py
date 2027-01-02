@@ -49,6 +49,7 @@ from ..drift.source_edit import (
     SourceChangedError,
     SourceEdit,
     SourceEditError,
+    plan_skill_exclusions,
     plan_source_edit,
     plan_text_edit,
 )
@@ -166,6 +167,10 @@ class Batch:
     #: Prospective sync evidence, including consumers outside the write scope.
     policy: Mapping[ItemRef, _policy.Effect] = field(default_factory=dict, repr=False)
     routes: Mapping = field(default_factory=dict, repr=False)
+    #: Where the selected skills were shown, and which active tools read the same entry.
+    skill_groups: Mapping[ItemRef, tuple[str, frozenset[str]]] = field(
+        default_factory=dict, repr=False
+    )
     #: The skills whose import failed its content check.
     refused_content: Set[ItemRef] = frozenset()
 
@@ -638,13 +643,35 @@ class World:
 
     def _readers(self, tool: str, name: str) -> tuple[tuple[str, str], ...]:
         """`(tool, label)` of the other installed tools that read the same skill entry."""
-        here = fsops.entry_key(self.skill_folder(tool) / name)
+        folder = self.skill_folder(tool)
+        if folder is None:
+            return ()
+        here = fsops.entry_key(folder / name)
         installed = {d.tool for d in self.detections if d.installed}
         return tuple(
             (other, adapter.label)
             for other, adapter in self.adapters.items()
             if other != tool and other in installed
-            if fsops.entry_key(self.skill_folder(other) / name) == here
+            if (other_folder := self.skill_folder(other)) is not None
+            if fsops.entry_key(other_folder / name) == here
+        )
+
+    def _skill_group(self, ref: ItemRef, skill: SkillRef | None = None) -> frozenset[str]:
+        """Active tools that link the same entry. A manifest is not a link consumer."""
+        if skill is None:
+            skill = next((skill for skill in self.source.skills if skill.name == ref.key), None)
+        if skill is None:
+            return frozenset()
+        own = self.adapters[ref.tool].wanted_links(self.env, Scope.GLOBAL, [skill])
+        if not own:
+            return frozenset()
+        place = fsops.entry_key(own[0].link)
+        return frozenset(
+            tool for tool, view in self.views.items()
+            if any(
+                fsops.entry_key(want.link) == place
+                for want in view.adapter.wanted_links(self.env, Scope.GLOBAL, [skill])
+            )
         )
 
     def _skill_link(self, tool: str, name: str) -> Link | None:
@@ -700,6 +727,8 @@ class World:
     def _skills_part(
         self, ref: ItemRef, decision: Decision, wishes: _Wishes, *, scan: bool
     ) -> None:
+        if decision.choice is Choice.EXCLUDE_SKILL_GROUP:
+            return  # planned as a shared policy change, with each tool's normal ownership guards
         if decision.choice is Choice.IMPORT:
             self._import_skill(ref, decision, wishes, scan=scan)
             return
@@ -806,6 +835,8 @@ class World:
         for _world, there in others:
             approved.update(there)
         active = [view.adapter for view in self.views.values()]
+        shared = {skill.name: skill for state in desired.values() for skill in state.skills or ()}
+        groups = {ref: self._skill_group(ref, shared.get(ref.key)) for ref in approved}
         wants = link_consumers(self.env, active, desired)
         # only those at the names in question: each one costs a look at the disk
         names = {_folded(ref.key) for ref in approved}
@@ -814,10 +845,21 @@ class World:
         # all of `wants`, as the check under the lock reads them: an entry of another name can lead
         # through one of these
         writable = {self.tool, *(world.tool for world, _there in others)}
+        merged = merge_links(ops, wants, plans[0].owned, {}, repairable=writable)
+        switches = [
+            build_plan(
+                self.env, [adapter], desired, kinds=(Kind.SKILL_SWITCHES,),
+                consumers=active, skill_keys=names, skill_ops=merged,
+            )
+            for adapter in active if adapter.skill_disable_supported
+            if (names := {ref.key for ref, tools in groups.items() if adapter.id in tools})
+        ]
+        plans += switches
         plan = replace(
             plans[0],
-            ops=merge_links(ops, wants, plans[0].owned, {}, repairable=writable),
+            ops=[*merged, *(op for one in switches for op in one.ops)],
             observed={ref: found for one in plans for ref, found in one.observed.items()},
+            wanted={ref: skill for one in switches for ref, skill in one.wanted.items()},
         )
         blockers = _in_the_way(plan, approved)
         for ref in wishes.grants:
@@ -828,6 +870,48 @@ class World:
                 blockers[None] = [resolve.SKILL_INTO_SHARED.format(path=self.shown(op.path))]
         kept = {ref for op in plan.ops if isinstance(op, Transfer) for ref in op.releases}
         return _Planned(plan, blockers, settled=tuple(r for r in approved if r not in kept))
+
+    def _exclude_skill_group(
+        self,
+        groups: Mapping[ItemRef, frozenset[str]],
+        desired: Mapping[str, DesiredState],
+    ) -> _Planned:
+        """Withdraw each group's links with the same guards as a plain sync."""
+        active = [view.adapter for view in self.views.values()]
+        members = set().union(*groups.values())
+        plan = build_plan(
+            self.env,
+            [self.adapters[tool] for tool in sorted(members)],
+            desired,
+            kinds=(Kind.SKILLS,),
+            consumers=active,
+            skill_keys={ref.key for ref in groups},
+        )
+        removed = {
+            fsops.entry_key(op.link) for op in plan.executable
+            if isinstance(op, LinkOp) and op.target is None
+        }
+        blockers = {}
+        for ref in groups:
+            entry = self.skill_folder(ref.tool) / ref.key
+            if not _inside(entry.parent, self.env.config_dir) and (
+                not os.path.lexists(entry) or fsops.entry_key(entry) in removed
+            ):
+                continue
+            blockers[ref] = [
+                c.reason for c in plan.conflicts if c.kind is Kind.SKILLS and c.key == ref.key
+            ] or ["the shared entry cannot be safely removed"]
+        for c in plan.conflicts:
+            blockers.setdefault(None, []).append(c.reason)
+        for op in plan.executable:
+            if isinstance(op, EditFile) and _inside(op.path, self.env.config_dir):
+                blockers.setdefault(None, []).append(
+                    resolve.SKILL_INTO_SHARED.format(path=self.shown(op.path))
+                )
+        settled = tuple(
+            replace(ref, tool=tool) for ref, tools in groups.items() for tool in sorted(tools)
+        )
+        return _Planned(plan, blockers, settled=settled)
 
     def _entry_plan(
         self,
@@ -888,15 +972,36 @@ class World:
             label = self.adapters[ref.tool].label
             return (resolve.KEEPS_FOLDER.format(label=label, path=self.shown(folder)),)
         readers = self._readers(ref.tool, ref.key)
-        removals = [op for op in plan.executable if isinstance(op, LinkOp) and ref in op.releases]
+        removals = [
+            op for op in plan.executable if isinstance(op, LinkOp) and op.target is None
+            and fsops.entry_key(op.link) == fsops.entry_key(entry)
+        ]
         writes = [op for op in plan.executable if isinstance(op, LinkOp) and ref in op.claims]
+        notes = []
+        for op in plan.executable:
+            if not isinstance(op, EditFile):
+                continue
+            for refs, effect in (
+                (op.claims, "will be disabled by a setting in"),
+                (op.releases, "will lose the managed disable setting in"),
+            ):
+                for switch in refs:
+                    if switch.kind is Kind.SKILL_SWITCHES and switch.key == ref.key:
+                        label = self.adapters[switch.tool].label
+                        notes.append(f"The skill in {label} {effect} {self.shown(op.path)}.")
         if not removals:
-            readers = tuple(one for one in readers if one[0] not in now)
+            readers = tuple(
+                one for one in readers if one[0] not in now
+                and not (
+                    one[0] in self.views and self.adapters[one[0]].skill_disable_supported
+                    and ref.key in self.views[one[0]].excluded[Kind.SKILLS]
+                )
+            )
         if not readers or not (removals or writes):
-            return ()
+            return tuple(notes)
         text = resolve.SAME_ENTRY_LOSE if removals else resolve.SAME_ENTRY_GET
         labels = [label for _tool, label in readers]
-        return (resolve.about_tools(text, labels, path=self.shown(entry)),)
+        return (*notes, resolve.about_tools(text, labels, path=self.shown(entry)))
 
     # -- the plan ------------------------------------------------------------------------------
 
@@ -1020,6 +1125,26 @@ class World:
                 changing = [ref for ref, d in refs.items() if d.choice in resolve.WRITES_SOURCE]
                 return Batch(decisions, {ref: (str(exc),) for ref in changing})
             source = edits[-1].source
+        groups = {
+            ref: self._skill_group(ref) for ref, decision in skills.items()
+            if decision.choice is Choice.EXCLUDE_SKILL_GROUP
+        }
+        if groups:
+            targets: dict[str, set[str]] = {}
+            for ref, tools in groups.items():
+                if len(tools) < 2:
+                    return Batch(decisions, {ref: ("the skills folder is no longer shared",)})
+                if mask_name(ref.key) != ref.key:
+                    return Batch(decisions, {ref: (NAME_IS_SECRET,)})
+                for tool in tools:
+                    targets.setdefault(tool, set()).add(ref.key)
+            try:
+                edits.append(plan_skill_exclusions(self.env, source, ids, targets))
+            except SourceChangedError as exc:
+                raise PlanError(str(exc)) from exc
+            except SourceEditError as exc:
+                return Batch(decisions, {ref: (str(exc),) for ref in groups})
+            source = edits[-1].source
         copies = []
         for ref, staged in wishes.imports.items():
             copies += skill_tree.import_ops(self.env, ref.key, staged.files)
@@ -1057,8 +1182,15 @@ class World:
             )
         widened = self._widened(decisions, source, desired, spread, effects)
         parts += widened.parts
-        if skills:
-            parts.append(self._plan_skills(skills, desired, wishes, widened.skills))
+        if skills.keys() - groups.keys():
+            parts.append(
+                self._plan_skills(
+                    {ref: decision for ref, decision in skills.items() if ref not in groups},
+                    desired, wishes, widened.skills,
+                )
+            )
+        if groups:
+            parts.append(self._exclude_skill_group(groups, desired))
         self._still_shown(spread)
         blockers: dict[ItemRef | None, list[str]] = {}
         for part in parts:
@@ -1073,7 +1205,13 @@ class World:
                 parts[0].plan if parts else self._no_op_plan(),
                 ops=[*written, *(op for part in parts for op in part.plan.ops)],
                 observed=observed,
-                wanted=wanted_items([v.adapter for v in self.views.values()], desired),
+                wanted={
+                    **wanted_items([v.adapter for v in self.views.values()], desired),
+                    **{
+                        ref: skill for part in parts for ref, skill in part.plan.wanted.items()
+                        if ref.kind is Kind.SKILL_SWITCHES
+                    },
+                },
             )
             try:
                 plan = preflight.finalize(self.env, plan)
@@ -1130,6 +1268,7 @@ class World:
             {},
             policy=effects,
             routes=routes,
+            skill_groups=self._skill_group_evidence(skills, source),
             plan=plan,
             source=source,
             adopt=adopt,
@@ -1665,6 +1804,8 @@ class World:
         # also what no tool gets, and which tools are enabled: the size was judged for them
         if _shared_parts(now) != _shared_parts(self.source) or now.tools != self.source.tools:
             raise PlanError(f"the shared config changed; {preflight.AGAIN}")
+        if self._skill_group_evidence(batch.skill_groups, batch.source) != batch.skill_groups:
+            raise PlanError(f"a skills folder changed; {preflight.AGAIN}")
         try:
             if batch.policy:
                 try:
@@ -1711,6 +1852,18 @@ class World:
         if problem := skill_tree.destination_problem(self.env, now, ref.key):
             raise PlanError(f"{problem}; {preflight.AGAIN}")
 
+    def _skill_group_evidence(
+        self, refs: Iterable[ItemRef], source: SourceConfig
+    ) -> dict[ItemRef, tuple[str, frozenset[str]]]:
+        skills = {skill.name: skill for skill in source.skills}
+        return {
+            ref: (
+                fsops.entry_key(self.skill_folder(ref.tool) / ref.key),
+                self._skill_group(ref, skills.get(ref.key)),
+            )
+            for ref in refs
+        }
+
     def read_back(self, batch: Batch, observer: CliObserver) -> dict[ItemRef, ItemValue]:
         """What the shared config wants of each item now, once the result is proven.
 
@@ -1721,7 +1874,7 @@ class World:
             now = load_source(self.env.config_dir, list(self.adapters))
         except SourceError as exc:
             raise StaleError(f"the shared config cannot be read back: {exc}") from exc
-        if _shared_parts(now) != _shared_parts(batch.source):
+        if _shared_parts(now) != _shared_parts(batch.source) or now.tools != batch.source.tools:
             raise StaleError("the shared config is not as it was shown")
         desired = desired_all(now, list(self.views))
         for ref, effect in batch.policy.items():
@@ -1734,7 +1887,19 @@ class World:
             wanted = desired[ref.tool].items(ref.kind).get(ref.key)
             if not observer.view(ref, observer.member(ref), wanted).agrees:
                 raise StaleError(f"an item of {ref.tool} is not as it was shown")
-        return wanted_items([self.adapters[tool] for tool in self.views], desired)
+        for op in batch.plan.executable:
+            for ref in (*op.claims, *op.releases):
+                if ref.kind is Kind.SKILL_SWITCHES and not observer.view(
+                    ref, observer.member(ref), batch.plan.wanted.get(ref)
+                ).agrees:
+                    raise StaleError(f"a skill setting of {ref.tool} is not as it was shown")
+        return {
+            **wanted_items([self.adapters[tool] for tool in self.views], desired),
+            **{
+                ref: item for ref, item in batch.plan.wanted.items()
+                if ref.kind is Kind.SKILL_SWITCHES
+            },
+        }
 
 
 def _spreads(ref: ItemRef, decision: Decision) -> bool:
@@ -1742,7 +1907,7 @@ def _spreads(ref: ItemRef, decision: Decision) -> bool:
     gets to them with the next `sync`, and `delete-local` is about one tool."""
     if decision.choice in resolve.POLICY:
         return decision.scope == "global"
-    if decision.choice is Choice.DELETE_LOCAL:
+    if decision.choice in (Choice.DELETE_LOCAL, Choice.EXCLUDE_SKILL_GROUP):
         return False
     return ref.kind is not Kind.SKILLS or decision.choice is not Choice.IMPORT
 

@@ -9,7 +9,7 @@ pip install -e .
 python -m unittest discover -s tests
 ```
 
-Python 3.11 or newer. The core has no runtime dependencies, and this will not change. Tests must run on Windows, Linux and macOS and must never touch your real home directory.
+Python 3.11 or newer. The core has no runtime dependencies, and this will not change. Skip macOS testing (ADR 0043). Tests must run on Windows and Linux and must never touch your real home directory.
 
 ## Adding a tool adapter
 

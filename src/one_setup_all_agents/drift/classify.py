@@ -60,6 +60,10 @@ class PlanEffects:
         ours = op is not None
         if op is None and item.place is not None:  # another tool's op on a shared folder entry
             op = self._places.get(item.place)
+        if item.ref.kind is Kind.SKILLS and (op is None or isinstance(op, Transfer)):
+            switch = replace(item.ref, kind=Kind.SKILL_SWITCHES)
+            if switch in self._claims or switch in self._releases:
+                return Action.UPDATE, True
         if op is None or isinstance(op, Transfer):  # only the ownership moves
             return Action.NONE, ours
         writes = item.ref in op.claims or (isinstance(op, Link) and op.target is not None)
@@ -113,6 +117,8 @@ def classify(
     general: dict[tuple[str, Kind], list[str]] = {}
     for conflict in plan.conflicts:
         ref = conflict_ref(conflict)
+        if ref.kind is Kind.SKILL_SWITCHES:
+            ref = replace(ref, kind=Kind.SKILLS)
         if ref in known:
             blockers.setdefault(ref, []).append(conflict.reason)
         elif (ref.tool, ref.kind) in kinds:
@@ -123,10 +129,13 @@ def classify(
     for item in items:
         state = state_of(item)
         action, ownership = effects.on(item)
-        reasons = blockers.get(item.ref, ())
-        if item.excluded and not item.owned and not reasons:
+        readers = plan.skill_exclusion_gaps.get(item.ref, ())
+        reasons = tuple(blockers.get(item.ref, ()))
+        if readers:
+            reasons += (f"ineffective: folder shared with {', '.join(readers)}",)
+        if item.excluded and not (item.owned or reasons or ownership):
             continue
-        if state is None and not reasons and not (ownership and action is not Action.NONE):
+        if state is None and not (reasons or (ownership and action is not Action.NONE)):
             continue
         try:
             item_id(item.ref)
@@ -143,6 +152,7 @@ def classify(
             blockers=tuple(reasons),
             origin=item.origin,
             disable_blocked=item.ref in protected,
+            shared_skill_readers=readers,
         )
         advice = _recommend(row, ownership=ownership, unfinished=unfinished)
         records.append(replace(row, recommendation=advice))

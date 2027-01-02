@@ -678,6 +678,14 @@ def _show_preview(ctx: CommandContext, look: _Look, batch: Batch) -> None:
         elif ref.kind is Kind.SKILLS:
             in_source, in_tool = (), ()
             source_words = _copy_words(look, batch, ref)
+            if decision.choice is Choice.EXCLUDE_SKILL_GROUP:
+                group = sorted(batch.skill_groups[ref][1])
+                changed = [labels[tool] for tool in group
+                           if ref.key not in world.source.tools[tool].skills_exclude]
+                source_words = (
+                    f"Add to skills_exclude for {', '.join(changed)}.",
+                    f"Excluded after this run in {', '.join(labels[tool] for tool in group)}.",
+                )
             tool_words = _entry_words(look, batch, ref, world.items[ref].member)
             kept_by = tuple(
                 labels[claim.tool]

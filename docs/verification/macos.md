@@ -1,5 +1,7 @@
 # macOS Verification Results
 
+Historical results only. macOS testing ended with [ADR 0043](../decisions/0043-ci-platforms.md).
+
 Verified via GitHub Actions hosted runner: `macos-latest` (macOS 14/15 arm64 Apple Silicon).
 Verified commit: `aea08da` (HEAD of `main`).
 CI Run ID: `42667223877` (Date: 2026-11-09T17:42:53Z).

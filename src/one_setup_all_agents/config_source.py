@@ -695,7 +695,11 @@ def desired_for(source: SourceConfig, adapter_id: str) -> DesiredState:
     skills = [s for s in source.skills if s.name not in excluded]
 
     return DesiredState(
-        instructions=inst, mcp=mcp, skills=tuple(skills), mcp_disabled_here=frozenset(disabled_here)
+        instructions=inst,
+        mcp=mcp,
+        skills=tuple(skills),
+        mcp_disabled_here=frozenset(disabled_here),
+        skill_exclusions=tuple(s for s in source.skills if s.name in excluded),
     )
 
 

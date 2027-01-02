@@ -1,4 +1,4 @@
-"""Edits of Codex's config.toml that touch only `[mcp_servers.<name>...]` tables.
+"""Scoped edits of Codex's config.toml.
 
 * Entries that must change are removed from wherever they are and written inside a managed region
   (`# >>> one-setup-all-agents >>>` ... `# <<< one-setup-all-agents <<<`) at the end of the file.
@@ -222,6 +222,7 @@ def render_server(name, entry, description=None):
 
 
 SKILLS_CONFIG = ["skills", "config"]
+SKILL_SWITCH_COMMENT = "# Set by all-agents for a shared skill"
 
 
 def render_skill_disable(path, comment=None):
@@ -238,32 +239,33 @@ def render_trust(path, comment=None):
     return lines + [f"[projects.'{path}']", 'trust_level = "trusted"']
 
 
-def edit(text, remove, upserts, skill_disable=None, trust=None):
+def edit(text, remove, upserts, skill_disable=None, trust=None, *, remove_skill_disable=()):
     """remove: server names to delete wherever they are; upserts: [(name, entry, description)] written into the region.
 
-    skill_disable: None leaves the `[[skills.config]]` tables of the managed region alone; a list of (path, comment)
-    makes the region hold exactly those tables (the ones it held before are dropped).
+    skill_disable: paths for new `[[skills.config]]` tables in the managed region.
+    remove_skill_disable: paths of previously managed tables to remove, by exact table text.
     trust: None leaves the `[projects.'...']` tables of the region alone; a list of (path, comment) makes the region hold exactly
     those trust tables (tables of that kind outside the region are never touched)."""
     before, region, after = split_region(text)
     names_out = set(remove) | {n for n, _, _ in upserts}
     pre = split_blocks(before)
     post = split_blocks(after) if after.strip() else []
-    check_layout(pre + post, names_out)
+    if names_out or not (skill_disable or remove_skill_disable):
+        check_layout(pre + post, names_out)
     pre = remove_servers(pre, names_out)
     post = remove_servers(post, names_out)
     reg_blocks = split_blocks(region) if region is not None and region.strip() else []
     reg_blocks = remove_servers(reg_blocks, names_out)
-    if skill_disable is not None:
-        reg_blocks = [b for b in reg_blocks if b.path != SKILLS_CONFIG]
+    for path in remove_skill_disable:
+        reg_blocks = _remove_skill_disable(reg_blocks, path)
     if trust is not None:
         reg_blocks = [b for b in reg_blocks if not (b.path and b.path[0] == "projects")]
     kept_region = join_blocks(reg_blocks).strip("\n")
     new_parts = []
     for name, entry, desc in upserts:
         new_parts.append("\n".join(render_server(name, entry, desc)))
-    for path, comment in skill_disable or []:
-        new_parts.append("\n".join(render_skill_disable(path, comment)))
+    for path in skill_disable or ():
+        new_parts.append("\n".join([SKILL_SWITCH_COMMENT, *render_skill_disable(path)]))
     for path, comment in trust or []:
         new_parts.append("\n".join(render_trust(path, comment)))
     region_body = "\n\n".join(([kept_region] if kept_region else []) + new_parts)
@@ -275,3 +277,17 @@ def edit(text, remove, upserts, skill_disable=None, trust=None):
     if out_after:
         pieces.append(out_after)
     return "\n\n".join(pieces) + "\n" if pieces else ""
+
+
+def _remove_skill_disable(blocks, path):
+    expected = render_skill_disable(path)
+    for i, block in enumerate(blocks):
+        if block.path == SKILLS_CONFIG and block.lead[-1:] == [SKILL_SWITCH_COMMENT]:
+            body = [block.header, *block.body]
+            while body and not body[-1].strip():
+                body.pop()
+            if body == expected:
+                # Other comments may have been added immediately above the generated comment.
+                kept = Block(None, None, block.lead[:-1], [])
+                return blocks[:i] + [kept] + blocks[i + 1 :]
+    raise TomlEditError("the managed skill setting was moved or edited; left alone")

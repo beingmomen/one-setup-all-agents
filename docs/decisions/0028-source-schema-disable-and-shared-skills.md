@@ -80,9 +80,9 @@ behaviour (the hook that `sync` installs) is defined in
 - Skill actions on a grouped tool are shown for the whole group in previews.
 - Codex honours `[[skills.config]]` on the shared `~/.agents/skills` folder, in the form verified
   by #14 ([host surfaces, H7](../verification/host-surfaces.md#skills-h7-local)). Its `plan_skills`
-  writes that table through the TOML editor. Today `plan_skills` only links and does not edit
-  `config.toml`. Editing both MCP servers and skills in one `config.toml` needs the composition of
-  0027, built in #18.
+  plans the folder entry. The adapter plans the native table separately through the TOML editor.
+  The journal tracks the table independently of the link, and the composition of 0027 combines
+  it with MCP edits to the same `config.toml`.
 - The effective Codex switch is checked apart from the discovery of the shared entry. User-written
   `[[skills.config]]` tables are kept. If a foreign setting for the same skill already gives the
   requested result, it is left alone; if it conflicts or precedence is ambiguous, the managed
@@ -96,7 +96,11 @@ behaviour (the hook that `sync` installs) is defined in
 
 ## Limits
 
-- The Codex switch was verified on Windows with Codex 0.174.0; other versions and platforms are not
-  verified.
+- The Codex switch was verified on Windows with Codex 0.174.0. On Linux, the Codex 0.172.0-alpha.2
+  app server listed an isolated symlinked skill as enabled, then as disabled when its
+  `[[skills.config]]` setting named the linked `SKILL.md`. Two entries pointing to the same
+  `SKILL.md` appeared as one skill, and disabling one alias disabled that skill. All-agents
+  reports a conflict if the aliases request different settings. Other versions and platforms
+  have not been checked.
 - A per-tool disable on Claude Code is not possible; the only per-tool choices there are "active"
   and "not in `tools`".

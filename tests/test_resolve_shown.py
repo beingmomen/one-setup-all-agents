@@ -376,7 +376,7 @@ class WordTests(ActionCase):
 
         self.in_each_tool(check)
         self.setUp()
-        self.source(skills=("demo",), exclude={"codex": ("demo",)})
+        self.source(skills=("demo",), exclude={"codex": ("demo",)}, off=("opencode",))
         self.skill(self.paths("codex").skills_dir / "demo")
         out = self.listed("codex", "--item", "demo")
         self.assertIn(

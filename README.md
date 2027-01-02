@@ -198,9 +198,12 @@ For a skill you choose one of these:
 | `apply-shared` | Points the entry that `all-agents` made at the shared skill again. |
 | `import` | Copies the skill folder of the tool into the shared config, for all tools. The tool keeps its own folder or link. |
 | `delete-local` | Removes the link, the unedited copy or the manifest entry from the tool. The folder that a link leads to is not touched. |
+| `exclude-skill-group` | Adds the skill to `skills_exclude` for each active tool that shares the folder. Offered when an individual exclusion is ineffective and the shared entry can be safely withdrawn. |
 | `skip` | Leaves it as it is. |
 
 `resolve` never deletes or replaces a folder that `all-agents` did not make, or a copy that was edited. It does not put a skill of a tool over a shared one, and it does not remove a skill from the shared config. Do those by hand, then run `all-agents sync`. Codex and OpenCode read one skills folder, so a change there reaches both, and the preview says so.
+
+When you exclude a shared skill for Codex and OpenCode still needs it, `sync` adds a Codex `[[skills.config]]` setting and keeps the shared entry. An existing setting you wrote is preserved, and if it conflicts, `status --details` explains why. OpenCode has no verified per-skill switch for this folder. If another tool still needs the entry, `status --details` reports the OpenCode exclusion as ineffective.
 
 `import` copies the files of the folder, without empty folders, and lists each one before you confirm. It is not offered for a skill with more than 400 files or 400 folders, more than 16 MiB, a file over 4 MiB or folders more than 16 deep, for a skill without a file named exactly `SKILL.md`, with a link, junction or other reparse point (such as a cloud placeholder) inside, with a file or folder name that Windows cannot hold, with a name that the shared config has already (in any upper or lower case), or with a file whose name says that it holds secrets, such as `.env` (not `.env.example`), a private key or `credentials.json`. When you choose it, the files are scanned for secrets as instructions are, and a line that looks like a real secret refuses the whole skill. A file is checked as text when it is UTF-8, or UTF-16 or UTF-32 with a byte order mark. Any other file is checked on its runs of plain ASCII text only, so a UTF-16 file without a byte order mark is in effect not checked. The check is a heuristic, so read the files yourself before you share them.
 
@@ -238,14 +241,14 @@ For the full `mcp.jsonc` schema, variable reference rules, per-tool translations
 
 | Tool | Adapter id | v0.1 (global scope) | Windows | Linux | macOS | Notes |
 |---|---|---|---|---|---|---|
-| Claude Code | `claude` | partial | [verified (2.1.319, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | MCP is written through the tool's own CLI, because running sessions also write its config file. |
-| Codex | `codex` | partial | [verified (0.167.0, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | Only a managed region of its TOML config is edited. |
-| OpenCode | `opencode` | partial | [verified (2.2.6, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | First adapter to be ported (simplest). |
-| Antigravity (`agy`) | `agy` | partial | [verified (1.5.1, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | Does not follow Windows junctions, so each skill is listed in its `skills.json` manifest by the path of the source folder. Has no variable reference for secrets, so an http server with headers is not written. |
+| Claude Code | `claude` | partial | [verified (2.1.319, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | MCP is written through the tool's own CLI, because running sessions also write its config file. |
+| Codex | `codex` | partial | [verified (0.167.0, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | Only a managed region of its TOML config is edited. |
+| OpenCode | `opencode` | partial | [verified (2.2.6, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | First adapter to be ported (simplest). |
+| Antigravity (`agy`) | `agy` | partial | [verified (1.5.1, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | Does not follow Windows junctions, so each skill is listed in its `skills.json` manifest by the path of the source folder. Has no variable reference for secrets, so an http server with headers is not written. |
 
-Windows verification was conducted live against the installed CLI binaries for each supported tool. Linux verification executed the full test suite in Ubuntu (WSL2), with tool binaries marked fixtures only as they were not installed in the WSL environment per the maintainer gate decision. macOS verification is performed on GitHub Actions hosted runners (`macos-latest`) against test fixtures without tool logins. See individual verification reports in [`docs/verification/`](docs/verification/) for details.
+Windows verification was conducted live against the installed CLI binaries for each supported tool. Linux verification executed the full test suite in Ubuntu (WSL2), with tool binaries marked fixtures only as they were not installed in the WSL environment per the maintainer gate decision. The macOS report records historical results only. See individual verification reports in [`docs/verification/`](docs/verification/) for details.
 
-CI runs the tests on Windows, Linux and macOS.
+CI runs the test suite and CLI smoke tests on Windows and Linux only. macOS testing is discontinued ([ADR 0043](docs/decisions/0043-ci-platforms.md)).
 
 ## Safety Model
 

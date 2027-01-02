@@ -80,6 +80,7 @@ class Record:
     recommendation: Recommendation = Recommendation.NONE
     origin: str = ORIGIN_UNKNOWN
     disable_blocked: bool = False
+    shared_skill_readers: tuple[str, ...] = ()
 
     @property
     def needs_attention(self) -> bool:

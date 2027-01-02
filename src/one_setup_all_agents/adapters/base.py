@@ -84,6 +84,7 @@ class ToolAdapter(ABC):
     #: Short stable id used on the command line and in the journal.
     mcp_atomic_replace: ClassVar[bool] = False
     mcp_disable_supported: ClassVar[bool] = False
+    skill_disable_supported: ClassVar[bool] = False
     id: ClassVar[str]
     #: Human-readable name.
     label: ClassVar[str]
@@ -279,6 +280,13 @@ class ToolAdapter(ABC):
         Owned skills missing from `desired` are withdrawn with `Link(target=None)`. A destination
         that exists and is not owned is a `Conflict` (ADR 0007).
         """
+
+    def plan_skill_switches(
+        self, env: Env, scope: Scope, disabled: Sequence[SkillRef], active: Sequence[SkillRef],
+        owned: Owned, *, planned_targets: Mapping[str, Path], visibility: Mapping[str, bool],
+    ) -> list[Op]:
+        """Plan native settings. `visibility` includes linked skills outside the write scope."""
+        return []
 
     def wanted_links(self, env: Env, scope: Scope, desired: Sequence[SkillRef]) -> list[WantedLink]:
         """The skill links this adapter wants to exist for `desired`, op or no op. Read-only.

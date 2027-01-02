@@ -24,6 +24,7 @@ class Choice(enum.Enum):
     APPLY_SHARED = "apply-shared"
     PROMOTE = "promote"
     DELETE_LOCAL = "delete-local"
+    EXCLUDE_SKILL_GROUP = "exclude-skill-group"
     REMOVE_SHARED = "remove-shared"
     DISABLE = "disable"
     ENABLE = "enable"
@@ -218,6 +219,8 @@ def choices_for(record: Record) -> tuple[Choice, ...]:
     if record.kind is Kind.INSTRUCTIONS:  # never deleted, also not when all-agents wrote them
         return _TEXT_CHOICES.get(record.state, ())
     if record.kind is Kind.SKILLS:
+        if record.shared_skill_readers and record.state is not State.UNREADABLE:
+            return (Choice.EXCLUDE_SKILL_GROUP,)
         if record.state is State.DIFFERENT and not record.owned:
             return ()  # what a person made under this name is never replaced
         return _SKILL_CHOICES.get(record.state, ())

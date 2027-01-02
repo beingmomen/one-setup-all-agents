@@ -9,13 +9,17 @@ import os
 import random
 import shutil
 import string
+import tomllib
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from adapter_contract import snapshot
+from one_setup_all_agents import config_source
 from one_setup_all_agents.commands import resolve as command
+from one_setup_all_agents.config_source import SOURCE_CONFIG_NAME, load_source
 from one_setup_all_agents.context import CommandContext
 from one_setup_all_agents.detect import detect_all
 from one_setup_all_agents.drift import resolve, skill_tree
@@ -24,6 +28,7 @@ from one_setup_all_agents.engine import apply, backup, fsops
 from one_setup_all_agents.engine.errors import BackupError
 from one_setup_all_agents.model import ItemRef, Kind
 from resolve_support import ActionCase
+from status_support import TOOLS
 
 #: Claude Code and Antigravity have a place of their own; the other two read one folder.
 SHARERS = ("codex", "opencode")
@@ -126,6 +131,270 @@ class SkillCase(ActionCase):
         self.assertEqual(self.files(), files)
         self.assertEqual(self.ledger(), ledger)
         return shown
+
+
+class SharedSkillTests(SkillCase):
+    def skill_settings(self) -> list[dict]:
+        path = self.paths("codex").mcp
+        doc = tomllib.loads(path.read_text("utf-8")) if path.is_file() else {}
+        return doc.get("skills", {}).get("config", [])
+
+    def test_sync_composes_mcp_and_skill_switch_and_undoes_both(self):
+        self.source(
+            text=None, skills=("demo",), exclude={"codex": ["demo"]},
+            servers={"demo-server": {"command": "run", "tools": ["codex"]}},
+        )
+        path = self.paths("codex").mcp
+        path.write_bytes(b'# User comment\r\nmodel = "demo"\r\n')
+        before, ownership = self.files(), self.ledger()
+        self.sync()
+        after = self.files()
+        self.assertIn(b'# User comment\r\nmodel = "demo"\r\n', path.read_bytes())
+        self.assertEqual(self.commands("codex"), {"demo-server": "run"})
+        self.assertEqual(self.skill_settings(), [
+            {"path": str(self.entry("codex") / "SKILL.md"), "enabled": False}
+        ])
+        self.assertEqual(self.owners(), {"claude", "opencode", "agy"})
+        self.assertTrue(fsops.same_target(self.entry("codex"), self.shared_skill()))
+        self.assertIn(("codex", "skill_switches", "demo"), self.baselines())
+        self.sync()
+        self.assertEqual(self.files(), after)
+        self.assertEqual(len(self.operations()), 1)
+        self.undo()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.ledger(), ownership)
+
+    def test_lifting_codex_exclusion_removes_only_own_switch(self):
+        self.exclude("codex")
+        path = self.paths("codex").mcp
+        foreign = (
+            "[[skills.config]]\n"
+            f"path = {json.dumps(str(self.entry('codex', 'other') / 'SKILL.md'))}\n"
+            "enabled = false # Keep my setting\n"
+        )
+        path.write_text(foreign, "utf-8")
+        self.sync()
+        self.source(text=None, skills=("demo",))
+        before, ownership = self.files(), self.ledger()
+        self.sync()
+        self.assertEqual(path.read_text("utf-8"), foreign)
+        self.assertNotIn(("codex", "skill_switches", "demo"), self.ledger()[0])
+        self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
+        self.undo()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.ledger(), ownership)
+
+    def test_foreign_matching_and_conflicting_switches_stay(self):
+        self.exclude("codex")
+        path = self.paths("codex").mcp
+        table = "[[skills.config]]\npath = " + json.dumps(str(self.entry("codex") / "SKILL.md"))
+        disabled = table + "\nenabled = false # user-owned\n"
+        enabled = table + "\nenabled = true\n"
+        for text, code in ((disabled, 0), (enabled, 3), (disabled + enabled, 3)):
+            with self.subTest(code=code, tables=text.count("[[skills.config]]")):
+                path.write_text(text, "utf-8")
+                self.sync(expect=code)
+                self.assertEqual(path.read_text("utf-8"), text)
+                self.assertNotIn(("codex", "skill_switches", "demo"), self.ledger()[0])
+                self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
+                row = self.row("codex")
+                self.assertEqual(bool(row and row["blockers"]), code == 3)
+
+    def test_foreign_setting_can_name_the_target_of_a_link(self):
+        self.exclude("codex")
+        path = self.paths("codex").mcp
+        setting = (
+            "[[skills.config]]\n"
+            f"path = {json.dumps(str(self.shared_skill() / 'SKILL.md'))}\n"
+            "enabled = false # user-owned\n"
+        )
+        path.write_text(setting, "utf-8")
+        self.sync()
+        self.assertEqual(path.read_text("utf-8"), setting)
+        self.assertNotIn(("codex", "skill_switches", "demo"), self.ledger()[0])
+        self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
+
+    def test_a_retargeted_link_uses_the_setting_for_its_new_target(self):
+        for setting_names_new_target in (True, False):
+            with self.subTest(setting_names_new_target=setting_names_new_target):
+                self.setUp()
+                self.source(text=None, skills=("demo",))
+                self.sync()
+                self.exclude("codex")
+                new = self.elsewhere()
+                old = self.shared_skill()
+                foreign_target = new if setting_names_new_target else old
+                user_setting = {"path": str(foreign_target / "SKILL.md"), "enabled": False}
+                path = self.paths("codex").mcp
+                foreign = (
+                    "[[skills.config]]\n"
+                    f"path = {json.dumps(user_setting['path'])}\nenabled = false # user-owned\n"
+                )
+                path.write_text(foreign, "utf-8")
+                original = config_source.desired_for
+
+                def redirect(source, tool):
+                    state = original(source, tool)
+                    return replace(
+                        state,
+                        skills=tuple(replace(skill, path=new) for skill in state.skills),
+                        skill_exclusions=tuple(
+                            replace(skill, path=new) for skill in state.skill_exclusions
+                        ),
+                    )
+
+                with mock.patch.object(config_source, "desired_for", redirect):
+                    self.sync()
+                    self.assertIsNone(self.row("codex"))
+                self.assertTrue(fsops.same_target(self.entry("opencode"), new))
+                if setting_names_new_target:
+                    self.assertEqual(path.read_text("utf-8"), foreign)
+                else:
+                    self.assertIn(user_setting, self.skill_settings())
+                    managed = {"path": str(self.entry("codex") / "SKILL.md"), "enabled": False}
+                    self.assertIn(managed, self.skill_settings())
+                self.undo()
+                self.assertEqual(path.read_text("utf-8"), foreign)
+                self.assertTrue(fsops.same_target(self.entry("opencode"), old))
+
+    def shared_alias(self, excluded: list[str]) -> None:
+        self.source(
+            text=None, skills=("demo",), exclude={"codex": excluded}, off=("claude", "agy")
+        )
+        self.link(self.shared_skill("alias"), self.shared_skill())
+
+    def check_foreign_alias_switch(self, name: str, enabled: bool) -> None:
+        self.shared_alias(["alias", "demo"])
+        path = self.paths("codex").mcp
+        file = self.entry("codex", name) / "SKILL.md"
+        foreign = (
+            f"[[skills.config]]\npath = {json.dumps(str(file))}\n"
+            f"enabled = {json.dumps(enabled)} # user-owned\n"
+        ).encode()
+        path.write_bytes(foreign)
+        before = self.files(), self.ledger()
+        expected = 3 if enabled else 0
+        self.sync(expect=expected)
+        self.assertEqual(path.read_bytes(), foreign)
+        for key in ("alias", "demo"):
+            self.assertNotIn(("codex", "skill_switches", key), self.ledger()[0])
+            self.assertTrue(fsops.same_target(self.entry("opencode", key), self.shared_skill()))
+            row = self.row("codex", key)
+            self.assertEqual(bool(row and row["blockers"]), enabled)
+        current = self.files(), self.ledger()
+        self.sync(expect=expected)
+        self.assertEqual((self.files(), self.ledger()), current)
+        self.undo()
+        self.assertEqual((self.files(), self.ledger()), before)
+
+    def test_foreign_disable_covers_both_planned_aliases(self):
+        self.check_foreign_alias_switch("alias", False)
+
+    def test_foreign_enable_blocks_disable_even_on_the_first_planned_alias(self):
+        self.check_foreign_alias_switch("demo", True)
+
+    def test_a_switch_does_not_disable_an_active_alias_of_the_same_file(self):
+        self.shared_alias(["alias"])
+        self.sync(expect=3)
+        self.assertEqual(self.skill_settings(), [])
+        row = self.row("codex", "alias")
+        self.assertIn("another skill kept active in Codex resolves to the same SKILL.md",
+                      row["blockers"])
+        self.assertTrue(fsops.same_target(self.entry("codex"), self.entry("opencode", "alias")))
+
+    def test_two_aliases_share_one_switch_and_can_be_reenabled_together(self):
+        self.shared_alias(["alias", "demo"])
+        self.sync()
+        self.assertEqual(len(self.skill_settings()), 1)
+        current = self.files(), self.ledger()
+        self.sync()
+        self.assertEqual((self.files(), self.ledger()), current)
+        self.shared_alias([])
+        self.sync()
+        self.assertEqual(self.skill_settings(), [])
+
+    def test_group_exclusion_preview_apply_and_undo_through_an_alias(self):
+        alias = self.env.home / "other" / "skills"
+        folder = self.folder("codex")
+        folder.mkdir(parents=True, exist_ok=True)
+        self.link(alias, folder)
+        with mock.patch("one_setup_all_agents.adapters.opencode.skills_dir", return_value=alias):
+            self.exclude("opencode")
+            self.sync()
+            config = self.env.config_dir / SOURCE_CONFIG_NAME
+            prefix, header, rest = config.read_text("utf-8").partition("[tools.codex]")
+            config.write_text(
+                prefix + header + rest.replace(
+                    "skills_exclude = []", 'skills_exclude = [\n  "other", # keep\n]', 1
+                ),
+                "utf-8",
+            )
+            before, ownership = self.files(), self.ledger()
+            choices = self.actions("opencode")
+            self.assertEqual(choices, ["exclude-skill-group", "skip"])
+            shown = self.choose("opencode", "exclude-skill-group")
+            self.assertIn("Add to skills_exclude for Codex.", shown)
+            self.assertIn("Excluded after this run in Codex, OpenCode.", shown)
+            self.assertIn("Codex reads the same folder", shown)
+            self.assertFalse(os.path.lexists(alias / "demo"))
+            self.assertTrue(self.shared_skill().is_dir())
+            source = load_source(self.env.config_dir, TOOLS)
+            for tool in SHARERS:
+                self.assertIn("demo", source.tools[tool].skills_exclude)
+            self.assertNotIn("demo", source.tools["claude"].skills_exclude)
+            self.assertIn('"other", # keep', config.read_text("utf-8"))
+            self.undo()
+            self.assertEqual(self.files(), before)
+            self.assertEqual(self.ledger(), ownership)
+
+    def test_resolve_install_in_opencode_applies_codex_switch_in_the_same_run(self):
+        self.exclude("codex")
+        before, ownership = self.files(), self.ledger()
+        shown = self.choose("opencode", "install")
+        self.assertIn("The skill in Codex will be disabled", shown)
+        self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
+        self.assertEqual(len(self.skill_settings()), 1)
+        self.undo()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.ledger(), ownership)
+
+    def test_resolve_composes_skill_switch_with_mcp_edit(self):
+        self.source(text=None, skills=("demo",))
+        self.sync()
+        self.source(
+            text=None, skills=("demo",), exclude={"codex": ["demo"]},
+            servers={"demo-server": {"command": "run", "tools": ["codex"]}},
+        )
+        flags = (
+            "--item", self.id("codex", "demo", Kind.SKILLS),
+            "--item", self.id("codex", "demo-server"),
+        )
+        before, ownership = self.files(), self.ledger()
+        answers = []
+        for row in self.preview("codex", *flags)["choices"]:
+            action = "delete-local" if row["kind"] == "skills" else "install"
+            answers.append(str(row["actions"].index(action) + 1))
+        code, out, err = self.resolve("codex", *flags, answers=[*answers, "y"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("The skill in Codex will be disabled", out)
+        self.assertEqual(self.commands("codex"), {"demo-server": "run"})
+        self.assertEqual(len(self.skill_settings()), 1)
+        self.assertEqual(
+            sum(e.get("path") == str(self.paths("codex").mcp) for e in self.last().entries), 1
+        )
+        self.undo()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.ledger(), ownership)
+
+    def test_group_exclusion_refuses_a_foreign_folder(self):
+        self.exclude("opencode")
+        self.plain(self.entry("opencode"))
+        before = self.everything()
+        self.assertEqual(self.actions("opencode"), ["skip"])
+        self.assertIn(
+            "cannot be safely removed", self.reasons("opencode", "demo", "exclude-skill-group")
+        )
+        self.assertEqual(self.everything(), before)
 
 
 class InstallTests(SkillCase):
@@ -289,12 +558,15 @@ class DeleteLocalTests(SkillCase):
         self.source(text=None, skills=("demo",))
         self.sync()
         self.exclude("codex")
-        before = self.files()
         shown = self.act("codex", "delete-local")
         self.assertIn("no longer counts it as its own", shown)
         self.assertIn("OpenCode still uses it.", shown)
         self.choose("codex", "delete-local")
-        self.assertEqual(self.files(), before, "a transfer writes no file")
+        data = tomllib.loads(self.paths("codex").mcp.read_text("utf-8"))
+        self.assertEqual(data["skills"]["config"], [{
+            "path": str(self.entry("codex") / "SKILL.md"), "enabled": False,
+        }])
+        self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
         self.assertEqual(self.owners() & set(SHARERS), {"opencode"})
 
     def test_delete_local_coowned_releases_selected_only(self):

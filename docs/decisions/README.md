@@ -40,3 +40,4 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0040](0040-entries-that-lead-through-another-entry.md) | Entries that lead through another entry | Accepted |
 | [0041](0041-composing-file-edits.md) | Composing edits of one tool file | Accepted |
 | [0042](0042-resolve-mcp-policy.md) | MCP policy in resolve | Accepted |
+| [0043](0043-ci-platforms.md) | Test on Windows and Linux only | Accepted |
