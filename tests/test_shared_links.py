@@ -5,6 +5,7 @@ need. The commands run against the four real adapters in a temporary home.
 """
 
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -51,6 +52,14 @@ class SharedCase(StatusCase):
 
     def withdraw(self, *tools: str, off=()) -> None:
         self.source(skills=("one",), exclude={tool: ["one"] for tool in tools}, off=off)
+
+    def already_disabled_in_codex(self) -> None:
+        """A foreign switch suffices when testing a transfer with no file changes."""
+        self.paths("codex").mcp.write_text(
+            "[[skills.config]]\n"
+            f"path = {json.dumps(str(self.entry / 'SKILL.md'))}\nenabled = false\n",
+            "utf-8",
+        )
 
     def owners(self) -> set[str]:
         return {t for t, _k, key in self.owned("skills") if key == "one"}
@@ -129,6 +138,7 @@ class ScopeTests(SharedCase):
     """`--tool` and `--only` decide what is written, never what is protected."""
 
     def test_a_scoped_withdrawal_only_moves_the_ownership(self):
+        self.already_disabled_in_codex()
         for flags in (CODEX_ONLY, ("--only", "skills"), (*CODEX_ONLY, "--only", "skills")):
             with self.subTest(flags=flags):
                 self.withdraw("codex")
@@ -145,6 +155,7 @@ class ScopeTests(SharedCase):
                 self.assertEqual(self.run_command("undo")[0], 0)
 
     def test_a_tool_that_never_owned_the_link_takes_it_over(self):
+        self.already_disabled_in_codex()
         self.disown("opencode", Kind.SKILLS)
         self.withdraw("codex")
         before = self.on_disk()
@@ -231,6 +242,8 @@ class AliasedFolderTests(SharedCase):
             (("codex", "opencode"), "codex, opencode releases, claude keeps"),
         ):
             with self.subTest(tools=tools):
+                if "codex" in tools:
+                    self.already_disabled_in_codex()
                 self.withdraw(*tools)
                 self.assertEqual({r["sync_action"] for r in self.rows().values()}, {"none"})
                 before = self.on_disk()
@@ -324,6 +337,7 @@ class MarkedCopyTests(SharedCase):
         self.as_copy()
 
     def test_a_good_copy_changes_owner_and_stays_a_copy(self):
+        self.already_disabled_in_codex()
         self.withdraw("codex")
         before = self.on_disk()
         code, out, err = self.run_command("sync", "--yes", *CODEX_ONLY)
@@ -411,6 +425,7 @@ class ChangedAfterThePreviewTests(SharedCase):
         self.refused(lambda: config.write_text("[", "utf-8"), says="the shared config changed")
 
     def test_an_unchanged_state_is_applied(self):
+        self.already_disabled_in_codex()
         self.withdraw("codex")
         before = self.on_disk()
         with self.changing_at_the_prompt(lambda: None) as sync:
@@ -492,6 +507,7 @@ class UndoTests(SharedCase):
         self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
 
     def test_a_transfer_is_undone_without_touching_what_is_there_now(self):
+        self.already_disabled_in_codex()
         def own_folder() -> None:
             fsops.remove_link(self.entry)
             self.skill(self.entry)
@@ -524,6 +540,7 @@ class UndoTests(SharedCase):
         self.assertEqual(self.owners(), {"agy", "claude", "codex", "opencode"})
 
     def test_the_journal_of_a_transfer_holds_only_the_ledger_change(self):
+        self.already_disabled_in_codex()
         self.transfer()
         op = journal.load(self.env.state_dir, self.operations()[0])
         self.assertEqual(op.entries, [])

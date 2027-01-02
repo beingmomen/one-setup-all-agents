@@ -32,6 +32,7 @@ def cli_observer(env: Env, find: Callable[[str], ToolAdapter] = get_adapter) -> 
         return {
             Kind.INSTRUCTIONS: paths.instructions,
             Kind.MCP: paths.mcp,
+            Kind.SKILL_SWITCHES: paths.mcp,
             Kind.SKILLS: paths.skills_dir,
         }.get(ref.kind, paths.settings)
 

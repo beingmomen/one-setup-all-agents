@@ -72,6 +72,8 @@ class DesiredState:
     permissions: object | None = None
     memory: object | None = None
     mcp_disabled_here: frozenset[str] = frozenset()
+    skill_exclusions: Sequence[SkillRef] = ()
+    skill_switches: Sequence[SkillRef] = ()
 
     def items(self, kind: Kind) -> dict[str, ItemValue]:
         """The wanted value of every item of a core kind, by key. Empty for an unmanaged kind."""
@@ -79,6 +81,8 @@ class DesiredState:
             return {} if self.instructions is None else {INSTRUCTIONS_KEY: self.instructions}
         if kind is Kind.MCP:
             return dict(self.mcp or {})
+        if kind is Kind.SKILL_SWITCHES:
+            return {skill.name: skill for skill in self.skill_switches}
         return {skill.name: skill for skill in self.skills or ()} if kind is Kind.SKILLS else {}
 
 
@@ -163,6 +167,10 @@ def _plan_kind(
         return adapter.plan_mcp(env, scope, desired.mcp, owned)
     if kind is Kind.SKILLS:
         return adapter.plan_skills(env, scope, desired.skills, owned)
+    if kind is Kind.SKILL_SWITCHES:
+        return adapter.plan_skill_switches(
+            env, scope, desired.skill_switches, desired.skills or (), owned
+        )
     method = {
         Kind.HOOKS: (adapter.plan_hooks, desired.hooks),
         Kind.PERMISSIONS: (adapter.plan_permissions, desired.permissions),
@@ -250,13 +258,22 @@ def _plan_rest(
     keys = {ref.key for ref in problems}
     path = _where(planned, problems)
     ops: list[Op] = [
-        Conflict(ref.tool, ref.kind, ref.key, why, path[ref]) for ref, why in problems.items()
+        Conflict(
+            ref.tool, Kind.SKILLS if kind is Kind.SKILL_SWITCHES else kind, ref.key, why, path[ref]
+        )
+        for ref, why in problems.items()
     ]
     if kind is Kind.INSTRUCTIONS:  # one item: nothing is left to plan
         return ops + [op for op in planned if not isinstance(op, EXECUTABLE_OPS)]
     left = {key: value for key, value in state.items(kind).items() if key not in keys}
     if kind is Kind.MCP:
         rest = replace(state, mcp=left)
+    elif kind is Kind.SKILL_SWITCHES:
+        rest = replace(
+            state,
+            skill_switches=tuple(left.values()),
+            skills=tuple(skill for skill in state.skills or () if skill.name not in keys),
+        )
     else:
         rest = replace(state, skills=tuple(left.values()))
     retry = _plan_kind(adapter, env, scope, kind, rest, owned - keys)
@@ -418,6 +435,8 @@ def build_plan(
     scope: Scope = Scope.GLOBAL,
     kinds: Iterable[Kind] | None = None,
     consumers: Iterable[ToolAdapter] | None = None,
+    skill_keys: Collection[str] | None = None,
+    skill_ops: Sequence[Op] = (),
 ) -> Plan:
     """Ask each adapter to plan `desired` and merge the results into one `Plan`.
 
@@ -443,14 +462,27 @@ def build_plan(
     after a successful apply returns an empty plan when there are no conflicts (idempotence is
     part of the adapter contract).
     """
-    wanted = tuple(kinds) if kinds is not None else KIND_ORDER
+    wanted = set(kinds if kinds is not None else KIND_ORDER)
     adapters = list(adapters)
     everyone = adapters if consumers is None else [*consumers]
+    if scope is Scope.GLOBAL and Kind.SKILLS in wanted:
+        wanted.add(Kind.SKILL_SWITCHES)
+    checks_skills = scope is Scope.GLOBAL and Kind.SKILL_SWITCHES in wanted
+    wants = link_consumers(env, everyone, desired, scope=scope) if (
+        Kind.SKILLS in wanted or checks_skills
+    ) else []
+    known: dict = {}
+    readers = links.by_place(wants, known) if checks_skills and any(
+        _state_for(desired, a.id).skill_exclusions for a in adapters
+    ) else {}
     tables = journal.tables(env.state_dir)  # read once: the whole plan fits it
     ledger, baselines = frozenset(tables[journal.OWNED]), tables[journal.BASELINE]
     ops: list[Op] = []
     items: dict[ItemRef, Observation] = {}
     held: dict[ItemRef, str] = {}  # the links that may not change, for `merge_links`
+    gaps: dict[ItemRef, tuple[str, ...]] = {}
+    places: dict[ItemRef, str] = {}
+    switches: dict[ItemRef, ItemValue] = {}
     for adapter in adapters:
         state = _state_for(desired, adapter.id)
         for kind in KIND_ORDER:
@@ -459,6 +491,11 @@ def build_plan(
             if kind in _CORE_KINDS and getattr(state, kind.value) is None:
                 continue
             owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
+            if kind is Kind.SKILLS and skill_keys is not None:
+                state = replace(
+                    state, skills=tuple(skill for skill in state.skills if skill.name in skill_keys)
+                )
+                owned = owned.intersection(skill_keys)
             if kind in _CORE_KINDS:
                 planned_ops, seen, blocked = _plan_owned(
                     adapter, env, scope, kind, state, owned, baselines
@@ -471,15 +508,120 @@ def build_plan(
                 planned_ops = _hold_back(planned_ops, adapter.id, kind)
             ops.extend(planned_ops)
     if Kind.SKILLS in wanted:
-        ops = merge_links(ops, link_consumers(env, everyone, desired, scope=scope), ledger, held)
+        ops = merge_links(ops, wants, ledger, held)
+    if checks_skills:
+        physical = [*skill_ops, *ops]
+        written = {
+            fsops.entry_key(op.link, known): op.target for op in physical
+            if isinstance(op, Link)
+        }
+        for adapter in adapters:
+            state = _state_for(desired, adapter.id)
+            if state.skills is None:
+                continue
+            state, ineffective, shared = _shared_exclusions(adapter, env, state, readers, known)
+            gaps.update(ineffective)
+            places.update(shared)
+            if not adapter.skill_disable_supported:
+                continue
+            kind = Kind.SKILL_SWITCHES
+            owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
+            if skill_keys is not None:
+                state = replace(
+                    state,
+                    skills=tuple(skill for skill in state.skills if skill.name in skill_keys),
+                    skill_switches=tuple(
+                        skill for skill in state.skill_switches if skill.name in skill_keys
+                    ),
+                )
+                owned = owned.intersection(skill_keys)
+            state, guarded, conflicts = _guard_skill_switches(
+                adapter.id, state, shared, readers, written, physical
+            )
+            switches.update(
+                (ItemRef(adapter.id, kind, key), skill)
+                for key, skill in state.items(kind).items()
+            )
+            planned, seen, _ = _plan_owned(
+                adapter, env, scope, kind, state, owned - guarded, baselines
+            )
+            ops += [*conflicts, *planned]
+            items.update(seen)
     ops += _baselines_to_record(items, baselines, ops)
     return Plan(
         preflight.ordered(env, ops),
         owned=ledger,
         baselines=baselines,
         observed=items,
-        wanted=wanted_items([*adapters, *everyone], desired),
+        wanted={**wanted_items([*adapters, *everyone], desired), **switches},
+        skill_exclusion_gaps=gaps,
+        skill_switch_places=places,
     )
+
+
+def _shared_exclusions(
+    adapter: ToolAdapter,
+    env: Env,
+    state: DesiredState,
+    readers: Mapping[str, list[WantedLink]],
+    known: dict,
+) -> tuple[DesiredState, dict[ItemRef, tuple[str, ...]], dict[ItemRef, str]]:
+    """A native switch is needed only while another tool wants the same entry."""
+    excluded = {skill.name: skill for skill in state.skill_exclusions}
+    switches = []
+    gaps = {}
+    places = {}
+    for want in adapter.wanted_links(env, Scope.GLOBAL, state.skill_exclusions):
+        place = fsops.entry_key(want.link, known)
+        others = {reader.ref.tool for reader in readers.get(place, ())} - {adapter.id}
+        if not others:
+            continue
+        if adapter.skill_disable_supported:
+            switches.append(excluded[want.ref.key])
+            places[replace(want.ref, kind=Kind.SKILL_SWITCHES)] = place
+        else:
+            gaps[want.ref] = tuple(sorted(others))
+    return replace(state, skill_switches=tuple(switches)), gaps, places
+
+
+def _guard_skill_switches(
+    tool: str,
+    state: DesiredState,
+    places: Mapping[ItemRef, str],
+    readers: Mapping[str, list[WantedLink]],
+    written: Mapping[str, Path | None],
+    physical_ops: Sequence[Op],
+) -> tuple[DesiredState, set[str], list[Conflict]]:
+    """Do not turn off an entry whose current or planned target is unsafe to reconcile."""
+    guarded = set()
+    conflicts = []
+    for skill in state.skill_switches:
+        place = places[ItemRef(tool, Kind.SKILL_SWITCHES, skill.name)]
+        others = [want for want in readers[place] if want.ref.tool != tool]
+        path = others[0].link
+        already = [
+            op for op in physical_ops if isinstance(op, Conflict) and op.kind is Kind.SKILLS
+            and op.path is not None and fsops.entry_key(op.path) == place
+        ]
+        if already:
+            guarded.add(skill.name)
+            if not any(conflict.tool == tool for conflict in already):
+                conflicts.append(Conflict(tool, Kind.SKILLS, skill.name, already[0].reason, path))
+            continue
+        final = written.get(place)
+        if final is not None and all(fsops.same_target(final, want.target) for want in others):
+            continue
+        problem = next(
+            (reason for want in others if (reason := links.unmet(path, want.target))), None
+        )
+        if problem:
+            guarded.add(skill.name)
+            if problem != "it is gone":
+                reason = f"cannot disable the shared entry: {problem}"
+                conflicts.append(Conflict(tool, Kind.SKILLS, skill.name, reason, path))
+    return replace(
+        state, skill_switches=tuple(s for s in state.skill_switches if s.name not in guarded)
+    ), guarded, conflicts
 
 
 def plan_items(

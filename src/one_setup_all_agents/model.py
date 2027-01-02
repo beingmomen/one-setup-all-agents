@@ -36,6 +36,7 @@ class Kind(enum.Enum):
     INSTRUCTIONS = "instructions"
     MCP = "mcp"
     SKILLS = "skills"
+    SKILL_SWITCHES = "skill_switches"  # internal ownership of native per-skill settings
     # Later releases (not in v0.1):
     HOOKS = "hooks"
     PERMISSIONS = "permissions"
@@ -538,6 +539,14 @@ class Plan:
     wanted: Mapping[ItemRef, ItemValue] = field(default_factory=dict, repr=False, compare=False)
     #: Even a refused composition must not change ownership via adoption or disowning.
     composed_refs: frozenset[ItemRef] = field(default=frozenset(), repr=False, compare=False)
+    #: Excluded skills still read through a folder another tool wants.
+    skill_exclusion_gaps: Mapping[ItemRef, tuple[str, ...]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    #: The physical entries that require a native switch while other tools use them.
+    skill_switch_places: Mapping[ItemRef, str] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @property
     def executable(self) -> list[Op]:

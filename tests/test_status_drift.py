@@ -26,7 +26,7 @@ from one_setup_all_agents.config_source import (
 )
 from one_setup_all_agents.drift import report
 from one_setup_all_agents.drift.model import item_id
-from one_setup_all_agents.engine import fsops, journal
+from one_setup_all_agents.engine import fsops
 from one_setup_all_agents.model import EditFile, ItemRef, Kind, Plan, RunCli, Scope
 from status_support import INSTRUCTIONS_KEY, TEXT, TOOLS, StatusCase
 
@@ -320,11 +320,12 @@ class ExcludedTests(StatusCase):
 
     def test_an_unowned_one_is_not_reported_and_an_owned_one_is(self):
         servers = {"a": {"command": "a"}}
-        self.source(servers=servers, skills=("one",))
-        self.sync()
         for tool in TOOLS:
             others = [t for t in TOOLS if t != tool]
             with self.subTest(tool=tool):
+                self.setUp()
+                self.source(servers=servers, skills=("one",))
+                self.sync()
                 self.source(
                     servers={"a": {"command": "a", "tools": others}},
                     skills=("one",),
@@ -334,17 +335,24 @@ class ExcludedTests(StatusCase):
                 self.assertEqual(
                     brief(rows[(tool, "mcp", "a")]), ("local_only", True, "remove", "sync")
                 )
-                shared = tool in ("codex", "opencode")  # the other one still wants the folder
+                action = {"codex": "update", "opencode": "none"}.get(tool, "remove")
+                advice = "resolve" if tool == "opencode" else "sync"
                 self.assertEqual(
                     brief(rows[(tool, "skills", "one")]),
-                    ("local_only", True, "none" if shared else "remove", "sync"),
+                    ("local_only", True, action, advice),
                 )
-                ledger = {k: journal.owned_for(self.env.state_dir, tool, k.value) for k in Kind}
                 self.disown(tool, Kind.MCP)
                 self.disown(tool, Kind.SKILLS)
-                self.assertEqual(self.rows("--tool", tool), {})
-                for kind, keys in ledger.items():
-                    self.own(tool, kind, *keys)
+                without_ownership = self.rows("--tool", tool, "--details")
+                if tool in ("codex", "opencode"):
+                    (row,) = without_ownership.values()
+                    self.assertEqual(brief(row), ("local_only", False, action, advice))
+                    if tool == "opencode":
+                        self.assertIn("ineffective: folder shared with codex", row["blockers"])
+                    else:
+                        self.assertIn("shared entry stays", " ".join(row["details"]["diff"]))
+                else:
+                    self.assertEqual(without_ownership, {})
 
     def test_a_blocked_withdrawal_has_no_action_and_says_why(self):
         self.source(skills=("one",))
@@ -363,6 +371,10 @@ class ExcludedTests(StatusCase):
         self.source(skills=("one",))
         self.sync()
         self.source(skills=("one",), exclude={"codex": ["one"]})
+        skill = self.paths("codex").skills_dir / "one" / "SKILL.md"
+        self.paths("codex").mcp.write_text(
+            f"[[skills.config]]\npath = {json.dumps(str(skill))}\nenabled = false\n", "utf-8"
+        )
         code, data = self.status("--details")
         self.assertEqual(code, 0)
         (row,) = data["changes"]

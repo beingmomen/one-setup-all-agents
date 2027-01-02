@@ -897,7 +897,7 @@ class AdapterContract:
         d = h.desired()
         plan = h.plan(d)
         for kind in Kind:
-            if kind in self.caps(h):
+            if kind in self.caps(h) or kind is Kind.SKILL_SWITCHES:
                 continue
             ops = h.plan_kind(kind, d)
             self.assertTrue(ops, f"{kind.value} is not declared and is silently dropped")

@@ -9,17 +9,22 @@ Reads files, writes none.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .._core.comments import lost_comments
 from .._core.jsonc_edit import EditError, edit_object, find_object, members_of
+from .._core.toml_edit import join_blocks, split_blocks
 from ..adapters._common import decode_text, describe_items, encode_text, sha256_hex
 from ..config_source import (
     INSTRUCTIONS_NAME,
     MCP_NAME,
+    SOURCE_CONFIG_NAME,
     ServerEntry,
     SourceConfig,
     SourceError,
@@ -181,6 +186,72 @@ def _plain(servers: Mapping[str, ServerEntry]) -> dict[str, ServerEntry]:
         name: replace(entry, server=replace(entry.server, cwd=entry.server.cwd or None))
         for name, entry in servers.items()
     }
+
+
+_EXCLUDES = re.compile(r"""^\s*(?:skills_exclude|"skills_exclude"|'skills_exclude')\s*=\s*\[""")
+
+
+def plan_skill_exclusions(
+    env: Env, source: SourceConfig, tool_ids: Sequence[str], targets: Mapping[str, set[str]]
+) -> SourceEdit:
+    """Add exclusions to the selected tools' arrays, preserving comments and other settings."""
+    name = SOURCE_CONFIG_NAME
+    path = env.config_dir / name
+    raw = _read(env, path, name)
+    if raw is None:
+        raise SourceChangedError(f"{name} changed just now; run the command again")
+    try:
+        text, bom, crlf = decode_text(raw)
+        current = load_source_texts(text, tool_ids)
+    except (UnicodeDecodeError, SourceError) as exc:
+        raise SourceChangedError(f"{name} changed just now; run the command again") from exc
+    if current.tools != source.tools:
+        raise SourceChangedError(f"{name} changed just now; run the command again")
+    if encode_text(text, bom, crlf) != raw:
+        raise SourceEditError(f"{name} mixes line endings; save it with one kind")
+    blocks = split_blocks(text)
+    tools = dict(source.tools)
+    expected = tomllib.loads(text)
+    for tool, names in sorted(targets.items()):
+        old = tools[tool].skills_exclude
+        added = sorted(names.difference(old))
+        if not added:
+            continue
+        values = ", ".join(json.dumps(skill, ensure_ascii=False) for skill in added)
+        block = next((b for b in blocks if b.path == ["tools", tool]), None)
+        if block is None:
+            raise SourceEditError(f"edit skills_exclude in [tools.{tool}] by hand")
+        for i, line in enumerate(block.body):
+            if match := _EXCLUDES.match(line):
+                comma = ", " if old else ""
+                block.body[i] = line[:match.end()] + values + comma + line[match.end():]
+                wanted = (*added, *old)
+                break
+        else:
+            block.body.insert(0, f"skills_exclude = [{values}]")
+            wanted = tuple(added)
+        expected["tools"][tool]["skills_exclude"] = list(wanted)
+        tools[tool] = replace(tools[tool], skills_exclude=wanted)
+    new = join_blocks(blocks)
+    if not text.endswith("\n"):
+        new = new.removesuffix("\n")
+    try:
+        valid = tomllib.loads(new) == expected and load_source_texts(new, tool_ids).tools == tools
+    except (ValueError, SourceError):
+        valid = False
+    if not valid:
+        raise SourceEditError(
+            "edit skills_exclude by hand; this config layout cannot be edited safely"
+        )
+    data = encode_text(new, bom, crlf)
+    op = EditFile(
+        path=path,
+        transform=lambda _old: data,
+        expect_sha256=sha256_hex(raw),
+        description="exclude the selected skills in the shared config",
+        affected=((SOURCE_SCOPE, Kind.SKILLS),),
+    )
+    return SourceEdit(None if data == raw else op, replace(source, tools=tools))
 
 
 def _read(env: Env, path: Path, name: str) -> bytes | None:

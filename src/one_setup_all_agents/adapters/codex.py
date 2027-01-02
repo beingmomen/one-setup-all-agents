@@ -81,6 +81,7 @@ on Linux and macOS with a live tool, and anything on macOS at all (CI only).
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -92,6 +93,7 @@ from typing import ClassVar
 
 from .._core import toml_edit
 from .._core.mask import env_value_looks_secret, looks_like_credential, mask_name
+from ..engine.fsops import entry_key, same_target
 from ..model import (
     INSTRUCTIONS_KEY,
     UNKNOWN,
@@ -658,6 +660,111 @@ def _check_result(old_doc: dict, new_text: str, spec: _McpEdit) -> None:
         raise ValueError("the edited Codex config does not hold the planned servers")
 
 
+_SKILL_BASIS = "codex/skill-switch/1"
+
+
+def _skill_settings(doc: dict) -> list[dict]:
+    skills = doc.get("skills", {})
+    settings = skills.get("config", []) if isinstance(skills, dict) else None
+    if not isinstance(settings, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("path"), str) for row in settings
+    ):
+        raise ConfigUnreadable("the skill settings in config.toml cannot be read")
+    return settings
+
+
+def _skill_setting(
+    settings: Sequence[dict], path: Path, source: Path | None = None
+) -> dict | None:
+    """Codex recognizes the link, its target, and aliases of its containing folder."""
+    if not settings:
+        return None
+    key = entry_key(path.parent)
+    # Before a link exists, check the target too. After a copy fallback, use the actual path.
+    new_target = source / path.name if source is not None and not path.is_file() else None
+    matches = []
+    for row in settings:
+        other = Path(row["path"])
+        if os.path.normcase(other.name) != os.path.normcase(path.name):
+            continue
+        if not other.is_absolute():
+            if other.parent.name == path.parent.name or other.parent == Path("."):
+                raise ConfigUnreadable(
+                    "a relative skill setting makes the effective switch ambiguous"
+                )
+            continue
+        try:
+            same = entry_key(other.parent) == key or same_target(other, path)
+            if not same and new_target is not None:
+                same = same_target(other, new_target)
+        except ValueError:
+            raise ConfigUnreadable("a skill setting has an invalid path") from None
+        if same:
+            matches.append(row)
+    if len(matches) > 1 or (matches and type(matches[0].get("enabled")) is not bool):
+        raise ConfigUnreadable("the effective skill switch is ambiguous in config.toml")
+    return matches[0] if matches else None
+
+
+def _skill_member(row: dict | None) -> bytes | None:
+    if row is None:
+        return None
+    # Only the exact shape that the adapter writes can agree with its owned view.
+    if row.keys() != {"path", "enabled"}:
+        return b"extended skill setting"
+    return json.dumps(row, sort_keys=True).encode("ascii")
+
+
+def _without_skill_settings(doc: dict, paths: frozenset[str]) -> dict:
+    copy = dict(doc)
+    skills = dict(copy.pop("skills", {}))
+    rest = [row for row in skills.pop("config", []) if row["path"] not in paths]
+    if rest:
+        skills["config"] = rest
+    if skills:
+        copy["skills"] = skills
+    return copy
+
+
+@dataclass(frozen=True)
+class _SkillEdit:
+    adds: tuple[str, ...]
+    removes: tuple[str, ...]
+
+    def holds(self, doc: dict) -> bool:
+        paths = set(self.adds) | set(self.removes)
+        return [row for row in _skill_settings(doc) if row["path"] in paths] == [
+            {"path": path, "enabled": False} for path in self.adds
+        ]
+
+    def postcondition(self, raw: bytes) -> bool:
+        try:
+            return self.holds(_parse(raw, CONFIG_FILE))
+        except ConfigUnreadable:
+            return False
+
+    def transform(self, raw: bytes | None) -> bytes:
+        text, bom, crlf = decode_text(raw or b"")
+        if encode_text(text, bom, crlf) != (raw or b""):
+            raise ValueError("config.toml mixes line endings")
+        before = _parse(raw or b"", CONFIG_FILE)
+        _skill_settings(before)
+        try:
+            text = toml_edit.edit(
+                text, (), (), skill_disable=self.adds, remove_skill_disable=self.removes
+            )
+        except toml_edit.TomlEditError as exc:
+            raise ValueError(str(exc)) from exc
+        after = encode_text(text, bom, crlf)
+        doc = _parse(after, CONFIG_FILE)
+        paths = frozenset((*self.adds, *self.removes))
+        if not self.holds(doc) or not _native_equal(
+            _without_skill_settings(before, paths), _without_skill_settings(doc, paths)
+        ):
+            raise ValueError("the edit would change settings outside the planned skills")
+        return after
+
+
 # -- the adapter ---------------------------------------------------------------------------------
 
 
@@ -668,6 +775,7 @@ def parse_version_output(output: str) -> str | None:
 class CodexAdapter(ToolAdapter):
     mcp_atomic_replace: ClassVar[bool] = True
     mcp_disable_supported: ClassVar[bool] = True
+    skill_disable_supported: ClassVar[bool] = True
     id: ClassVar[str] = "codex"
     label: ClassVar[str] = "Codex"
     capabilities: ClassVar[frozenset[Kind]] = frozenset({Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS})
@@ -811,6 +919,14 @@ class CodexAdapter(ToolAdapter):
         self, env: Env, scope: Scope, kind: Kind, key: str
     ) -> bytes | None | Unknown:
         paths = self.paths(env, scope)
+        if kind is Kind.SKILL_SWITCHES and scope is Scope.GLOBAL:
+            try:
+                raw = paths.mcp.read_bytes() if paths.mcp.is_file() else b""
+                doc = _parse(raw, CONFIG_FILE)
+                file = paths.skills_dir / key / "SKILL.md"
+                return _skill_member(_skill_setting(_skill_settings(doc), file))
+            except (ConfigUnreadable, OSError):
+                return UNKNOWN
         return stored_item(paths, kind, key, lambda path: load_config(path).servers)
 
     def switch_only(self, env, before, after, enabled):
@@ -838,6 +954,11 @@ class CodexAdapter(ToolAdapter):
             return entry_view(basis, member, fresh, lambda e: _canon_entry(e, timeout=timeout))
         if kind is Kind.SKILLS and scope is Scope.GLOBAL:
             return linked_skill_view(member, desired, skills_dir(env) / key)
+        if kind is Kind.SKILL_SWITCHES and scope is Scope.GLOBAL:
+            wanted = None if desired is None else _skill_member(
+                {"path": str(skills_dir(env) / key / "SKILL.md"), "enabled": False}
+            )
+            return OwnedView(_SKILL_BASIS, member, wanted)
         return super().owned_view(env, scope, kind, key, member=member, desired=desired)
 
     def local_view(self, env, scope, kind, key, *, member, basis) -> bytes | None | Unknown:
@@ -974,6 +1095,79 @@ class CodexAdapter(ToolAdapter):
             return [self._project_unsupported(Kind.SKILLS)]
         directory = self.paths(env, scope).skills_dir
         return plan_skill_links(self.id, directory, desired, owned)
+
+    def plan_skill_switches(
+        self, env: Env, scope: Scope, disabled: Sequence[SkillRef], active: Sequence[SkillRef],
+        owned: Owned,
+    ) -> list[Op]:
+        if scope is not Scope.GLOBAL:
+            return []
+        off = {skill.name: skill.path for skill in disabled}
+        on = {skill.name: skill.path for skill in active}
+        keys = sorted(off.keys() | on.keys() | owned)
+        if not keys:
+            return []
+        paths = self.paths(env, scope)
+
+        def conflict(key: str, reason: str) -> Conflict:
+            return Conflict(self.id, Kind.SKILLS, key, reason, paths.mcp)
+
+        try:
+            raw = paths.mcp.read_bytes() if paths.mcp.is_file() else None
+            settings = _skill_settings(_parse(raw or b"", CONFIG_FILE))
+        except (ConfigUnreadable, OSError):
+            reason = "the skill settings in config.toml cannot be read"
+            return [conflict(key, reason) for key in keys]
+        adds, removes = {}, {}
+        ops: list[Op] = []
+        for key in keys:
+            file = paths.skills_dir / key / "SKILL.md"
+            try:
+                row = _skill_setting(settings, file, off.get(key, on.get(key)))
+            except ConfigUnreadable as exc:
+                ops.append(conflict(key, str(exc)))
+                continue
+            if key in off:
+                if row is None:
+                    adds[key] = str(file)
+                elif row["enabled"]:
+                    ops.append(conflict(key, "a skill setting in config.toml keeps it enabled"))
+            elif row is not None and not row["enabled"]:
+                if key in owned:
+                    # Confirm the marked table can be isolated before batching it with any others.
+                    spec = _SkillEdit((), (row["path"],))
+                    try:
+                        spec.transform(raw)
+                    except ValueError as exc:
+                        ops.append(conflict(key, str(exc)))
+                    else:
+                        removes[key] = row["path"]
+                elif key in on:
+                    ops.append(conflict(key, "a skill setting in config.toml keeps it disabled"))
+            elif row is not None and key in owned:
+                ops.append(conflict(key, "the managed skill setting changed; left alone"))
+        if not (adds or removes):
+            return ops
+        spec = _SkillEdit(tuple(adds.values()), tuple(removes.values()))
+        try:
+            spec.transform(raw)
+        except ValueError as exc:
+            return [*ops, *(conflict(key, str(exc)) for key in (*adds, *removes))]
+        ops.append(
+            EditFile(
+                path=paths.mcp,
+                transform=spec.transform,
+                expect_sha256=None if raw is None else sha256_hex(raw),
+                description=describe_items(
+                    "update shared skill switches", add=adds, remove=removes
+                ),
+                sensitive=True,
+                claims=tuple(ItemRef(self.id, Kind.SKILL_SWITCHES, key) for key in adds),
+                releases=tuple(ItemRef(self.id, Kind.SKILL_SWITCHES, key) for key in removes),
+                postcondition=spec.postcondition,
+            )
+        )
+        return ops
 
     # -- normalization -------------------------------------------------------------------------
 

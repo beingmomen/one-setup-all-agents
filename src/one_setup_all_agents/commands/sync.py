@@ -167,6 +167,31 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             return 0
 
     # (12) Apply plan
+    switch_refs = {
+        ref for op in plan.executable for ref in (*op.claims, *op.releases)
+        if ref.kind is Kind.SKILL_SWITCHES
+    }
+
+    def check_preview() -> None:
+        check_source(ctx.env, adapters_by_id, desired)
+        if switch_refs:
+            now = build_plan(
+                ctx.env, active_adapters, desired, kinds=(Kind.SKILL_SWITCHES,),
+                consumers=consumers, skill_keys={ref.key for ref in switch_refs},
+                skill_ops=plan.executable,
+            )
+            if any(
+                now.skill_switch_places.get(ref) != plan.skill_switch_places.get(ref)
+                for ref in switch_refs
+            ):
+                raise PlanError(f"a skills folder changed; {AGAIN}")
+            for ref in switch_refs.intersection(plan.wanted):
+                if ref not in now.wanted:
+                    reason = next((
+                        c.reason for c in now.conflicts if c.tool == ref.tool and c.key == ref.key
+                    ), "cannot disable the shared entry: it is gone")
+                    raise PlanError(f"{reason}; {AGAIN}")
+
     try:
         op_id = apply_plan(
             ctx.env,
@@ -175,7 +200,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
             run_cli=ctx.run_cli,
             warn=lambda m: warn(ctx, m),
             observer=cli_observer(ctx.env),
-            check_source=lambda: check_source(ctx.env, adapters_by_id, desired),
+            check_source=check_preview,
             wanted_links=lambda: link_consumers(ctx.env, consumers, desired),
         )
     except EngineLockedError as exc:

@@ -69,7 +69,7 @@ def _affected_pairs(entry: dict, known_tools: set[str]) -> tuple[set[tuple[str, 
                 and isinstance(kind, str)
                 and kind in known_kinds
             ):
-                pairs.add((tool, kind))
+                pairs.add((tool, Kind.SKILLS.value if kind == Kind.SKILL_SWITCHES.value else kind))
             else:
                 unknown = True
     return pairs, unknown or not pairs
@@ -127,7 +127,7 @@ def _warn_quietly(ctx: CommandContext, records: Sequence[Record]) -> None:
     def tools(rows: Sequence[Record]) -> str:
         return ", ".join(sorted({row.tool for row in rows}))
 
-    pending = [r for r in records if r.needs_attention]
+    pending = [r for r in records if r.needs_attention and not r.shared_skill_readers]
     unreadable = [r for r in pending if r.state is State.UNREADABLE]
     blocked = [r for r in pending if r.blockers]
     look = "run `all-agents status --details`"

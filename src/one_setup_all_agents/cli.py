@@ -211,8 +211,8 @@ def build_parser() -> argparse.ArgumentParser:
         "resolve",
         help="choose, item by item, what to do where one tool differs from the shared config",
         description="Show where one tool differs from the shared config and settle it item by "
-        "item. In a terminal you choose, see exactly what would be written, and confirm. MCP "
-        "servers only for now.",
+        "item. In a terminal you choose, see exactly what would be written, and confirm. "
+        "Supports instructions, MCP servers and skills.",
     )
     resolve.add_argument("--tool", required=True, metavar="TOOL", help="the tool to settle")
     resolve.add_argument(

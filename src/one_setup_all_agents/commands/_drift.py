@@ -158,13 +158,16 @@ def _planned_keys(plan: Plan, tool: str, kind: Kind, folder: Path | None) -> set
     """The items of one tool that the plan touches: those it names, and the entries of the tool's
     skills folder that it links or removes for another tool."""
     refs = {c.subject for c in plan.conflicts if c.subject is not None}
-    keys = set()
+    keys = {
+        ref.key for ref in plan.skill_exclusion_gaps if ref.tool == tool and ref.kind is kind
+    }
     for op in plan.executable:
         refs.update(op.claims, op.releases)
         if kind is Kind.SKILLS and folder is not None and isinstance(op, Link):
             if entry_key(op.link) == entry_key(folder / op.link.name):
                 keys.add(op.link.name)
-    return keys | {ref.key for ref in refs if (ref.tool, ref.kind) == (tool, kind)}
+    kinds = (kind, Kind.SKILL_SWITCHES) if kind is Kind.SKILLS else (kind,)
+    return keys | {ref.key for ref in refs if ref.tool == tool and ref.kind in kinds}
 
 
 def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
@@ -260,11 +263,19 @@ def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Deta
             )
             if in_folder and ops and not any(isinstance(op, (Link, Transfer)) for op in ops):
                 local = None  # the change is elsewhere (a manifest): this entry stays as it is
+            switch = replace(record.ref, kind=Kind.SKILL_SWITCHES)
+            for op in plan.executable:
+                if switch in op.claims:
+                    places.append(op.path)
+                    diff.append("disable the skill in this tool; the shared entry stays")
+                elif switch in op.releases:
+                    places.append(op.path)
+                    diff.append("remove the managed disable setting")
         if isinstance(local, SkillRef):
             places.append(local.path)
         places += [getattr(op, "path", None) or getattr(op, "link", None) for op in ops]
         places += [c.path for c in plan.conflicts if conflict_ref(c) == record.ref]
-        if record.state is not None and not record.disable_blocked:
+        if record.state is not None and not (record.disable_blocked or diff):
             diff = _diff(env, tool, record, local, wanted, clean)
         if record.is_ledger_only:
             diff.append(report.LEDGER_ONLY)

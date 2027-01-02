@@ -154,6 +154,7 @@ class RepairTests(ChainCase):
         self.assertTrue(leads_to(self.entry, self.shared))
 
     def test_scoped_runs_in_sequence_leave_no_entry_that_leads_nowhere(self):
+        self.already_disabled_in_codex()
         self.withdraw("claude", "codex")
         before = self.on_disk()
         self.run_sync("--tool", "codex")  # nothing is removed, so nothing has to be repaired

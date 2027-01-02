@@ -46,6 +46,7 @@ MEANING = {
     Choice.APPLY_SHARED: "replace the version in {tool} with the shared one",
     Choice.PROMOTE: "put the version of {tool} into the shared config, for all tools",
     Choice.DELETE_LOCAL: "delete it from {tool}",
+    Choice.EXCLUDE_SKILL_GROUP: "exclude it for all active tools that share this skills folder",
     Choice.REMOVE_SHARED: "remove it from the shared config, for all tools",
     Choice.SKIP: "leave it as it is",
 }
@@ -302,6 +303,8 @@ def _skill_outcome(effect: ItemEffect, label: str) -> str:
     choice = effect.decision.choice
     if choice is Choice.INSTALL:
         return f"{label} gets the shared skill."
+    if choice is Choice.EXCLUDE_SKILL_GROUP:
+        return "the skill stays in the shared config and is excluded for the tools in this group."
     if choice is Choice.APPLY_SHARED:
         return f"the entry in {label} leads to the shared skill again."
     if choice is Choice.IMPORT:
