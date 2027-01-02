@@ -41,3 +41,4 @@ Short ADRs. Each one gives the decision, the reason and the open points. Status 
 | [0041](0041-composing-file-edits.md) | Composing edits of one tool file | Accepted |
 | [0042](0042-resolve-mcp-policy.md) | MCP policy in resolve | Accepted |
 | [0043](0043-ci-platforms.md) | Test on Windows and Linux only | Accepted |
+| [0044](0044-terminal-first.md) | Release Terminal session notices first | Accepted |

@@ -1,5 +1,1 @@
-"""Subcommand implementations for all-agents CLI."""
-
-from . import init
-
-__all__ = ["init"]
+"""Subcommand implementations are imported only when needed."""

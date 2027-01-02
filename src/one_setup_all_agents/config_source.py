@@ -49,6 +49,7 @@ class ToolSettings:
 
     enabled: bool = True
     skills_exclude: tuple[str, ...] = ()
+    drift_warning: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,8 @@ def load_source_texts(
     appendices: Mapping[str, str] | None = None,
     skills: Sequence[SkillRef] | None = None,
     path: Path = Path("."),
+    *,
+    _session: bool = False,
 ) -> SourceConfig:
     """Load and validate in-memory source configuration texts.
 
@@ -211,6 +214,11 @@ def load_source_texts(
         if not isinstance(settings, dict):
             raise SourceError(f"settings for tool at [tools] position #{pos} must be a table")
         for skey in settings:
+            # Public commands still reject this key until hook management ships.
+            if _session and skey == "drift_warning":
+                if type(settings[skey]) is not bool:
+                    raise SourceError("drift_warning must be a boolean")
+                continue
             if skey not in ("enabled", "skills_exclude"):
                 raise SourceError(f"unknown setting '{mask_name(skey)}' in [tools.{tool_id}]")
         enabled = settings.get("enabled", True)
@@ -222,7 +230,10 @@ def load_source_texts(
         for s in skills_ex:
             if not isinstance(s, str):
                 raise SourceError(f"'skills_exclude' items in [tools.{tool_id}] must be strings")
-        tools_map[tool_id] = ToolSettings(enabled=enabled, skills_exclude=tuple(skills_ex))
+        tools_map[tool_id] = ToolSettings(
+            enabled=enabled, skills_exclude=tuple(skills_ex),
+            drift_warning=settings.get("drift_warning", False),
+        )
 
     servers_map: dict[str, ServerEntry] = {}
     if mcp_jsonc is not None:
@@ -563,7 +574,9 @@ def load_source_texts(
     )
 
 
-def load_source(config_dir: Path, adapter_ids: Sequence[str]) -> SourceConfig:
+def load_source(
+    config_dir: Path, adapter_ids: Sequence[str], *, _session: bool = False
+) -> SourceConfig:
     """Load and validate the shared source directory against known adapter IDs."""
     config_file = config_dir / SOURCE_CONFIG_NAME
     if not config_file.is_file():
@@ -633,6 +646,7 @@ def load_source(config_dir: Path, adapter_ids: Sequence[str]) -> SourceConfig:
 
     sc = load_source_texts(
         config_toml=raw_toml,
+        _session=_session,
         mcp_jsonc=raw_mcp,
         instructions=instructions_core,
         appendices=appendices,

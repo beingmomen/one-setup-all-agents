@@ -54,9 +54,12 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from . import __version__
-from .context import CommandContext, default_context
+
+if TYPE_CHECKING:
+    from .context import CommandContext
 
 PROG = "all-agents"
 
@@ -102,8 +105,25 @@ def _hidden_run(argv: list[str]) -> int:
     return runner.main(argv)
 
 
+def default_context(args: argparse.Namespace | None = None) -> CommandContext:
+    # The normal command context imports discovery and the adapter registry.
+    # Keep them out of the session child until its deadline is armed.
+    from . import context
+
+    return context.default_context(args)
+
+
+def _session_start(argv: list[str]) -> int:
+    from .drift.session import main
+
+    return main(argv)
+
+
 # Internal subcommands: not listed in --help and not part of the public commands.
-HIDDEN: dict[str, Callable[[list[str]], int]] = {"_run": _hidden_run}
+HIDDEN: dict[str, Callable[[list[str]], int]] = {
+    "_run": _hidden_run,
+    "_session-start": _session_start,
+}
 
 
 def _tool_names() -> str:

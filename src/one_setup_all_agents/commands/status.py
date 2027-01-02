@@ -29,6 +29,7 @@ from ..reader import read_all
 from ..ui import say, say_json, warn
 from ._decide import World
 from ._drift import Observed, ToolView, details, observe, tool_views
+from ._state import unfinished_operations as _unfinished_operations
 
 #: One row of `changes`, with its details when they were asked for.
 Row = tuple[Record, report.Details | None]
@@ -51,58 +52,6 @@ def _render_unfinished(ctx: CommandContext, unfinished: list[dict]) -> str:
 def _warn_unfinished(ctx: CommandContext, unfinished: list[dict]) -> None:
     commands = ", ".join(f"`{recovery_command(ctx.env, op['id'])}`" for op in reversed(unfinished))
     warn(ctx, f"unfinished operation(s) need inspection: run {commands}")
-
-
-def _affected_pairs(entry: dict, known_tools: set[str]) -> tuple[set[tuple[str, str]], bool]:
-    known_kinds = {kind.value for kind in Kind}
-    pairs = set()
-    unknown = False
-    for field in ("claims", "releases", "affected"):
-        refs = entry.get(field, [])
-        if not isinstance(refs, list) or not all(isinstance(ref, dict) for ref in refs):
-            raise journal.JournalError("journal.json has invalid affected references")
-        for ref in refs:
-            tool, kind = ref.get("tool"), ref.get("kind")
-            if (
-                isinstance(tool, str)
-                and tool in known_tools
-                and isinstance(kind, str)
-                and kind in known_kinds
-            ):
-                pairs.add((tool, Kind.SKILLS.value if kind == Kind.SKILL_SWITCHES.value else kind))
-            else:
-                unknown = True
-    return pairs, unknown or not pairs
-
-
-def _unfinished_operations(ctx: CommandContext, known_tools: set[str]) -> list[dict]:
-    state_dir = ctx.env.state_dir
-    unfinished = []
-    for op_id in journal.find_unfinished(state_dir):
-        op = journal.load(state_dir, op_id)
-        target = journal.load(state_dir, op.undoes) if op.kind == "undo" and op.undoes else op
-        entries = target.data.get("entries")
-        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-            raise journal.JournalError("journal.json has invalid operation entries")
-        pending = [entry for entry in entries if not entry.get("reverted")]
-        # what only changes the ledger has no entry: the operation itself says what it affects
-        if target.data.get("affected"):
-            pending.append({"affected": target.data["affected"]})
-        pairs = set()
-        unknown_scope = not pending
-        for entry in pending:
-            known, unknown = _affected_pairs(entry, known_tools)
-            pairs.update(known)
-            unknown_scope |= unknown
-        unfinished.append(
-            {
-                "id": op_id,
-                "state": "needs_inspection",
-                "affected": [{"tool": tool, "kind": kind} for tool, kind in sorted(pairs)],
-                "unknown_scope": unknown_scope,
-            }
-        )
-    return unfinished
 
 
 def _overlay_unfinished(tools_data: list[dict], unfinished: list[dict]) -> None:
@@ -243,7 +192,7 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
 
     adapters_by_id = {a.id: a for a in all_adapters()}
     try:
-        unfinished = _unfinished_operations(ctx, {*adapters_by_id, SOURCE_SCOPE})
+        unfinished = _unfinished_operations(ctx.env.state_dir, {*adapters_by_id, SOURCE_SCOPE})
     except journal.JournalError as exc:
         if is_json:
             say_json(ctx, {"schema": 1, "error": str(exc), "changes": []})

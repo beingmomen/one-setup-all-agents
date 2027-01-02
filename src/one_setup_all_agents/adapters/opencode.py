@@ -680,6 +680,15 @@ class OpenCodeAdapter(ToolAdapter):
 
     # -- discovery ---------------------------------------------------------------------------
 
+    override_env_names = ("XDG_CONFIG_HOME",)
+
+    def session_context(self, event, environ):
+        # Only the TUI plugin initiates this check, never the server plugin.
+        return event.get("event") == "tui.start"
+
+    def render_notice(self, message):
+        return message
+
     def detect(self, env: Env) -> Detection:
         root = config_dir(env)
         found = find_binary(env, BINARY, extra_dirs=install_dirs(env))

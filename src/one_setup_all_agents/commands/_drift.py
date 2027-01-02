@@ -6,6 +6,7 @@ of every item that anything knows about, and `drift/` classifies the result. Not
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -170,7 +171,9 @@ def _planned_keys(plan: Plan, tool: str, kind: Kind, folder: Path | None) -> set
     return keys | {ref.key for ref in refs if ref.tool == tool and ref.kind in kinds}
 
 
-def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
+def _observe(
+    env: Env, tool: ToolView, kind: Kind, plan: Plan, *, bounded: bool = False
+) -> list[Item]:
     adapter = tool.adapter
     folder = adapter.paths(env, Scope.GLOBAL).skills_dir
     wanted, present = tool.wanted(kind), tool.present(kind)
@@ -194,6 +197,10 @@ def _observe(env: Env, tool: ToolView, kind: Kind, plan: Plan) -> list[Item]:
             member, view = plan.observed[ref].member, plan.observed[ref].view
         else:
             member = adapter.raw_member(env, Scope.GLOBAL, kind, key)
+            if bounded and kind is Kind.SKILLS and isinstance(member, bytes):
+                # A copy marker cannot prove the current content. Only status may hash trees.
+                if json.loads(member).get("kind") == "copy":
+                    continue
             view = adapter.owned_view(
                 env, Scope.GLOBAL, kind, key, member=member, desired=wanted.get(key)
             )
