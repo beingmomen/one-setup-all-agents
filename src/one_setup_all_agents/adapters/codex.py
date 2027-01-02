@@ -674,13 +674,16 @@ def _skill_settings(doc: dict) -> list[dict]:
 
 
 def _skill_setting(
-    settings: Sequence[dict], path: Path, planned_target: Path | None = None
+    settings: Sequence[dict], path: Path, planned_entries: Mapping[str, Path] | None = None
 ) -> dict | None:
     """Codex recognizes the link, its target, and aliases of its containing folder."""
     if not settings:
         return None
     key = entry_key(path.parent)
-    effective = path if planned_target is None else planned_target / path.name
+    # Resolve both sides against the same plan. A user setting may name a
+    # different link that does not exist yet or is about to change targets.
+    entries = planned_entries or {}
+    effective = entries.get(key, path.parent) / path.name
     matches = []
     for row in settings:
         other = Path(row["path"])
@@ -693,7 +696,9 @@ def _skill_setting(
                 )
             continue
         try:
-            same = entry_key(other.parent) == key or same_target(other, effective)
+            other_key = entry_key(other.parent)
+            target = entries.get(other_key, other.parent) / other.name
+            same = other_key == key or same_target(target, effective)
         except ValueError:
             raise ConfigUnreadable("a skill setting has an invalid path") from None
         if same:
@@ -1123,6 +1128,9 @@ class CodexAdapter(ToolAdapter):
             key: resolved((planned_targets.get(key) or paths.skills_dir / key) / "SKILL.md")
             for key in {*keys, *visibility}
         }
+        planned_entries = {
+            entry_key(paths.skills_dir / name): target for name, target in planned_targets.items()
+        }
         for key, enabled in visibility.items():
             intended.setdefault(destinations[key], set()).add(enabled)
         ops: list[Op] = []
@@ -1131,7 +1139,7 @@ class CodexAdapter(ToolAdapter):
             destination = destinations[key]
             states = intended.get(destination, set())
             try:
-                row = _skill_setting(settings, file, planned_targets.get(key))
+                row = _skill_setting(settings, file, planned_entries)
             except ConfigUnreadable as exc:
                 ops.append(conflict(key, str(exc)))
                 continue

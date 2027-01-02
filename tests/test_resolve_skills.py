@@ -263,6 +263,36 @@ class SharedSkillTests(SkillCase):
         )
         self.link(self.shared_skill("alias"), self.shared_skill())
 
+    def check_foreign_alias_switch(self, name: str, enabled: bool) -> None:
+        self.shared_alias(["alias", "demo"])
+        path = self.paths("codex").mcp
+        file = self.entry("codex", name) / "SKILL.md"
+        foreign = (
+            f"[[skills.config]]\npath = {json.dumps(str(file))}\n"
+            f"enabled = {json.dumps(enabled)} # user-owned\n"
+        ).encode()
+        path.write_bytes(foreign)
+        before = self.files(), self.ledger()
+        expected = 3 if enabled else 0
+        self.sync(expect=expected)
+        self.assertEqual(path.read_bytes(), foreign)
+        for key in ("alias", "demo"):
+            self.assertNotIn(("codex", "skill_switches", key), self.ledger()[0])
+            self.assertTrue(fsops.same_target(self.entry("opencode", key), self.shared_skill()))
+            row = self.row("codex", key)
+            self.assertEqual(bool(row and row["blockers"]), enabled)
+        current = self.files(), self.ledger()
+        self.sync(expect=expected)
+        self.assertEqual((self.files(), self.ledger()), current)
+        self.undo()
+        self.assertEqual((self.files(), self.ledger()), before)
+
+    def test_foreign_disable_covers_both_planned_aliases(self):
+        self.check_foreign_alias_switch("alias", False)
+
+    def test_foreign_enable_blocks_disable_even_on_the_first_planned_alias(self):
+        self.check_foreign_alias_switch("demo", True)
+
     def test_a_switch_does_not_disable_an_active_alias_of_the_same_file(self):
         self.shared_alias(["alias"])
         self.sync(expect=3)
