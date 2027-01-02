@@ -746,6 +746,20 @@ class AntigravityAdapter(ToolAdapter):
 
     # -- discovery ---------------------------------------------------------------------------
 
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import plan
+
+        return plan(
+            self, env, scope, desired, owned, config_dir(env) / "hooks.json", namespace=True,
+        )
+
+    def session_context(self, event, environ):
+        root = event.get("rootConversationId")
+        return isinstance(root, str) and bool(root.strip()) and root == event.get("conversationId")
+
+    def render_notice(self, message):
+        return json.dumps({"errorMessage": message})
+
     def detect(self, env: Env) -> Detection:
         root = gemini_dir(env)
         found = find_binary(env, BINARY, extra_dirs=install_dirs(env))

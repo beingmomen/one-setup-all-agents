@@ -354,6 +354,8 @@ class EditFile:
     releases: tuple[ItemRef, ...] = ()  # items this op removes: they leave `owned`
     affected: Affected = ()
     postcondition: Callable[[bytes], bool] | None = field(default=None, repr=False, compare=False)
+    #: Retire a complete, owned TUI plugin file with exact byte verification.
+    retire_plugin: bool = False
 
 
 @dataclass(frozen=True)

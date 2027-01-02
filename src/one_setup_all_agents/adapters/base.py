@@ -91,6 +91,16 @@ class ToolAdapter(ABC):
     #: Kinds this adapter can express. Everything else is planned as `Unsupported`.
     capabilities: ClassVar[frozenset[Kind]]
 
+    override_env_names: ClassVar[tuple[str, ...]] = ()
+
+    def session_context(self, event: Mapping[str, object], environ: Mapping[str, str]) -> bool:
+        """Check a host event after the launcher established an interactive root terminal."""
+        return False
+
+    def render_notice(self, message: str) -> str:
+        """Encode a single display-only message. Unverified adapters stay silent."""
+        return ""
+
     # -- discovery ---------------------------------------------------------
 
     @abstractmethod

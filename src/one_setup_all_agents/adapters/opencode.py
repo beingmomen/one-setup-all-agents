@@ -680,6 +680,23 @@ class OpenCodeAdapter(ToolAdapter):
 
     # -- discovery ---------------------------------------------------------------------------
 
+    override_env_names = ("XDG_CONFIG_HOME",)
+
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import KEY, plan
+
+        return plan(
+            self, env, scope, desired, owned,
+            config_dir(env) / "plugins" / KEY / "tui.ts", plugin=_terminal_plugin,
+        )
+
+    def session_context(self, event, environ):
+        # Only the TUI plugin initiates this check, never the server plugin.
+        return event.get("event") == "tui.start"
+
+    def render_notice(self, message):
+        return message
+
     def detect(self, env: Env) -> Detection:
         root = config_dir(env)
         found = find_binary(env, BINARY, extra_dirs=install_dirs(env))
@@ -1023,3 +1040,31 @@ class OpenCodeAdapter(ToolAdapter):
 
     def _project_unsupported(self, kind: Kind) -> Unsupported:
         return Unsupported(self.id, kind, "project scope is not supported before v0.2")
+
+
+def _terminal_plugin(argv):
+    """A local TUI-only plugin. Do not register a GUI or server callback."""
+    return ('''import { Plugin } from "@opencode/plugin/tui"
+import { execFile } from "node:child_process"
+
+export default Plugin.define({
+  id: "all-agents-session-start",
+  setup(context) {
+    if (!process.stdout.isTTY || process.env.ALL_AGENTS_NO_DRIFT_WARNING) return
+    const [file, ...args] = ''' + json.dumps(argv) + '''
+    const child = execFile(file, args, {
+      timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, windowsHide: true
+    }, (error, stdout) => {
+      const message = stdout.trim()
+      if (!error && message && !/[\\r\\n]/.test(message)) {
+        context.ui.toast.show({ message, variant: "warning" })
+      }
+    })
+    child.stdin?.on("error", () => {})
+    child.stdin?.end(JSON.stringify({
+      terminal: true, interactive: true, root: true, event: { event: "tui.start" }
+    }))
+    return () => { if (child.exitCode === null) child.kill() }
+  },
+})
+''').encode()

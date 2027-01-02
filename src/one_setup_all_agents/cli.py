@@ -54,9 +54,12 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from . import __version__
-from .context import CommandContext, default_context
+
+if TYPE_CHECKING:
+    from .context import CommandContext
 
 PROG = "all-agents"
 
@@ -84,6 +87,8 @@ def _cmd_status(args: argparse.Namespace, ctx: CommandContext) -> int:
 def _cmd_resolve(args: argparse.Namespace, ctx: CommandContext) -> int:
     from .commands import resolve
 
+    if args.defer and not args.item:
+        args.usage_error("--defer needs at least one --item")
     if args.json and not args.preview:
         args.usage_error("--json needs --preview")
     return resolve.run(args, ctx)
@@ -102,8 +107,25 @@ def _hidden_run(argv: list[str]) -> int:
     return runner.main(argv)
 
 
+def default_context(args: argparse.Namespace | None = None) -> CommandContext:
+    # The normal command context imports discovery and the adapter registry.
+    # Keep them out of the session child until its deadline is armed.
+    from . import context
+
+    return context.default_context(args)
+
+
+def _session_start(argv: list[str]) -> int:
+    from .drift.session import main
+
+    return main(argv)
+
+
 # Internal subcommands: not listed in --help and not part of the public commands.
-HIDDEN: dict[str, Callable[[list[str]], int]] = {"_run": _hidden_run}
+HIDDEN: dict[str, Callable[[list[str]], int]] = {
+    "_run": _hidden_run,
+    "_session-start": _session_start,
+}
 
 
 def _tool_names() -> str:
@@ -181,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     adv_sync.add_argument(
         "--only",
         action="append",
-        choices=["instructions", "mcp", "skills"],
+        choices=["instructions", "mcp", "skills", "hooks"],
         help="limit to this kind of config (repeatable)",
     )
     sync.set_defaults(func=_cmd_sync)
@@ -223,6 +245,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     resolve.add_argument(
         "--preview", action="store_true", help="only show what was found, write nothing"
+    )
+    resolve.add_argument(
+        "--defer", action="store_true",
+        help="silence notices for selected items until either side changes (undoable)",
     )
     adv_resolve = resolve.add_argument_group("advanced options")
     adv_resolve.add_argument(

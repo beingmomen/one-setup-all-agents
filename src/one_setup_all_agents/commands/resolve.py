@@ -117,6 +117,8 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     as_json = bool(args.json)
     try:
         look = _look(args, ctx)
+        if getattr(args, "defer", False):
+            return _defer(args, ctx, look)
         if args.preview or not ctx.is_interactive:
             return _inspect(ctx, look, as_json=as_json)
         return _interactive(ctx, look)
@@ -134,6 +136,49 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
         reason = f"a config holds a value that cannot be processed ({type(exc).__name__})"
         _report_stop(ctx, _Stop(ERROR, "error", reason), as_json=as_json)
         return ERROR
+
+
+def _defer(args, ctx: CommandContext, look: _Look) -> int:
+    """A separately confirmed batch never authorizes a tool or source edit."""
+    from ..drift.defer import signature
+
+    def selected(current):
+        rows = {}
+        for finding in current.findings:
+            record = finding.record
+            item = current.world.items.get(record.ref)
+            row = signature(item) if item else None
+            if row is None or record.state in (None, State.UNREADABLE):
+                raise _Stop(BLOCKED, "blocked", "Only confirmed differences can be deferred.")
+            rows[item.ref] = row
+        if current.settled or not rows:
+            raise _Stop(BLOCKED, "blocked", "Select only items that differ.")
+        return rows
+
+    rows = selected(look)
+    if args.json:
+        changes = [{"id": item_id(r), "tool": r.tool, "kind": r.kind.value,
+                    "name": mask_name(r.key), "action": "defer"} for r in rows]
+        say_json(ctx, {"schema": 1, "state": "preview", "changes": changes, "blockers": []})
+        return OK
+    for finding in look.findings:
+        say(ctx, f"Defer: {preview.title(finding.record)}")
+    say(ctx, "Only session notices change, until either side changes. Status stays visible.")
+    if args.preview or not ctx.is_interactive or not confirm(ctx, "Record these deferrals?"):
+        say(ctx, NOTHING_WRITTEN)
+        return OK
+
+    def check():
+        if selected(_look(args, ctx)) != rows:
+            raise PlanError("The selected differences changed. Preview again.")
+
+    op_id = apply_plan(ctx.env, Plan(), label="resolve", defer=rows, check_source=check)
+    if op_id:
+        say(ctx, f"applied operation {op_id}")
+        say(ctx, f"To reverse it, run `{undo_command(ctx.env)}`.")
+    else:
+        say(ctx, "Already deferred.")
+    return OK
 
 
 def _stop_for(ctx: CommandContext, exc: Exception) -> _Stop:

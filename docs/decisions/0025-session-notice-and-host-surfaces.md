@@ -1,13 +1,12 @@
 # 0025: Session-start drift notice and host surfaces
 
-Status: Accepted
+Status: Accepted. [0044](0044-terminal-first.md) records the Terminal-first decision.
 
 This adds a hidden command to the commands of [0018](0018-commands-sync-status-undo.md) and a first
 hook kind to the adapter interface of [0009](0009-adapter-interface-v1.md). It uses the records of
 [0024](0024-drift-model-and-status.md), the ledger deltas of [0027](0027-engine-v1-1.md) and the
-`drift_warning` key of [0028](0028-source-schema-disable-and-shared-skills.md). It is implemented by
-#19. Nothing here is implemented yet, and #19 stays held for all four tools until the maintainer
-decides, after #18 and before any #19 code.
+`drift_warning` key of [0028](0028-source-schema-disable-and-shared-skills.md).
+Implementation is tracked in #19 (Terminal) and #47 (Desktop).
 
 ## Context
 
@@ -107,22 +106,13 @@ maintainer's explicit acceptance before that surface ships.
 
 ## Open
 
-- **Claude Desktop channel.** `SessionStart` runs but its message is hidden. `UserPromptSubmit` is an
-  unproven candidate, neither accepted nor rejected. At the #19 decision point: first check whether
-  the current Claude Desktop shows the `SessionStart` message; if not, run the live spike listed in
-  #19; the maintainer then accepts a channel or formally defers M5.
+- **Claude Desktop channel.** Track visible startup and resume messages in #47.
 - **Host caps per surface.** The cap and the timeout unit are host-specific. A cold p95 of about
   20.1 s was measured in a test VM, against the 1 s target; the warm p95 was 184 ms in the VM and
   349 ms on the first host. How much of a cold start happens before Python starts is not verified.
-- **Release rule.** #14 requires Terminal and Desktop for all four tools. Shipping on Terminal first
-  needs a maintainer decision and a guard for settings that Claude Desktop shares with the CLI.
 - **Not verified:** OpenCode Desktop 2.6.7 subagent silence, empty output, timeout, baked arguments
   and shell inheritance; the cause of a lost first notice in Codex Desktop; hooks with Smart App
   Control On outside Claude.
-- **Hold.** #19 stays held for all four tools until the decision above. This ADR does not change
-  that hold. Formal deferral and closure of #20 require reproducible host-limitation evidence in
-  the host-surface report, explicit maintainer approval, and a standalone follow-up for #19 linking
-  this ADR.
 
 ## Limits
 

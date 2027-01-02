@@ -784,6 +784,26 @@ class CodexAdapter(ToolAdapter):
 
     # -- discovery ---------------------------------------------------------------------------
 
+    override_env_names = (CONFIG_HOME_ENV,)
+
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import plan
+
+        return plan(
+            self, env, scope, desired, owned, codex_home(env) / "hooks.json",
+            hint=" (review hook trust in the CLI)",
+        )
+
+    def session_context(self, event, environ):
+        return (
+            event.get("hook_event_name") == "SessionStart"
+            and event.get("source") in ("startup", "resume")
+            and "agent_id" not in event
+        )
+
+    def render_notice(self, message):
+        return json.dumps({"systemMessage": message})
+
     def detect(self, env: Env) -> Detection:
         root = codex_home(env)
         found = find_binary(env, BINARY)

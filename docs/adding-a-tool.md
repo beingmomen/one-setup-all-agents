@@ -32,6 +32,15 @@ Every adapter inherits from `ToolAdapter` (in `src/one_setup_all_agents/adapters
 - `label`: A human-readable display name (e.g. `"Demo Tool"`).
 - `capabilities`: A `frozenset[Kind]` listing the configuration kinds this tool can express (`Kind.INSTRUCTIONS`, `Kind.MCP`, `Kind.SKILLS`).
 
+### Optional Terminal notice methods
+
+The defaults stay silent. See [ADR 0044](decisions/0044-terminal-first.md).
+Implementing these methods does not enable hook installation.
+
+- `override_env_names` lists allowed directory overrides. Never include credentials.
+- `session_context(event, environ)` checks the host event after the launcher has verified an interactive root Terminal session. Reject unknown sources, forks and child events.
+- `render_notice(message)` encodes one ASCII line for display to the user. Keep it out of model context.
+
 ### Discovery Methods
 
 - `detect(env)`: Abstract method. Checks whether the tool is installed in `env` and returns a `Detection` object containing installation status, configuration directory roots, and any detection warnings. It is strictly read-only and never spawns processes.
