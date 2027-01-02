@@ -11,10 +11,26 @@ permissions:
   contents: read
 
 jobs:
-  claude-windows:
-    name: Claude Code project storage on Windows
+  windows:
+    name: ${{ matrix.check }} on Windows
     runs-on: windows-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Claude Code project storage
+            tool: claude
+            package: "@anthropic-ai/claude-code-win32-x64@2.1.358"
+            executable: claude.exe
+          - check: Codex project trust and discovery
+            tool: codex
+            package: "@openai/codex@0.172.0-alpha.2-win32-x64"
+            executable: codex.exe
+          - check: OpenCode project discovery
+            tool: opencode
+            package: "opencode-windows-x64@1.19.6"
+            executable: opencode.exe
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,19 +41,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Probe a pinned Claude Code CLI
+      - name: Probe a pinned CLI in a disposable checkout
         shell: pwsh
+        env:
+          PROBE_TOOL: ${{ matrix.tool }}
+          PROBE_PACKAGE: ${{ matrix.package }}
+          PROBE_EXECUTABLE: ${{ matrix.executable }}
         run: |
           $probeTools = Join-Path $env:RUNNER_TEMP "project-scope-tools"
-          npm install --prefix $probeTools --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code-win32-x64@2.1.358
+          npm install --prefix $probeTools --ignore-scripts --no-audit --no-fund $env:PROBE_PACKAGE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $probePackage = Join-Path $probeTools "node_modules/@anthropic-ai/claude-code-win32-x64"
-          $probeBinary = @(Get-ChildItem -Path $probePackage -Recurse -File -Filter "claude.exe")
-          if ($probeBinary.Count -ne 1) { throw "Expected one packaged Claude Code binary" }
-          $probeOutput = python docs/verification/project_scope_probe.py --claude "$($probeBinary[0].FullName)" --scratch-dir $env:RUNNER_TEMP
+          $probePackage = Join-Path $probeTools "node_modules"
+          $probeBinary = @(Get-ChildItem -Path $probePackage -Recurse -File -Filter $env:PROBE_EXECUTABLE)
+          if ($probeBinary.Count -ne 1) { throw "Expected one matching packaged CLI binary" }
+          $probeArgument = "--$($env:PROBE_TOOL)"
+          $probeOutput = python docs/verification/project_scope_probe.py $probeArgument "$($probeBinary[0].FullName)" --scratch-dir $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $probeOutput
-          $observation = ($probeOutput -join "`n" | ConvertFrom-Json).claude
-          $evidence = $observation | Select-Object version,fixture_alias,discovery,storage_keys,worktree_storage,after_remove,after_inverse,other_project_preserved,checkout_changes,linked_checkout_changes,key_spellings,trust_fields
+          $report = $probeOutput -join "`n" | ConvertFrom-Json -AsHashtable
+          $evidence = $report[$env:PROBE_TOOL]
+          $evidence.Remove("home_changes")
+          if ($env:PROBE_TOOL -eq "codex") {
+            foreach ($case in $evidence.discovery.Values) { $case.Remove("home_changes") }
+          }
           $summary = $evidence | ConvertTo-Json -Depth 10 -Compress
           Write-Host "::notice title=Windows project scope evidence::$summary"
