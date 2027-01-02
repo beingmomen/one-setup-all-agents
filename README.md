@@ -270,6 +270,8 @@ CI runs the tests on Windows, Linux and macOS.
   python -m one_setup_all_agents init --dry-run
   ```
 
+  `uvx` ran with Smart App Control set to On in the [Windows verification run](docs/verification/host-surfaces.md#smart-app-control-enforcement-2026-12-23), using both a local wheel and PyPI. Smart App Control decisions can vary by machine. If Windows blocks the launcher, use the Python module command above.
+
 - **Antigravity HTTP headers:** Antigravity does not support environment-variable expansion in HTTP headers; remote MCP servers requiring authorization headers are flagged as unsupported and skipped.
 - **Windows Junctions:** Antigravity does not follow directory junctions; skills are referenced by direct directory paths in `skills.json`.
 - **Codex Overrides:** If a non-empty `AGENTS.override.md` is present in Codex config, `all-agents` flags a conflict rather than silently writing inactive instructions.
