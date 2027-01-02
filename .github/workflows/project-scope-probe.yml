@@ -34,5 +34,34 @@ jobs:
           $probePackage = Join-Path $probeTools "node_modules/@anthropic-ai/claude-code-win32-x64"
           $probeBinary = @(Get-ChildItem -Path $probePackage -Recurse -File -Filter "claude.exe")
           if ($probeBinary.Count -ne 1) { throw "Expected one packaged Claude Code binary" }
-          python docs/verification/project_scope_probe.py --claude $probeBinary[0].FullName --scratch-dir $env:RUNNER_TEMP
+          $probeOutput = python docs/verification/project_scope_probe.py --claude "$($probeBinary[0].FullName)" --scratch-dir $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probeOutput
+          $observation = ($probeOutput -join "`n" | ConvertFrom-Json).claude
+          $evidence = $observation | Select-Object version,fixture_alias,discovery,storage_keys,worktree_storage,after_remove,after_inverse,other_project_preserved,checkout_changes,linked_checkout_changes,key_spellings,trust_fields
+          $summary = $evidence | ConvertTo-Json -Depth 10 -Compress
+          Write-Host "::notice title=Windows project scope evidence::$summary"
+  guard-report:
+    name: Report verification file matches
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Annotate the existing personal-data guard results
+        env:
+          PERSONAL_PATTERNS: ${{ secrets.PERSONAL_PATTERNS }}
+        run: |
+          if [ -z "$PERSONAL_PATTERNS" ]; then exit 0; fi
+          report_file="$RUNNER_TEMP/verification-data-guard.txt"
+          guard_code=0
+          python3 scripts/check_personal_data.py >"$report_file" 2>&1 || guard_code=$?
+          while IFS= read -r line
+          do
+            if [[ "$line" =~ ^([A-Za-z0-9_./-]+):([0-9]+):\ matches\ pattern\ \#([0-9]+)$ ]]
+            then
+              printf '::error file=%s,line=%s::Personal-data guard matched pattern #%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+            fi
+          done < "$report_file"
+          exit "$guard_code"
