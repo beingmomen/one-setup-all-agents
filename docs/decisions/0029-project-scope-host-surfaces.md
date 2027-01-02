@@ -17,6 +17,7 @@ Status: Proposed
 
 ## Open verification
 
-The current results cover Linux CLI runs and the Windows Claude Code storage probe. The
-Antigravity workspace checks in the report are still open. Each unverified surface remains
-disabled until its prerequisite is verified.
+The current results cover Linux CLI runs, Windows Codex instruction and MCP discovery, Windows
+Claude Code MCP storage, and Windows OpenCode MCP discovery. The Antigravity workspace checks
+in the report are still open. Each unverified surface remains disabled until its prerequisite
+is verified.

@@ -21,6 +21,13 @@ Replaying the inverse add from the child restored the local override. An edit us
 was visible from both the root and the child. This replay exercises the native commands. The
 `all-agents` project scope is still under development.
 
+For Codex and OpenCode on Linux, a fixture edit changed the command returned for the project
+server from a child directory. Removing the project server revealed the same-named global server
+and kept a separate project-only member. Restoring the project file's bytes from a different
+checkout brought back the original override. A discovery repeat kept the project file
+byte-identical after its first read. In the OpenCode JSONC fixture, the comment survived the
+first read that added `$schema`.
+
 The Claude linked-worktree result is important for the adapter contract. Distinct Git worktrees
 can share a native MCP slot even when the project engine gives each worktree its own state.
 Project-local MCP must account for collisions at that native slot before it writes there.
@@ -28,7 +35,7 @@ Project-local MCP must account for collisions at that native slot before it writ
 The OpenCode result means a native discovery command can itself write a team checkout. The
 product must account for that side effect when selecting a read path.
 
-## Windows Claude Code CLI run
+## Windows CLI runs
 
 The [Windows runner](https://github.com/beingmomen/one-setup-all-agents/actions/runs/53297646483/job/165056083262)
 repeated the storage probe with Claude Code 2.1.358. A directory junction and a linked Git
@@ -37,6 +44,20 @@ uppercase drive letter. Invoking the CLI with the alternate drive-letter case fo
 local entry. Neither checkout changed across mutation and replay. The unrelated project's trust
 value and data remained intact. As on Linux, the CLI materialized a false trust flag for the
 primary checkout.
+
+The [Codex runner](https://github.com/beingmomen/one-setup-all-agents/actions/runs/53299841719/job/165062977375)
+repeated the Linux trust and instruction probe with Codex 0.172.0-alpha.2. The trusted and
+untrusted results matched Linux at the root and in a child directory, including same-name MCP
+precedence, the nonempty override file, and the byte limit. The checkout and the supplied trust
+config stayed byte-identical.
+
+The [OpenCode runner](https://github.com/beingmomen/one-setup-all-agents/actions/runs/53299841719/job/165062977243)
+repeated MCP discovery with OpenCode 1.19.6. Both file extensions and both native layouts
+resolved from the root and a child directory. The project won a same-name collision with
+the global member, both files retained their native MCP layout, and `opencode.jsonc` won the
+collision when both project files existed. Discovery added `$schema` in each project file
+tested. The Windows run covered MCP config discovery. The dummy-model instruction capture
+was run on Linux.
 
 ## Reproduce these checks
 
