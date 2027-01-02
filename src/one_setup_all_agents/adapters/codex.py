@@ -674,14 +674,13 @@ def _skill_settings(doc: dict) -> list[dict]:
 
 
 def _skill_setting(
-    settings: Sequence[dict], path: Path, source: Path | None = None
+    settings: Sequence[dict], path: Path, planned_target: Path | None = None
 ) -> dict | None:
     """Codex recognizes the link, its target, and aliases of its containing folder."""
     if not settings:
         return None
     key = entry_key(path.parent)
-    # Before a link exists, check the target too. After a copy fallback, use the actual path.
-    new_target = source / path.name if source is not None and not path.is_file() else None
+    effective = path if planned_target is None else planned_target / path.name
     matches = []
     for row in settings:
         other = Path(row["path"])
@@ -694,9 +693,7 @@ def _skill_setting(
                 )
             continue
         try:
-            same = entry_key(other.parent) == key or same_target(other, path)
-            if not same and new_target is not None:
-                same = same_target(other, new_target)
+            same = entry_key(other.parent) == key or same_target(other, effective)
         except ValueError:
             raise ConfigUnreadable("a skill setting has an invalid path") from None
         if same:
@@ -1098,13 +1095,13 @@ class CodexAdapter(ToolAdapter):
 
     def plan_skill_switches(
         self, env: Env, scope: Scope, disabled: Sequence[SkillRef], active: Sequence[SkillRef],
-        owned: Owned,
+        owned: Owned, *, planned_targets: Mapping[str, Path],
     ) -> list[Op]:
         if scope is not Scope.GLOBAL:
             return []
-        off = {skill.name: skill.path for skill in disabled}
-        on = {skill.name: skill.path for skill in active}
-        keys = sorted(off.keys() | on.keys() | owned)
+        off = {skill.name for skill in disabled}
+        on = {skill.name for skill in active}
+        keys = sorted(off | on | owned)
         if not keys:
             return []
         paths = self.paths(env, scope)
@@ -1123,7 +1120,7 @@ class CodexAdapter(ToolAdapter):
         for key in keys:
             file = paths.skills_dir / key / "SKILL.md"
             try:
-                row = _skill_setting(settings, file, off.get(key, on.get(key)))
+                row = _skill_setting(settings, file, planned_targets.get(key))
             except ConfigUnreadable as exc:
                 ops.append(conflict(key, str(exc)))
                 continue

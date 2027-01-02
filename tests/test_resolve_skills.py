@@ -11,11 +11,13 @@ import shutil
 import string
 import tomllib
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import _bootstrap  # noqa: F401  (adds src/ to sys.path)
 from adapter_contract import snapshot
+from one_setup_all_agents import config_source
 from one_setup_all_agents.commands import resolve as command
 from one_setup_all_agents.config_source import SOURCE_CONFIG_NAME, load_source
 from one_setup_all_agents.context import CommandContext
@@ -211,6 +213,49 @@ class SharedSkillTests(SkillCase):
         self.assertEqual(path.read_text("utf-8"), setting)
         self.assertNotIn(("codex", "skill_switches", "demo"), self.ledger()[0])
         self.assertTrue(fsops.same_target(self.entry("opencode"), self.shared_skill()))
+
+    def test_a_retargeted_link_uses_the_setting_for_its_new_target(self):
+        for setting_names_new_target in (True, False):
+            with self.subTest(setting_names_new_target=setting_names_new_target):
+                self.setUp()
+                self.source(text=None, skills=("demo",))
+                self.sync()
+                self.exclude("codex")
+                new = self.elsewhere()
+                old = self.shared_skill()
+                foreign_target = new if setting_names_new_target else old
+                user_setting = {"path": str(foreign_target / "SKILL.md"), "enabled": False}
+                path = self.paths("codex").mcp
+                foreign = (
+                    "[[skills.config]]\n"
+                    f"path = {json.dumps(user_setting['path'])}\nenabled = false # user-owned\n"
+                )
+                path.write_text(foreign, "utf-8")
+                original = config_source.desired_for
+
+                def redirect(source, tool):
+                    state = original(source, tool)
+                    return replace(
+                        state,
+                        skills=tuple(replace(skill, path=new) for skill in state.skills),
+                        skill_exclusions=tuple(
+                            replace(skill, path=new) for skill in state.skill_exclusions
+                        ),
+                    )
+
+                with mock.patch.object(config_source, "desired_for", redirect):
+                    self.sync()
+                    self.assertIsNone(self.row("codex"))
+                self.assertTrue(fsops.same_target(self.entry("opencode"), new))
+                if setting_names_new_target:
+                    self.assertEqual(path.read_text("utf-8"), foreign)
+                else:
+                    self.assertIn(user_setting, self.skill_settings())
+                    managed = {"path": str(self.entry("codex") / "SKILL.md"), "enabled": False}
+                    self.assertIn(managed, self.skill_settings())
+                self.undo()
+                self.assertEqual(path.read_text("utf-8"), foreign)
+                self.assertTrue(fsops.same_target(self.entry("opencode"), old))
 
     def test_group_exclusion_preview_apply_and_undo_through_an_alias(self):
         alias = self.env.home / "other" / "skills"

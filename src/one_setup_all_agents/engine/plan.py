@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import shlex
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .._core.mask import (
@@ -74,6 +74,7 @@ class DesiredState:
     mcp_disabled_here: frozenset[str] = frozenset()
     skill_exclusions: Sequence[SkillRef] = ()
     skill_switches: Sequence[SkillRef] = ()
+    skill_switch_targets: Mapping[str, Path] = field(default_factory=dict)
 
     def items(self, kind: Kind) -> dict[str, ItemValue]:
         """The wanted value of every item of a core kind, by key. Empty for an unmanaged kind."""
@@ -169,7 +170,8 @@ def _plan_kind(
         return adapter.plan_skills(env, scope, desired.skills, owned)
     if kind is Kind.SKILL_SWITCHES:
         return adapter.plan_skill_switches(
-            env, scope, desired.skill_switches, desired.skills or (), owned
+            env, scope, desired.skill_switches, desired.skills or (), owned,
+            planned_targets=desired.skill_switch_targets,
         )
     method = {
         Kind.HOOKS: (adapter.plan_hooks, desired.hooks),
@@ -538,6 +540,14 @@ def build_plan(
             state, guarded, conflicts = _guard_skill_switches(
                 adapter.id, state, shared, readers, written, physical
             )
+            planned_targets = {
+                want.ref.key: target
+                for want in adapter.wanted_links(
+                    env, scope, (*state.skills, *state.skill_switches)
+                )
+                if (target := written.get(fsops.entry_key(want.link, known))) is not None
+            }
+            state = replace(state, skill_switch_targets=planned_targets)
             switches.update(
                 (ItemRef(adapter.id, kind, key), skill)
                 for key, skill in state.items(kind).items()
