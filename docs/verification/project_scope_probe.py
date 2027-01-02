@@ -152,7 +152,7 @@ def claudecode_probe(fixture: Fixture, binary: str) -> dict:
         "-c",
         "user.name=Fixture",
         "-c",
-        "user.email=fixture@example.invalid",
+        "user.email=fixture",
         "commit",
         "--quiet",
         "--allow-empty",

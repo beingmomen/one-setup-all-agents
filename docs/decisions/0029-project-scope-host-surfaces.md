@@ -17,6 +17,6 @@ Status: Proposed
 
 ## Open verification
 
-The current results cover Linux CLI runs. The Windows Claude keying and Antigravity workspace
-checks in the report are still open. The adapter contract for each unverified surface remains
+The current results cover Linux CLI runs and the Windows Claude Code storage probe. The
+Antigravity workspace checks in the report are still open. Each unverified surface remains
 disabled until its prerequisite is verified.

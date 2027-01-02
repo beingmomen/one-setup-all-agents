@@ -28,6 +28,16 @@ Project-local MCP must account for collisions at that native slot before it writ
 The OpenCode result means a native discovery command can itself write a team checkout. The
 product must account for that side effect when selecting a read path.
 
+## Windows Claude Code CLI run
+
+The [Windows runner](https://github.com/beingmomen/one-setup-all-agents/actions/runs/53297646483/job/165056083262)
+repeated the storage probe with Claude Code 2.1.358. A directory junction and a linked Git
+worktree both used the primary checkout slot. The native key used forward slashes and an
+uppercase drive letter. Invoking the CLI with the alternate drive-letter case found the same
+local entry. Neither checkout changed across mutation and replay. The unrelated project's trust
+value and data remained intact. As on Linux, the CLI materialized a false trust flag for the
+primary checkout.
+
 ## Reproduce these checks
 
 Pass explicit paths to installed CLI binaries when testing pinned releases. The probes create and
@@ -41,9 +51,6 @@ python docs/verification/project_scope_instruction_probe.py --claude claude --op
 
 ## Checks still open
 
-- **Windows Claude Code:** the Project scope probe workflow captures native key spelling and
-  checks alternate drive-letter case, junctions, linked worktrees and trust state in temporary
-  repositories. Record its observed results here once the run completes.
 - **Antigravity:** probe instructions in `.agents/rules/`, `.agent/rules/`, and `AGENTS.md`.
   Record activation and size limits and check App, CLI and IDE discovery. Verify whether a
   workspace MCP store exists before making a claim about native project MCP.
@@ -51,3 +58,25 @@ python docs/verification/project_scope_instruction_probe.py --claude claude --op
   by default. Results above apply to the tested Linux CLI releases.
 - **Product integration:** run add, read, edit, remove, an empty repeat plan and undo through the
   project CLI after it exists. The M0 probes characterize native storage and replay behavior.
+
+## Antigravity desktop fixture
+
+Run `python docs/verification/antigravity_project_fixture.py antigravity-fixtures` from a
+directory where the fixture path is new. On Windows, `py -3` can serve as the Python command.
+The script creates separate disposable Git repositories and prints the prompt to use. It leaves
+existing repositories and Antigravity settings alone.
+
+1. Open `control` in the installed App, IDE or CLI and start a fresh session. Send the printed
+   prompt. Record a reply of `NONE` and look for any file-read action in the transcript.
+2. Repeat in `root-instructions`, `workspace-rules`, and `legacy-rules`. Use a fresh session
+   each time. Compare the plain workspace rule with `always-on-rules`. Record whether the tool
+   recognizes the candidate `always_on` front matter or offers another activation format.
+3. If the workspace rule is discoverable, repeat in `long-rule`. The first marker is near the
+   beginning and the last marker is after more than 24,000 bytes. Treat a missing marker as
+   inconclusive if the session read files on demand or the rule never activated.
+4. On each surface, check whether the MCP controls explicitly offer a workspace store. Record
+   the label or path category shown. Existing global MCP configuration can stay in place
+   without any changes.
+
+Record the OS, Antigravity version, surface, project trust state, fixture name, reply and any
+checkout changes. Share the fixture observations and omit personal paths or account details.
