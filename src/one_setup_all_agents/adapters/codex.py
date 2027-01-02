@@ -93,7 +93,7 @@ from typing import ClassVar
 
 from .._core import toml_edit
 from .._core.mask import env_value_looks_secret, looks_like_credential, mask_name
-from ..engine.fsops import entry_key, same_target
+from ..engine.fsops import entry_key, resolved, same_target
 from ..model import (
     INSTRUCTIONS_KEY,
     UNKNOWN,
@@ -1095,7 +1095,7 @@ class CodexAdapter(ToolAdapter):
 
     def plan_skill_switches(
         self, env: Env, scope: Scope, disabled: Sequence[SkillRef], active: Sequence[SkillRef],
-        owned: Owned, *, planned_targets: Mapping[str, Path],
+        owned: Owned, *, planned_targets: Mapping[str, Path], visibility: Mapping[str, bool],
     ) -> list[Op]:
         if scope is not Scope.GLOBAL:
             return []
@@ -1116,21 +1116,42 @@ class CodexAdapter(ToolAdapter):
             reason = "the skill settings in config.toml cannot be read"
             return [conflict(key, reason) for key in keys]
         adds, removes = {}, {}
+        added_targets: set[str] = set()
+        still_disabled: dict[str, str] = {}
+        intended: dict[str, set[bool]] = {}
+        destinations = {
+            key: resolved((planned_targets.get(key) or paths.skills_dir / key) / "SKILL.md")
+            for key in {*keys, *visibility}
+        }
+        for key, enabled in visibility.items():
+            intended.setdefault(destinations[key], set()).add(enabled)
         ops: list[Op] = []
         for key in keys:
             file = paths.skills_dir / key / "SKILL.md"
+            destination = destinations[key]
+            states = intended.get(destination, set())
             try:
                 row = _skill_setting(settings, file, planned_targets.get(key))
             except ConfigUnreadable as exc:
                 ops.append(conflict(key, str(exc)))
                 continue
             if key in off:
-                if row is None:
+                if True in states:
+                    ops.append(conflict(
+                        key, "another skill kept active in Codex resolves to the same SKILL.md"
+                    ))
+                elif row is None and destination not in added_targets:
                     adds[key] = str(file)
-                elif row["enabled"]:
+                    added_targets.add(destination)
+                elif row is not None and row["enabled"]:
                     ops.append(conflict(key, "a skill setting in config.toml keeps it enabled"))
             elif row is not None and not row["enabled"]:
-                if key in owned:
+                if False in states:
+                    if key in on:
+                        ops.append(conflict(
+                            key, "another skill excluded from Codex resolves to the same SKILL.md"
+                        ))
+                elif key in owned:
                     # Confirm the marked table can be isolated before batching it with any others.
                     spec = _SkillEdit((), (row["path"],))
                     try:
@@ -1140,9 +1161,12 @@ class CodexAdapter(ToolAdapter):
                     else:
                         removes[key] = row["path"]
                 elif key in on:
-                    ops.append(conflict(key, "a skill setting in config.toml keeps it disabled"))
+                    still_disabled[key] = row["path"]
             elif row is not None and key in owned:
                 ops.append(conflict(key, "the managed skill setting changed; left alone"))
+        for key, path in still_disabled.items():
+            if path not in removes.values():
+                ops.append(conflict(key, "a skill setting in config.toml keeps it disabled"))
         if not (adds or removes):
             return ops
         spec = _SkillEdit(tuple(adds.values()), tuple(removes.values()))

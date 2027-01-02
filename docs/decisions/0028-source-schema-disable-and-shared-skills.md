@@ -98,7 +98,9 @@ behaviour (the hook that `sync` installs) is defined in
 
 - The Codex switch was verified on Windows with Codex 0.174.0. On Linux, the Codex 0.172.0-alpha.2
   app server listed an isolated symlinked skill as enabled, then as disabled when its
-  `[[skills.config]]` setting named the linked `SKILL.md`. Other versions and platforms have not
-  been checked.
+  `[[skills.config]]` setting named the linked `SKILL.md`. Two entries pointing to the same
+  `SKILL.md` appeared as one skill, and disabling one alias disabled that skill. All-agents
+  reports a conflict if the aliases request different settings. Other versions and platforms
+  have not been checked.
 - A per-tool disable on Claude Code is not possible; the only per-tool choices there are "active"
   and "not in `tools`".

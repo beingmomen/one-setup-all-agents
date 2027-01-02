@@ -75,6 +75,7 @@ class DesiredState:
     skill_exclusions: Sequence[SkillRef] = ()
     skill_switches: Sequence[SkillRef] = ()
     skill_switch_targets: Mapping[str, Path] = field(default_factory=dict)
+    skill_visibility: Mapping[str, bool] = field(default_factory=dict)
 
     def items(self, kind: Kind) -> dict[str, ItemValue]:
         """The wanted value of every item of a core kind, by key. Empty for an unmanaged kind."""
@@ -172,6 +173,7 @@ def _plan_kind(
         return adapter.plan_skill_switches(
             env, scope, desired.skill_switches, desired.skills or (), owned,
             planned_targets=desired.skill_switch_targets,
+            visibility=desired.skill_visibility,
         )
     method = {
         Kind.HOOKS: (adapter.plan_hooks, desired.hooks),
@@ -526,6 +528,9 @@ def build_plan(
             places.update(shared)
             if not adapter.skill_disable_supported:
                 continue
+            candidates = (*state.skills, *state.skill_switches)
+            visibility = {skill.name: True for skill in state.skills}
+            visibility.update((skill.name, False) for skill in state.skill_switches)
             kind = Kind.SKILL_SWITCHES
             owned = frozenset(key for *of, key in ledger if of == [adapter.id, kind.value])
             if skill_keys is not None:
@@ -542,12 +547,12 @@ def build_plan(
             )
             planned_targets = {
                 want.ref.key: target
-                for want in adapter.wanted_links(
-                    env, scope, (*state.skills, *state.skill_switches)
-                )
+                for want in adapter.wanted_links(env, scope, candidates)
                 if (target := written.get(fsops.entry_key(want.link, known))) is not None
             }
-            state = replace(state, skill_switch_targets=planned_targets)
+            state = replace(
+                state, skill_switch_targets=planned_targets, skill_visibility=visibility
+            )
             switches.update(
                 (ItemRef(adapter.id, kind, key), skill)
                 for key, skill in state.items(kind).items()

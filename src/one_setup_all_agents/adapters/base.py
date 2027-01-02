@@ -283,9 +283,9 @@ class ToolAdapter(ABC):
 
     def plan_skill_switches(
         self, env: Env, scope: Scope, disabled: Sequence[SkillRef], active: Sequence[SkillRef],
-        owned: Owned, *, planned_targets: Mapping[str, Path],
+        owned: Owned, *, planned_targets: Mapping[str, Path], visibility: Mapping[str, bool],
     ) -> list[Op]:
-        """Native settings for skills. `planned_targets` names the links this run will write."""
+        """Plan native settings. `visibility` includes linked skills outside the write scope."""
         return []
 
     def wanted_links(self, env: Env, scope: Scope, desired: Sequence[SkillRef]) -> list[WantedLink]:

@@ -257,6 +257,32 @@ class SharedSkillTests(SkillCase):
                 self.assertEqual(path.read_text("utf-8"), foreign)
                 self.assertTrue(fsops.same_target(self.entry("opencode"), old))
 
+    def shared_alias(self, excluded: list[str]) -> None:
+        self.source(
+            text=None, skills=("demo",), exclude={"codex": excluded}, off=("claude", "agy")
+        )
+        self.link(self.shared_skill("alias"), self.shared_skill())
+
+    def test_a_switch_does_not_disable_an_active_alias_of_the_same_file(self):
+        self.shared_alias(["alias"])
+        self.sync(expect=3)
+        self.assertEqual(self.skill_settings(), [])
+        row = self.row("codex", "alias")
+        self.assertIn("another skill kept active in Codex resolves to the same SKILL.md",
+                      row["blockers"])
+        self.assertTrue(fsops.same_target(self.entry("codex"), self.entry("opencode", "alias")))
+
+    def test_two_aliases_share_one_switch_and_can_be_reenabled_together(self):
+        self.shared_alias(["alias", "demo"])
+        self.sync()
+        self.assertEqual(len(self.skill_settings()), 1)
+        current = self.files(), self.ledger()
+        self.sync()
+        self.assertEqual((self.files(), self.ledger()), current)
+        self.shared_alias([])
+        self.sync()
+        self.assertEqual(self.skill_settings(), [])
+
     def test_group_exclusion_preview_apply_and_undo_through_an_alias(self):
         alias = self.env.home / "other" / "skills"
         folder = self.folder("codex")
