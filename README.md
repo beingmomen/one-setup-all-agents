@@ -215,6 +215,34 @@ To keep an MCP server or a skill in one tool only, give it a name there that the
 
 The same happens after an upgrade from 0.1.2 to an item that already differed from the shared config, because nothing says which side changed. To avoid it, run `all-agents sync` before you upgrade.
 
+## Terminal notices (in development)
+
+Automatic installation is disabled pending live checks on Windows and Linux
+([ADR 0044](docs/decisions/0044-terminal-first.md)). Until the first channel passes,
+public commands reject `drift_warning`. Leave the key out and use
+`all-agents status --details` in a terminal, including when using Desktop.
+
+You can already defer a difference. Use the tool ID and item name shown by
+`status`. Repeat `--item` to confirm several deferrals together.
+
+```sh
+all-agents resolve --tool codex --item demo --defer --preview
+all-agents resolve --tool codex --item demo --defer
+```
+
+Only an interactive confirmation records the deferral. The operation stores
+fingerprints in the ledger and leaves both configurations alone. The notice
+skips the item while both sides and their comparison method still match.
+The difference stays in `status`. Use `all-agents undo` to reverse the latest operation.
+
+Once a channel passes verification, set `drift_warning = true` in its existing
+`[tools.<id>]` table. Preview with `all-agents sync --only hooks --dry-run`
+and confirm with `all-agents sync --only hooks`. Ordinary `sync` includes hooks too.
+Use a persistent Python installation. Review the command in Codex before granting
+trust. For removal, leave the tool enabled, remove the key and sync again from
+the same installation. Edited or unowned definitions are left alone. Both
+installation and removal support `undo`.
+
 ## Config Locations
 
 Source configuration and engine state locations follow standard platform conventions (see [ADR 0002](docs/decisions/0002-config-and-state-locations.md)):

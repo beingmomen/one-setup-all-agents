@@ -85,7 +85,29 @@ class SessionTests(StatusCase):
                 env = replace(self.env, environ={"CLAUDE_CODE_ENTRYPOINT": entry})
                 self.assertFalse(_notice(self.args("claude"), self.envelope("claude"), env))
 
+    def test_native_context_before_state_reads(self):
+        from one_setup_all_agents.drift import terminal
+
+        for tool in ("codex", "claude", "agy"):
+            args = [*self.args(tool), "--native"]
+            with patch.object(terminal, "foreground", return_value=False), patch.object(
+                reader, "read_tool", side_effect=AssertionError
+            ):
+                self.assertFalse(_notice(args, EVENTS[tool], self.env))
+            with patch.object(terminal, "native_event", return_value=True):
+                self.assertTrue(_notice(args, EVENTS[tool], self.env))
+        for key in ("agent_id", "parent_id", "headless"):
+            self.assertFalse(terminal.native_event({key: True}))
+        self.assertFalse(terminal.native_event({"interactive": False}))
+
     def test_public_loader_still_rejects_unshipped_setting(self):
+        with self.assertRaises(SourceError):
+            load_source(self.env.config_dir, TOOLS)
+
+    @patch("one_setup_all_agents.config_source.VERIFIED_TERMINALS", {("codex", "linux")})
+    def test_public_loader_accepts_only_boolean_opt_in(self):
+        self.assertTrue(load_source(self.env.config_dir, TOOLS).tools["codex"].drift_warning)
+        self.config.write_text(self.config.read_text().replace("drift_warning = true", "drift_warning = 1"))
         with self.assertRaises(SourceError):
             load_source(self.env.config_dir, TOOLS)
 

@@ -343,7 +343,7 @@ class DriftTests(LedgerCase):
     def test_a_table_of_a_newer_version_stops_everything(self):
         self.apply(self.backfill())
         op = journal.load(self.state, journal.list_operations(self.state)[0]["id"])
-        op.data["tables"]["deferred"] = [self.row_of_a_later_version()]
+        op.data["tables"]["future_table"] = [self.row_of_a_later_version()]
         op.save()
         before = self.tables()
         with self.assertRaisesRegex(JournalError, "this version does not know"):

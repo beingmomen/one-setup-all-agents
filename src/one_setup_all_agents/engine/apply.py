@@ -249,7 +249,16 @@ class _Run:
                 mode = 0o600
             expected = {"state": "file", "sha256": _sha256(new), "mode": mode}
             entry["after"] = expected
-            replace_file = expected["sha256"] != current_sha
+            if op.retire_plugin:
+                if (
+                    composed or new or current_sha is None or op.claims or len(op.releases) != 1
+                    or op.releases[0].kind is not Kind.HOOKS
+                    or _triple(op.releases[0]) not in self.owned or real != op.path
+                ):
+                    raise PlanError("cannot retire an unverified plugin file")
+                expected = {"state": "absent"}
+                entry["after"] = expected
+            replace_file = expected.get("sha256") != current_sha
             if composed and not replace_file:
                 # Record this before verification so even interrupted recovery skips the file.
                 entry["effect"] = "none"
@@ -282,7 +291,12 @@ class _Run:
                     raise
             else:
                 fsops.make_dirs(real.parent)
-            if replace_file:
+            if op.retire_plugin:
+                self._check_place(op, place)
+                if _sha256(read_pinned(real)) != current_sha:
+                    raise StaleError("plugin changed during removal")
+                real.unlink()
+            elif replace_file:
                 try:
                     atomic_write(
                         real,
@@ -303,7 +317,7 @@ class _Run:
                     raise StaleError(str(exc)) from exc
                 raise
             if not backup.states_match(observed, expected):
-                if not composed:
+                if not composed and not op.retire_plugin:
                     entry["after"] = observed
                     entry["expected_after"] = expected
                 elif not replace_file and observed.get("sha256") != current_sha:
@@ -483,13 +497,14 @@ class _Run:
                     rows[_triple(ref)] = now
         return rows
 
-    def finish(self, wanted: Mapping[ItemRef, ItemValue]) -> None:
+    def finish(self, wanted: Mapping[ItemRef, ItemValue], deferred: journal.Rows) -> None:
         """Bring the ledger up to date. `wanted` is what the shared config wants of each item."""
         preflight.check_disown(self.disown, self.owned, self.observer)
         self.owned -= set(map(_triple, self.disown))
         after = {
             journal.OWNED: dict.fromkeys(self.owned, True),
             journal.BASELINE: self._baselines(wanted),
+            journal.DEFERRED: {**self.tables.get(journal.DEFERRED, {}), **deferred},
         }
         delta = journal.table_delta(self.tables, after)
         pairs = [row["item"][:2] for rows in delta.values() for row in rows]
@@ -528,6 +543,7 @@ def apply_plan(
     wanted: Callable[[], Mapping[ItemRef, ItemValue]] | None = None,
     delete_authority: Sequence[DeleteAuthority] = (),
     disown: Sequence[ItemRef] = (),
+    defer: Mapping[ItemRef, dict[str, str]] | None = None,
 ) -> str | None:
     """Execute `plan` and return the id of the journal operation that records it.
 
@@ -574,14 +590,15 @@ def apply_plan(
     if secret_refusal is not None:
         raise PlanError(secret_refusal)
 
+    deferred = {_triple(ref): value for ref, value in (defer or {}).items()}
     working_plan = replace(plan, ops=new_ops)
     ops = working_plan.work
-    if not (ops or adopt or disown):
+    if not (ops or adopt or disown or deferred):
         return None
     _validate(ops)
     working_plan = preflight.finalize(env, working_plan, for_apply=True)
     ops = working_plan.work
-    if not (ops or adopt or disown):
+    if not (ops or adopt or disown or deferred):
         return None
     runner = run_cli or default_runner(env)
     with engine_lock(env.state_dir, timeout=lock_timeout, warn=warn):
@@ -603,6 +620,12 @@ def apply_plan(
             disown=disown,
         )
         affected = _ledger_only(ops, adopt, disown)
+        if deferred:
+            if ops or adopt or disown or check_source is None:
+                raise PlanError("deferral requires a separate, checked ledger operation")
+            if all(tables.get(journal.DEFERRED, {}).get(k) == v for k, v in deferred.items()):
+                return None
+            affected = [(tool, kind) for tool, kind, key in deferred]
         op = journal.begin(env.state_dir, label, pinned=pinned, affected=affected)
         run = _Run(
             env,
@@ -619,7 +642,7 @@ def apply_plan(
         try:
             for item, place in zip(ops, working_plan.places, strict=True):
                 run.execute(item, place)
-            run.finish(working_plan.wanted if wanted is None else wanted())
+            run.finish(working_plan.wanted if wanted is None else wanted(), deferred)
         except BaseException as exc:
             _fail_run(env, op, runner, exc, observer)
         prune_warnings = journal.prune(env.state_dir)

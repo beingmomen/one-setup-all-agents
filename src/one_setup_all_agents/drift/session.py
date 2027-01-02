@@ -1,9 +1,7 @@
 """Read-only Terminal notice child (ADRs 0025 and 0044).
 
-The launcher supplies a bounded JSON envelope on stdin. The terminal, interactive
-and root flags must be established by the launcher, never inferred from a missing
-parent or from a single inherited environment variable. Raw host events alone
-are insufficient. No public command installs a launcher yet.
+TUI plugins supply a bounded envelope. Native hooks require terminal evidence
+in addition to a verified event and an eligible root session.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ def _message(env, adapter, ids):
     from ..model import SOURCE_SCOPE, Plan
     from ..reader import read_tool
     from .classify import state_of
+    from .defer import signature
     from .model import State
 
     host = adapter.id
@@ -46,7 +45,9 @@ def _message(env, adapter, ids):
         return ""
     if any(pair["tool"] == host for op in operations for pair in op["affected"]):
         return "all-agents: unfinished operation. Run 'all-agents status'."
-    ledger = journal.owned(env.state_dir)
+    tables = journal.read_ledger(env.state_dir)
+    ledger = tables.get(journal.OWNED, {})
+    deferred = tables.get(journal.DEFERRED, {}).get(host, {})
     try:
         source = load_source(env.config_dir, ids, _session=True)
     except SourceError:
@@ -72,7 +73,9 @@ def _message(env, adapter, ids):
             if state is State.UNREADABLE:
                 return ""
             if state is not None:
-                states.add(state)
+                saved = deferred.get(kind.value, {}).get(item.ref.key)
+                if saved is None or saved != signature(item):
+                    states.add(state)
     if not states:
         return ""
     reason = "settings only in this tool" if states == {State.LOCAL_ONLY} else "settings differ"
@@ -80,15 +83,11 @@ def _message(env, adapter, ids):
 
 
 def _notice(argv, data, env):
-    if not isinstance(data, dict) or any(
-        data.get(key) is not True for key in ("terminal", "interactive", "root")
-    ):
-        return ""
-    event = data.get("event")
-    if not isinstance(event, dict):
+    if not isinstance(data, dict):
         return ""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--host")
+    parser.add_argument("--native", action="store_true")
     parser.add_argument("--config-dir", type=Path)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--env", action="append", default=[])
@@ -97,6 +96,19 @@ def _notice(argv, data, env):
         p and p.is_absolute() for p in (args.config_dir, args.state_dir)
     ):
         return ""
+
+    if args.native:
+        from .terminal import native_event
+
+        if not native_event(data):
+            return ""
+        event = data
+    else:
+        if any(data.get(key) is not True for key in ("terminal", "interactive", "root")):
+            return ""
+        event = data.get("event")
+        if not isinstance(event, dict):
+            return ""
 
     from ..adapters import ADAPTERS, get_adapter
 

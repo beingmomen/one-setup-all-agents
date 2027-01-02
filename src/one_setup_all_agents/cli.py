@@ -87,6 +87,8 @@ def _cmd_status(args: argparse.Namespace, ctx: CommandContext) -> int:
 def _cmd_resolve(args: argparse.Namespace, ctx: CommandContext) -> int:
     from .commands import resolve
 
+    if args.defer and not args.item:
+        args.usage_error("--defer needs at least one --item")
     if args.json and not args.preview:
         args.usage_error("--json needs --preview")
     return resolve.run(args, ctx)
@@ -201,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     adv_sync.add_argument(
         "--only",
         action="append",
-        choices=["instructions", "mcp", "skills"],
+        choices=["instructions", "mcp", "skills", "hooks"],
         help="limit to this kind of config (repeatable)",
     )
     sync.set_defaults(func=_cmd_sync)
@@ -243,6 +245,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     resolve.add_argument(
         "--preview", action="store_true", help="only show what was found, write nothing"
+    )
+    resolve.add_argument(
+        "--defer", action="store_true",
+        help="silence notices for selected items until either side changes (undoable)",
     )
     adv_resolve = resolve.add_argument_group("advanced options")
     adv_resolve.add_argument(

@@ -11,7 +11,6 @@ from dataclasses import replace
 from ..engine.fsops import entry_key
 from ..model import UNKNOWN, Conflict, ItemRef, Kind, Link, Op, Plan, Transfer
 from .model import Action, Item, Recommendation, Record, State, item_id
-from .resolve import choices_for
 
 UNUSABLE_NAME = "the name of an item holds characters that cannot be processed"
 
@@ -73,6 +72,8 @@ class PlanEffects:
 
 
 def _recommend(record: Record, *, ownership: bool, unfinished: bool) -> Recommendation:
+    from .resolve import choices_for
+
     # where `sync` does not help: is there anything that a person can choose for this item?
     stuck = Recommendation.RESOLVE if choices_for(record) else Recommendation.INSPECT
     if record.blockers or record.state is State.UNREADABLE:

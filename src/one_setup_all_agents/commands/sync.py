@@ -31,6 +31,7 @@ from ..engine.preflight import AGAIN, finalize
 from ..model import Detection, Env, Kind, Plan
 from ..ui import confirm, say, warn
 from ._cli import cli_observer
+from ._launcher import with_launchers
 from ._state import is_real_run, protect_existing_state
 
 
@@ -125,7 +126,10 @@ def run(args: argparse.Namespace, ctx: CommandContext) -> int:
     consumers = [adapters_by_id[tid] for tid in active_ids]
 
     def make_plan() -> Plan:
-        plan = build_plan(ctx.env, active_adapters, desired, kinds=kinds, consumers=consumers)
+        targets = desired
+        if kinds is None or Kind.HOOKS in kinds:
+            targets = with_launchers(ctx.env, source_config, desired, active_adapters)
+        plan = build_plan(ctx.env, active_adapters, targets, kinds=kinds, consumers=consumers)
         return finalize(ctx.env, plan)
 
     try:

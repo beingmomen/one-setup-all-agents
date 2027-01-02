@@ -167,6 +167,11 @@ def source_exists(config_dir: Path) -> bool:
     return (config_dir / SOURCE_CONFIG_NAME).is_file()
 
 
+# Add a pair only after the installed launcher passes the live checks in ADR 0044.
+# The earlier channel probes did not exercise the production launcher.
+VERIFIED_TERMINALS: frozenset[tuple[str, str]] = frozenset()
+
+
 def load_source_texts(
     config_toml: str,
     valid_tool_ids: Sequence[str],
@@ -214,8 +219,9 @@ def load_source_texts(
         if not isinstance(settings, dict):
             raise SourceError(f"settings for tool at [tools] position #{pos} must be a table")
         for skey in settings:
-            # Public commands still reject this key until hook management ships.
-            if _session and skey == "drift_warning":
+            if skey == "drift_warning":
+                if not _session and not VERIFIED_TERMINALS:
+                    raise SourceError("drift_warning is pending Terminal verification")
                 if type(settings[skey]) is not bool:
                     raise SourceError("drift_warning must be a boolean")
                 continue
@@ -739,6 +745,8 @@ def render_source_config(tools: Mapping[str, ToolSettings]) -> str:
         t = tools[tid]
         lines.append(f"[tools.{tid}]")
         lines.append(f"enabled = {'true' if t.enabled else 'false'}")
+        if t.drift_warning:
+            lines.append("drift_warning = true")
         if t.skills_exclude:
             items = ", ".join(json.dumps(s) for s in t.skills_exclude)
             lines.append(f"skills_exclude = [{items}]")

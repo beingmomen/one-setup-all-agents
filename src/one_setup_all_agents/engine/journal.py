@@ -58,7 +58,8 @@ Triple = tuple[str, str, str]  # (tool, kind value, item key)
 
 OWNED, BASELINE = "owned", "baseline"
 #: The ledger tables that an operation can change.
-TABLES = (OWNED, BASELINE)
+DEFERRED = "deferred"
+TABLES = (OWNED, BASELINE, DEFERRED)
 Baseline = dict[str, str]  # {"basis": ..., "view": SHA-256 or "absent"}
 Rows = Mapping[Triple, object]  # one table by item; an item that is not in it has no value
 
@@ -229,10 +230,20 @@ def _table(ledger: dict, name: str) -> dict[Triple, object]:
 def tables(state_dir: Path) -> dict[str, dict[Triple, object]]:
     """The tables of the ledger by item, from one read."""
     ledger = read_ledger(state_dir)
-    return {name: _table(ledger, name) for name in TABLES}
+    return {
+        name: _table(ledger, name) for name in TABLES if name != DEFERRED or name in ledger
+    }
 
 
 def _store_tables(ledger: dict, rows: Mapping[str, Rows]) -> None:
+    if DEFERRED in rows:
+        deferred = {}
+        for (tool, kind, key), value in sorted(rows[DEFERRED].items()):
+            deferred.setdefault(tool, {}).setdefault(kind, {})[key] = value
+        if deferred:
+            ledger[DEFERRED] = deferred
+        else:
+            ledger.pop(DEFERRED, None)
     ledger[OWNED] = _owned_table(rows[OWNED])
     baseline: dict[str, dict[str, dict[str, object]]] = {}
     for tool, kind, key in sorted(rows[BASELINE].keys() & rows[OWNED].keys()):  # owned items only
@@ -262,7 +273,7 @@ def table_delta(before: Mapping[str, Rows], after: Mapping[str, Rows]) -> dict[s
     """The rows that differ, as an operation records them: `{table: [{item, before, after}]}`."""
     delta = {}
     for name in TABLES:
-        old, new = before[name], after[name]
+        old, new = before.get(name, {}), after.get(name, {})
         rows = [
             {"item": list(item), "before": old.get(item), "after": new.get(item)}
             for item in sorted(old.keys() | new.keys())
@@ -325,6 +336,7 @@ def drifted_rows(state_dir: Path, data: dict) -> list[Triple]:
     if not rows:
         return []
     now = tables(state_dir)
+    now.setdefault(DEFERRED, {})
     done = [item for name, item, _before, after in rows if now[name].get(item) != after]
     undone = [item for name, item, before, _after in rows if now[name].get(item) != before]
     if not done or not undone:

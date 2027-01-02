@@ -786,6 +786,14 @@ class CodexAdapter(ToolAdapter):
 
     override_env_names = (CONFIG_HOME_ENV,)
 
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import plan
+
+        return plan(
+            self, env, scope, desired, owned, codex_home(env) / "hooks.json",
+            hint=" (review hook trust in the CLI)",
+        )
+
     def session_context(self, event, environ):
         return (
             event.get("hook_event_name") == "SessionStart"

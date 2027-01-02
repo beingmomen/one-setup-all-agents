@@ -746,6 +746,13 @@ class AntigravityAdapter(ToolAdapter):
 
     # -- discovery ---------------------------------------------------------------------------
 
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import plan
+
+        return plan(
+            self, env, scope, desired, owned, config_dir(env) / "hooks.json", namespace=True,
+        )
+
     def session_context(self, event, environ):
         root = event.get("rootConversationId")
         return isinstance(root, str) and bool(root.strip()) and root == event.get("conversationId")

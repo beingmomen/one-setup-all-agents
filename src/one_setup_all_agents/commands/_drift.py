@@ -11,12 +11,12 @@ import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .._core.named import Apart
 from ..adapters.base import ToolAdapter
 from ..config_source import SourceConfig, ToolSettings
 from ..detect import mask_home
-from ..drift import report
 from ..drift.classify import classify, classify_kind, conflict_ref, kind_record
 from ..drift.model import Item, Record, State
 from ..engine import baseline, fsops
@@ -37,6 +37,9 @@ from ..model import (
     Transfer,
 )
 from ..reader import ToolReading
+
+if TYPE_CHECKING:
+    from ..drift import report
 
 KINDS = (Kind.INSTRUCTIONS, Kind.MCP, Kind.SKILLS)
 
@@ -247,6 +250,8 @@ def _same_entry(path: Path, name: str) -> bool:
 def details(env: Env, tool: ToolView, plan: Plan, record: Record) -> report.Details:
     """The masked paths and diff of one row."""
 
+    from ..drift import report
+
     def clean(text: str) -> str:
         return mask_home(text, env)
 
@@ -298,6 +303,8 @@ def _diff(
     wanted: ItemValue | None,
     clean: Callable[[str], str],
 ) -> list[str]:
+    from ..drift import report
+
     apart = Apart()  # for both sides
 
     def lines(value: ItemValue) -> list[str]:

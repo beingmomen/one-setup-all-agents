@@ -683,6 +683,13 @@ class ClaudeCodeAdapter(ToolAdapter):
 
     override_env_names = (CONFIG_DIR_ENV,)
 
+    def plan_hooks(self, env, scope, desired, owned):
+        from ._hooks import plan
+
+        return plan(
+            self, env, scope, desired, owned, config_dir(env) / "settings.json",
+        )
+
     def session_context(self, event, environ):
         return (
             environ.get("CLAUDE_CODE_ENTRYPOINT") == "cli"
