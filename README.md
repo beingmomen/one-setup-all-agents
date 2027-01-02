@@ -241,14 +241,14 @@ For the full `mcp.jsonc` schema, variable reference rules, per-tool translations
 
 | Tool | Adapter id | v0.1 (global scope) | Windows | Linux | macOS | Notes |
 |---|---|---|---|---|---|---|
-| Claude Code | `claude` | partial | [verified (2.1.319, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | MCP is written through the tool's own CLI, because running sessions also write its config file. |
-| Codex | `codex` | partial | [verified (0.167.0, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | Only a managed region of its TOML config is edited. |
-| OpenCode | `opencode` | partial | [verified (2.2.6, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | First adapter to be ported (simplest). |
-| Antigravity (`agy`) | `agy` | partial | [verified (1.5.1, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [fixtures only (CI)](docs/verification/macos.md) | Does not follow Windows junctions, so each skill is listed in its `skills.json` manifest by the path of the source folder. Has no variable reference for secrets, so an http server with headers is not written. |
+| Claude Code | `claude` | partial | [verified (2.1.319, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | MCP is written through the tool's own CLI, because running sessions also write its config file. |
+| Codex | `codex` | partial | [verified (0.167.0, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | Only a managed region of its TOML config is edited. |
+| OpenCode | `opencode` | partial | [verified (2.2.6, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | First adapter to be ported (simplest). |
+| Antigravity (`agy`) | `agy` | partial | [verified (1.5.1, 2026-11-10)](docs/verification/windows.md) | [fixtures only (CI)](docs/verification/linux.md) | [unverified](docs/verification/macos.md) | Does not follow Windows junctions, so each skill is listed in its `skills.json` manifest by the path of the source folder. Has no variable reference for secrets, so an http server with headers is not written. |
 
-Windows verification was conducted live against the installed CLI binaries for each supported tool. Linux verification executed the full test suite in Ubuntu (WSL2), with tool binaries marked fixtures only as they were not installed in the WSL environment per the maintainer gate decision. macOS verification is performed on GitHub Actions hosted runners (`macos-latest`) against test fixtures without tool logins. See individual verification reports in [`docs/verification/`](docs/verification/) for details.
+Windows verification was conducted live against the installed CLI binaries for each supported tool. Linux verification executed the full test suite in Ubuntu (WSL2), with tool binaries marked fixtures only as they were not installed in the WSL environment per the maintainer gate decision. The macOS report records historical results only. See individual verification reports in [`docs/verification/`](docs/verification/) for details.
 
-CI runs the tests on Windows, Linux and macOS.
+CI runs the test suite and CLI smoke tests on Windows and Linux only. macOS testing is discontinued ([ADR 0043](docs/decisions/0043-ci-platforms.md)).
 
 ## Safety Model
 
